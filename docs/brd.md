@@ -27,14 +27,18 @@ routing, AWS or any cloud deployment, parameter optimisation.
 | R6 | Benchmark: buy-and-hold, entering at the first open of each period. |
 | R7 | Trading costs on every fill: basis points of notional (default 5 bps for spread + slippage) plus optional flat commission. A position held at period end is charged a hypothetical exit cost, for both accounts. |
 | R8 | **Stress test:** the same run with costs doubled (factor configurable). |
-| R9 | **Dividends handled identically for both accounts:** either price-only for both, or cash dividends credited on the ex-date to whoever held SPY at the prior close, swept back into SPY at the next open while the account's target is "hold SPY". Default: cash mode if the CSV has a `Dividend` column, else price-only. Never use cash mode on dividend-adjusted prices (double counting). |
+| R9 | **Dividends handled identically for both accounts:** either price-only for both, or cash dividends credited on the ex-date to whoever held SPY at the prior close and **kept as cash** (not reinvested). Default: cash mode if the CSV has a `Dividend` column, else price-only. Never use cash mode on dividend-adjusted prices (double counting). |
+| R9a | Accounts trade **only on entry or a signal change**. Dividend reinvestment is off by default. The opt-in `--reinvest-dividends` flag applies to both accounts and is the one documented exception: it buys at the next open while holding, without a signal change. |
+| R12 | **Data integrity:** CSV dates must match the NYSE trading calendar exactly between the first and last row. A missing regular session (e.g. a normal Friday) is rejected rather than treated as a holiday, since it would move the weekly signal, the fill and the 200-session average. Rows on closed days are rejected. Unscheduled closures the built-in calendar lacks are declared with `--extra-closure`. |
+| R13 | **Completed sessions only:** the downloader keeps a session only once it has closed (its New York date is before today, or it is today after 16:15 ET, which also covers 13:00 early closes), and never keeps future-dated rows. |
 | R10 | **Held-out test period:** data is split into an earlier in-sample period and a later held-out test period (`--test-start`, default last 30% of tradable sessions). Periods do not overlap, are simulated separately, and are never combined. The in-sample run cannot see any test-period price. |
 | R11 | Report per period and cost scenario, for both accounts: **net return** (after all costs) and **max drawdown** (daily closes), plus end value, switches, fills, costs, dividends. |
 
 ## Assumptions
 - Fractional shares; no taxes; no cash interest; no margin or shorting.
 - The 200-day average needs 200 sessions of history; the first tradable session is the one after the first week-end with a full average. The held-out period's average may use earlier prices (history, not a fitted parameter).
-- "Last session of the week" is known from the trading calendar (the next session's date), not from future prices.
+- "Last session of the week" is known from the trading calendar (the next session's date), not from future prices; data completeness is enforced by R12.
+- Built-in NYSE calendar: regular holiday rules from 1990 plus known unscheduled closures (1994, 2001, 2004, 2007, 2012, 2018, 2025).
 
 ## Acceptance (automated tests)
 - No same-close fills: every signal fill is at the next session's open price and date.
@@ -42,7 +46,9 @@ routing, AWS or any cloud deployment, parameter optimisation.
 - Holiday-shortened weeks (Good Friday, Monday holidays, one-session weeks, New Year week) signal on the correct session.
 - Unchanged signals trade zero times; one flip trades exactly once more.
 - Doubled costs roughly double costs paid without changing trade timing.
-- Dividend treatment applies equally to both accounts and switches off for both.
+- Dividend treatment applies equally to both accounts and switches off for both; with reinvestment off (default) neither account buys without a signal change; with it on, both sweep at the next open.
+- A missing normal Friday is rejected (loader and backtest); real holiday weeks are accepted; rows on holidays are rejected.
+- A mocked mid-session download drops today's live bar; early-close days and New York vs UTC time are handled.
 
 ## Success criteria for moving to paper trading (later change)
 Held-out net return after **doubled** costs is competitive with buy-and-hold

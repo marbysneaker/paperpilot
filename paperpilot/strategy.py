@@ -42,6 +42,10 @@ def week_end_flags(dates: list[date]) -> list[bool]:
     closed -> Thursday is the week's last session). The final session in the
     data is never flagged: whether the week continues is unknown, and there is
     no next open at which a signal could be filled anyway.
+
+    This relies on ``dates`` being complete exchange sessions: a missing
+    regular session would look like a holiday. ``paperpilot.data`` rejects such
+    gaps against the exchange calendar, and ``run_period`` re-checks them.
     """
     flags = [False] * len(dates)
     for i in range(len(dates) - 1):

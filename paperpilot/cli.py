@@ -46,6 +46,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--dividends", choices=["auto", "cash", "none"], default="auto",
                    help="cash: credit the CSV's Dividend column to holders (both accounts); "
                         "none: price only; auto: cash if the column exists (default)")
+    p.add_argument("--reinvest-dividends", action="store_true",
+                   help="sweep dividend cash back into SPY at the next open while holding (both "
+                        "accounts). Off by default, so the rule only trades when its signal changes")
+    p.add_argument("--extra-closure", type=date.fromisoformat, action="append", default=[],
+                   metavar="YYYY-MM-DD",
+                   help="unscheduled exchange closure missing from the built-in NYSE calendar "
+                        "(repeatable)")
     p.add_argument("--json", action="store_true", help="print machine-readable JSON instead of tables")
     return p
 
@@ -111,7 +118,7 @@ def to_json(reports: list[PeriodReport], meta: dict) -> str:
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
-        data = load_csv(args.csv)
+        data = load_csv(args.csv, args.extra_closure)
     except (OSError, DataError) as exc:
         print(f"error: cannot load {args.csv}: {exc}", file=sys.stderr)
         return 2
@@ -135,13 +142,18 @@ def main(argv: list[str] | None = None) -> int:
     costs = CostModel(bps=args.cost_bps, commission=args.commission)
     reports = [
         run_period(data, per, capital=args.capital, costs=costs, stress_factor=args.stress_factor,
-                   dividends=use_divs, window=args.window)
+                   dividends=use_divs, window=args.window, reinvest_dividends=args.reinvest_dividends)
         for per in (in_sample, test)
     ]
 
-    div_note = ("cash dividends credited on ex-date to SPY holders, reinvested at next open while "
-                "holding (both accounts)" if use_divs else
-                "price return only, no dividends (both accounts)")
+    if not use_divs:
+        div_note = "price return only, no dividends (both accounts)"
+    elif args.reinvest_dividends:
+        div_note = ("cash dividends credited on ex-date to SPY holders and reinvested at the next open "
+                    "while holding (both accounts; these buys happen without a signal change)")
+    else:
+        div_note = ("cash dividends credited on ex-date to SPY holders and kept as cash, "
+                    "not reinvested (both accounts)")
     meta = {
         "csv": str(args.csv),
         "synthetic": data.synthetic,

@@ -14,6 +14,9 @@ import math
 from dataclasses import dataclass, field
 from datetime import date
 from pathlib import Path
+from typing import Iterable
+
+from paperpilot.exchange_calendar import calendar_mismatches
 
 
 @dataclass(frozen=True)
@@ -33,6 +36,8 @@ class PriceData:
     has_dividend_column: bool = False
     synthetic: bool = False
     comments: list[str] = field(default_factory=list)
+    # Unscheduled exchange closures supplied by the user (not in the built-in calendar).
+    extra_closures: frozenset[date] = frozenset()
 
     def slice(self, end_inclusive: int) -> "PriceData":
         """Return a copy truncated to bars[0..end_inclusive] (nothing later is visible)."""
@@ -41,6 +46,7 @@ class PriceData:
             has_dividend_column=self.has_dividend_column,
             synthetic=self.synthetic,
             comments=list(self.comments),
+            extra_closures=self.extra_closures,
         )
 
 
@@ -73,7 +79,7 @@ def _num(raw: str | None, *, row: int, col: str, required: bool) -> float | None
     return value
 
 
-def parse_csv_text(text: str) -> PriceData:
+def parse_csv_text(text: str, extra_closures: Iterable[date] = ()) -> PriceData:
     comments: list[str] = []
     body_lines: list[str] = []
     for line in text.splitlines():
@@ -114,21 +120,46 @@ def parse_csv_text(text: str) -> PriceData:
             raise DataError(f"row {rownum}: dividend must be >= 0")
         bars.append(Bar(date=d, open=o, close=c, high=h, low=lo, dividend=dv or 0.0))
 
-    validate_bars(bars)
+    extra = frozenset(extra_closures)
+    validate_bars(bars, extra)
     synthetic = any("SYNTHETIC" in c.upper() for c in comments)
-    return PriceData(bars=bars, has_dividend_column=has_div, synthetic=synthetic, comments=comments)
+    return PriceData(bars=bars, has_dividend_column=has_div, synthetic=synthetic, comments=comments,
+                     extra_closures=extra)
 
 
-def validate_bars(bars: list[Bar]) -> None:
+def _preview(ds: list[date], limit: int = 5) -> str:
+    shown = ", ".join(str(d) for d in ds[:limit])
+    return shown + (f" ... ({len(ds)} total)" if len(ds) > limit else "")
+
+
+def validate_bars(bars: list[Bar], extra_closures: Iterable[date] = ()) -> None:
+    """Require strictly increasing dates that match the NYSE calendar exactly.
+
+    A missing regular session (e.g. a normal Friday) must not be mistaken for a
+    holiday: it would move the weekly signal, the fill and the 200-session
+    average. So every session between the first and last date must be present,
+    and no row may fall on a weekend, holiday or listed closure.
+    """
     if not bars:
         raise DataError("no price rows")
     for prev, cur in zip(bars, bars[1:]):
         if cur.date <= prev.date:
             raise DataError(f"dates must be strictly increasing: {prev.date} then {cur.date}")
-    for b in bars:
-        if b.date.weekday() >= 5:
-            raise DataError(f"{b.date} is a weekend; expected trading sessions only")
+    try:
+        missing, extra_rows = calendar_mismatches([b.date for b in bars], extra_closures)
+    except ValueError as exc:
+        raise DataError(str(exc)) from exc
+    if extra_rows:
+        raise DataError(
+            f"rows on days the exchange calendar says were closed: {_preview(extra_rows)}"
+        )
+    if missing:
+        raise DataError(
+            f"missing trading sessions (data gap, not a holiday): {_preview(missing)}. "
+            "Re-download the data; if the exchange really closed that day (an unscheduled "
+            "closure the built-in calendar lacks), pass it with --extra-closure YYYY-MM-DD."
+        )
 
 
-def load_csv(path: str | Path) -> PriceData:
-    return parse_csv_text(Path(path).read_text(encoding="utf-8"))
+def load_csv(path: str | Path, extra_closures: Iterable[date] = ()) -> PriceData:
+    return parse_csv_text(Path(path).read_text(encoding="utf-8"), extra_closures)

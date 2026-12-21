@@ -13,24 +13,12 @@ from __future__ import annotations
 import argparse
 import math
 import random
+import sys
 from datetime import date, timedelta
 from pathlib import Path
 
-
-def easter(year: int) -> date:
-    # Anonymous Gregorian algorithm
-    a = year % 19
-    b, c = divmod(year, 100)
-    d, e = divmod(b, 4)
-    f = (b + 8) // 25
-    g = (b - f + 1) // 3
-    h = (19 * a + b - d - g + 15) % 30
-    i, k = divmod(c, 4)
-    l = (32 + 2 * e + 2 * i - h - k) % 7
-    m = (a + 11 * h + 22 * l) // 451
-    month = (h + l - 7 * m + 114) // 31
-    day = (h + l - 7 * m + 114) % 31 + 1
-    return date(year, month, day)
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from paperpilot.exchange_calendar import sessions_between  # noqa: E402
 
 
 def nth_weekday(year: int, month: int, weekday: int, n: int) -> date:
@@ -39,52 +27,10 @@ def nth_weekday(year: int, month: int, weekday: int, n: int) -> date:
     return d + timedelta(weeks=n - 1)
 
 
-def last_weekday(year: int, month: int, weekday: int) -> date:
-    d = date(year + (month == 12), month % 12 + 1, 1) - timedelta(days=1)
-    return d - timedelta(days=(d.weekday() - weekday) % 7)
-
-
-def observed(d: date) -> date:
-    if d.weekday() == 5:
-        return d - timedelta(days=1)
-    if d.weekday() == 6:
-        return d + timedelta(days=1)
-    return d
-
-
-def us_holidays(year: int) -> set[date]:
-    """Approximate NYSE full-day holidays (enough to create realistic short weeks)."""
-    hol = {
-        observed(date(year, 1, 1)),
-        nth_weekday(year, 1, 0, 3),   # MLK Day
-        nth_weekday(year, 2, 0, 3),   # Presidents Day
-        easter(year) - timedelta(days=2),  # Good Friday
-        last_weekday(year, 5, 0),     # Memorial Day
-        observed(date(year, 7, 4)),
-        nth_weekday(year, 9, 0, 1),   # Labor Day
-        nth_weekday(year, 11, 3, 4),  # Thanksgiving
-        observed(date(year, 12, 25)),
-    }
-    if year >= 2022:
-        hol.add(observed(date(year, 6, 19)))  # Juneteenth
-    return hol
-
-
-def sessions(start: date, end: date) -> list[date]:
-    hol: set[date] = set()
-    for y in range(start.year, end.year + 2):
-        hol |= us_holidays(y)
-    out, d = [], start
-    while d <= end:
-        if d.weekday() < 5 and d not in hol:
-            out.append(d)
-        d += timedelta(days=1)
-    return out
-
 
 def generate(seed: int = 20261221, start: date = date(2004, 1, 2), end: date = date(2025, 12, 31)):
     rng = random.Random(seed)
-    days = sessions(start, end)
+    days = sessions_between(start, end)  # real NYSE calendar, synthetic prices
     # Regimes: (annual drift, annual vol, mean length in sessions)
     regimes = {"bull": (0.13, 0.14, 700), "bear": (-0.28, 0.32, 140), "chop": (0.02, 0.20, 200)}
     trans = {"bull": ["chop", "bear"], "bear": ["chop", "bull"], "chop": ["bull", "bear"]}

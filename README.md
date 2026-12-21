@@ -23,7 +23,8 @@ python scripts/download_spy.py       # writes data/spy_daily.csv (Yahoo, Stooq f
 python -m paperpilot data/spy_daily.csv --test-start 2019-01-02
 ```
 
-The downloader needs outbound access to `query1.finance.yahoo.com` or `stooq.com`;
+The CSV must match the NYSE trading calendar: a missing session is an error, not a
+holiday. The downloader keeps completed sessions only. It needs outbound access to `query1.finance.yahoo.com` or `stooq.com`;
 it exits with a clear message if the network blocks them.
 
 ## Options
@@ -38,11 +39,14 @@ it exits with a clear message if the network blocks them.
 | `--test-fraction` | 0.3 | held-out share when `--test-start` is omitted |
 | `--dividends` | auto | `cash` (credit Dividend column, both accounts), `none` (price only), `auto` |
 | `--window` | 200 | moving-average length |
+| `--reinvest-dividends` | off | sweep dividend cash into SPY at the next open while holding (both accounts; buys without a signal change) |
+| `--extra-closure` | none | declare an unscheduled exchange closure missing from the built-in calendar (repeatable) |
 | `--json` | off | machine-readable output including every trade |
 
 ## Layout
 
 - `paperpilot/data.py` — CSV loading and validation
+- `paperpilot/exchange_calendar.py` — NYSE trading calendar used to validate dates
 - `paperpilot/strategy.py` — SMA, week-end detection, weekly signals
 - `paperpilot/backtest.py` — account simulation, costs, dividends, period split
 - `paperpilot/cli.py` — command line and report

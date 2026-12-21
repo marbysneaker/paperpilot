@@ -10,7 +10,8 @@ from paperpilot.backtest import (
     CostModel, Period, max_drawdown, run_period, simulate, split_periods, strategy_targets,
 )
 from paperpilot.cli import DEFAULT_CSV, main
-from paperpilot.data import DataError, PriceData, load_csv, parse_csv_text
+from paperpilot.data import DataError, PriceData, load_csv, parse_csv_text, validate_bars
+from paperpilot.exchange_calendar import calendar_mismatches, holidays, is_session
 from paperpilot.strategy import sma, week_end_flags, weekly_signals
 
 ZERO = CostModel(bps=0.0, commission=0.0)
@@ -185,8 +186,26 @@ def test_dividends_treated_the_same_for_both_accounts():
     # turning dividends off removes them for both
     assert run_rule(bars, 5, 39, window=5, dividends=False).dividends == 0
     assert run_bh(bars, 5, 39, dividends=False).dividends == 0
-    # dividend cash is reinvested at the next open while holding
-    assert any(t.reason == "reinvest" and t.fill_index == dates.index(ex_long) + 1 for t in bh.trades)
+    # by default dividend cash stays in cash: no buys without a signal change, in either account
+    assert [t.reason for t in bh.trades] == ["entry"]
+    assert all(t.reason != "reinvest" for t in rule.trades)
+
+
+def test_dividend_reinvestment_is_opt_in_and_applies_to_both():
+    dates = weekdays(date(2024, 1, 1), 40)
+    closes = [100 + i for i in range(40)]  # rule stays long throughout
+    ex = dates[20]
+    bars = make_bars(dates, closes, dividends={ex: 1.0})
+    t, s = strategy_targets(bars, 5, 39, 5)
+    kw = dict(capital=500.0, costs=ZERO, dividends=True, reinvest_dividends=True)
+    rule = simulate(bars, 5, 39, t, s, name="rule", **kw)
+    bh = simulate(bars, 5, 39, [True] * 35, [None] * 35, name="bh", **kw)
+    for res in (rule, bh):
+        reinvest = [x for x in res.trades if x.reason == "reinvest"]
+        # one sweep, at the open after the ex-date, with no signal attached
+        assert len(reinvest) == 1
+        assert reinvest[0].fill_index == dates.index(ex) + 1
+        assert reinvest[0].signal_date is None
 
 
 def test_buy_and_hold_math_without_costs():
@@ -272,3 +291,57 @@ def test_cli_json(capsys):
     for p in payload["periods"]:
         for scen in p["scenarios"].values():
             assert scen["buy and hold"]["dividends"] == 0
+
+
+# --------------------------------------------------------------------------- exchange calendar
+
+def _csv(dates):
+    return "Date,Open,Close\n" + "".join(f"{d.isoformat()},100,100\n" for d in dates)
+
+
+def test_missing_normal_friday_is_rejected_not_treated_as_holiday():
+    # Fri 2024-03-15 is a normal session; dropping it must not look like a short week
+    dates = [d for d in weekdays(date(2024, 3, 4), 20, skip={date(2024, 3, 29)}) if d != date(2024, 3, 15)]
+    with pytest.raises(DataError, match="missing trading sessions.*2024-03-15"):
+        parse_csv_text(_csv(dates))
+    # the strategy layer refuses it too, even if the loader is bypassed
+    bars = make_bars(dates, [100.0 + i for i in range(len(dates))])
+    data = PriceData(bars=bars)
+    with pytest.raises(DataError):
+        run_period(data, Period("x", 5, len(bars) - 1), capital=500, costs=ZERO,
+                   stress_factor=2, dividends=False, window=3)
+
+
+def test_real_holiday_week_is_accepted():
+    good_friday = date(2024, 3, 29)
+    dates = weekdays(date(2024, 3, 4), 20, skip={good_friday})
+    data = parse_csv_text(_csv(dates))
+    assert len(data.bars) == 20
+
+
+def test_row_on_a_holiday_is_rejected():
+    dates = weekdays(date(2024, 3, 25), 6)  # includes Good Friday 2024-03-29
+    with pytest.raises(DataError, match="closed"):
+        parse_csv_text(_csv(dates))
+
+
+def test_extra_closure_can_be_declared():
+    hypothetical = date(2024, 3, 13)  # pretend an unscheduled closure
+    dates = [d for d in weekdays(date(2024, 3, 4), 10) if d != hypothetical]
+    with pytest.raises(DataError):
+        parse_csv_text(_csv(dates))
+    assert len(parse_csv_text(_csv(dates), extra_closures=[hypothetical]).bars) == 9
+
+
+def test_nyse_calendar_rules():
+    assert date(2025, 1, 9) in holidays(2025)          # Carter funeral
+    assert date(2012, 10, 29) in holidays(2012)        # Sandy
+    assert date(2026, 4, 3) in holidays(2026)          # Good Friday 2026
+    assert date(2021, 7, 5) in holidays(2021)          # July 4 on Sunday -> Monday
+    assert date(2020, 7, 3) in holidays(2020)          # July 4 on Saturday -> Friday
+    assert is_session(date(2021, 12, 31))              # Saturday New Year's Day: not observed
+    assert date(2023, 6, 19) in holidays(2023)         # Juneteenth
+    assert is_session(date(2021, 6, 18))               # Juneteenth not yet observed in 2021
+    assert is_session(date(1997, 1, 20))               # MLK Day not observed before 1998
+    assert not is_session(date(1998, 1, 19))
+    assert calendar_mismatches([date(2024, 1, 2), date(2024, 1, 4)]) == ([date(2024, 1, 3)], [])

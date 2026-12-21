@@ -5,12 +5,14 @@ Timeline for every session ``i`` in a period, identical for both accounts:
 1. Open: the account trades toward its target position at ``bars[i].open``.
    For the weekly rule the target comes from the most recent week-end signal
    computed on a close *strictly before* session ``i``; so a signal is never
-   filled on the close that produced it. Uninvested cash (e.g. dividends) is
-   swept into SPY at the open when the target is "hold SPY" and at least $1
-   would be invested.
+   filled on the close that produced it. By default the account trades only
+   when its target changes (or on entry); dividend cash then stays in cash.
+   Only if ``reinvest_dividends`` is on (same setting for both accounts) is
+   idle cash of at least $1 swept into SPY at the open while the target is
+   "hold SPY"; that is the one case of a buy without a signal change.
 2. Dividends (if enabled): a cash dividend with ex-date ``i`` is credited for
    the shares held at the previous close (the ex-date entitlement, even if
-   they were sold at this open). It can be reinvested at the next open.
+   they were sold at this open).
 3. Close: the account is marked to market at ``bars[i].close``.
 
 At the end of a period each account is valued at the final close less a
@@ -23,7 +25,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import date
 
-from paperpilot.data import Bar, PriceData
+from paperpilot.data import Bar, PriceData, validate_bars
 from paperpilot.strategy import weekly_signals
 
 MIN_REINVEST = 1.0  # dollars; smaller idle cash balances are left in cash
@@ -102,6 +104,7 @@ def simulate(
     capital: float,
     costs: CostModel,
     dividends: bool,
+    reinvest_dividends: bool = False,
 ) -> Result:
     """Run one account over bars[start..end] given its target at each session's open."""
     if not (0 <= start <= end < len(bars)):
@@ -129,7 +132,8 @@ def simulate(
         if want:
             notional = (cash - costs.commission) / (1.0 + costs.bps / 10_000.0)
             is_new_position = shares == 0
-            if notional > 0 and (is_new_position or notional >= MIN_REINVEST):
+            top_up = reinvest_dividends and notional >= MIN_REINVEST
+            if notional > 0 and (is_new_position or top_up):
                 fee = costs.cost(notional)
                 bought = notional / bar.open
                 cash -= notional + fee
@@ -285,9 +289,12 @@ def run_period(
     stress_factor: float,
     dividends: bool,
     window: int,
+    reinvest_dividends: bool = False,
 ) -> PeriodReport:
     # Truncate so the simulation cannot see any session after the period end.
     visible = data.slice(period.end).bars
+    # Week-end detection assumes complete sessions; refuse data with calendar gaps.
+    validate_bars(visible, data.extra_closures)
     targets, sources = strategy_targets(visible, period.start, period.end, window)
     n = period.end - period.start + 1
     scenarios = {"base": costs, f"{stress_factor:g}x costs": costs.scaled(stress_factor)}
@@ -297,10 +304,12 @@ def run_period(
             "weekly 200d rule": simulate(
                 visible, period.start, period.end, targets, sources,
                 name="weekly 200d rule", capital=capital, costs=cm, dividends=dividends,
+                reinvest_dividends=reinvest_dividends,
             ),
             "buy and hold": simulate(
                 visible, period.start, period.end, [True] * n, [None] * n,
                 name="buy and hold", capital=capital, costs=cm, dividends=dividends,
+                reinvest_dividends=reinvest_dividends,
             ),
         }
     return PeriodReport(
