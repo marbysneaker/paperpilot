@@ -60,6 +60,57 @@ it exits with a clear message if the network blocks them.
 - `scripts/` — synthetic data generator, real-data downloader
 - `tests/` — pytest suite
 
+## Intraday research: opening-range breakout (day trading, simulation only)
+
+`python -m paperpilot.intraday` backtests a long-only day-trading rule on
+one-minute bars. Nothing here places orders; the deployed bot is unchanged.
+
+```bash
+python -m paperpilot.intraday --synthetic          # demo on generated, clearly labelled SYNTHETIC bars
+python -m paperpilot.intraday data/minute          # real bars: one <SYMBOL>.csv per symbol (see below)
+python -m paperpilot.intraday --loss-limit 10 --target-r 2 --json
+```
+
+- **Rule:** the opening range is the first 15 minutes (09:30 to 09:45 New
+  York). The first one-minute close above the range high, before 12:00, is the
+  signal. The buy fills at the **next** minute's open, never at the signal
+  close. The stop is the range low (a gap through it fills at the worse open).
+  Optional profit target in multiples of the risk (`--target-r`). Everything
+  is sold by 5 minutes before the close (15:55, or 12:55 on 13:00 half-days).
+  Nothing is held overnight. One trade per day.
+- **Scanner:** at 09:45 it picks at most one symbol from a fixed watchlist,
+  using only data known then: relative opening volume (vs the previous 20
+  sessions), gap vs the previous close, price and average dollar-volume
+  filters. If nothing qualifies, it sits out the day.
+- **Account:** $500 cash account, long only, settled funds only (sales settle
+  the next session), fractional shares (`--whole-shares` to turn off).
+  Position size is set so a stop-out loses at most `--loss-limit` dollars
+  (default $25) after slippage and fees; a gap through the stop can lose more,
+  and the report shows the worst trade and worst day.
+- **Costs:** `--cost-bps` fees per fill (default 1), `--slippage` dollars per
+  share on market and stop fills (default $0.01), `--commission`; a stress run
+  multiplies them (`--stress-factor`, default 2).
+- **Report:** for an in-sample period and a separate held-out period (default
+  last 30%, after 20 sessions of scanner history): net return, max drawdown,
+  worst day, trades, win rate, worst trade and costs, for the **scanner**, the
+  same rule on **SPY only**, and **buy-and-hold SPY** (price only).
+- **Bias warning:** the default watchlist (SPY, QQQ, AAPL, MSFT, NVDA, AMZN,
+  META, GOOGL, TSLA, AMD) is today's liquid large caps, which flatters past
+  results. Judge the scanner on the held-out period and against SPY-only.
+
+Minute files, one per symbol in `data/minute/` (git-ignored):
+
+```
+# REAL minute bars. Source: ...
+Timestamp,Open,High,Low,Close,Volume
+2026-12-18T14:30:00Z,671.20,671.95,670.88,671.50,812345
+```
+
+`Timestamp` is the bar's start minute in UTC (`Z`) or with an offset. Bars
+outside regular hours are dropped; bars on closed days are rejected.
+`scripts/download_minute_bars.py` (separate change) downloads them from
+Alpaca with your paper keys.
+
 ## Real SPY results: daily vs weekly vs buy-and-hold
 
 Yahoo data 1993-01-29 to 2026-12-18, $500 per period, 5 bps per fill (base) and

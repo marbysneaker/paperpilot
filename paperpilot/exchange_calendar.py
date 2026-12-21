@@ -12,7 +12,7 @@ not observed at all (e.g. Fri 2021-12-31 was a normal session).
 
 from __future__ import annotations
 
-from datetime import date, timedelta
+from datetime import date, time, timedelta
 from functools import lru_cache
 from typing import Iterable
 
@@ -116,3 +116,37 @@ def calendar_mismatches(
     expected = sessions_between(dates[0], dates[-1], extra_closures)
     have, want = set(dates), set(expected)
     return sorted(want - have), sorted(have - want)
+
+
+# --------------------------------------------------------------------------- early closes
+
+REGULAR_OPEN = time(9, 30)
+REGULAR_CLOSE = time(16, 0)
+EARLY_CLOSE = time(13, 0)
+
+
+@lru_cache(maxsize=None)
+def early_closes(year: int) -> frozenset[date]:
+    """Sessions that close at 13:00 New York (current NYSE rules).
+
+    - the day after Thanksgiving
+    - Christmas Eve, when it is a weekday session (when Christmas falls on a
+      Saturday, Dec 24 is the observed holiday instead)
+    - July 3, when it is Monday to Thursday (Independence Day on Tuesday to
+      Friday); when July 4 is a Saturday, July 3 is the observed holiday
+
+    These are the rules NYSE has used in recent years; older years had
+    occasional extra early closes this does not list.
+    """
+    out = {_nth_weekday(year, 11, 3, 4) + timedelta(days=1)}
+    for d in (date(year, 12, 24), date(year, 7, 3)):
+        if d.month == 7 and d.weekday() > 3:
+            continue
+        if is_session(d):
+            out.add(d)
+    return frozenset(out)
+
+
+def session_close(d: date) -> time:
+    """Regular-hours close for session ``d`` (13:00 on early-close days, else 16:00)."""
+    return EARLY_CLOSE if d in early_closes(d.year) else REGULAR_CLOSE

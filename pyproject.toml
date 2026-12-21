@@ -5,8 +5,8 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "paperpilot"
 version = "0.1.0"
-description = "Local backtester for a weekly 200-day-average SPY rule vs buy-and-hold (simulation only)."
-requires-python = ">=3.9"
+description = "SPY trend-rule and intraday opening-range backtests, plus an Alpaca paper-trading step."
+requires-python = ">=3.10"
 # tzdata: IANA time zone data for zoneinfo where the OS has none (Windows);
 # used for New York market hours in the downloader and its tests.
 dependencies = ["tzdata"]
@@ -17,9 +17,10 @@ test = ["pytest>=7"]
 [project.scripts]
 paperpilot = "paperpilot.cli:main"
 paperpilot-paper = "paperpilot.paper:main"
+paperpilot-intraday = "paperpilot.intraday.cli:main"
 
 [tool.setuptools]
-packages = ["paperpilot"]
+packages = ["paperpilot", "paperpilot.intraday"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

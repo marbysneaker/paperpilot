@@ -1,0 +1,299 @@
+"""Intraday engine tests: hand-built minute bars, no network, no broker."""
+
+from __future__ import annotations
+
+import json
+from dataclasses import replace
+from datetime import date, datetime, time, timedelta
+from zoneinfo import ZoneInfo
+
+import pytest
+
+from paperpilot.exchange_calendar import early_closes, session_close
+from paperpilot.intraday import backtest as bt
+from paperpilot.intraday.bars import BarError, MinuteBar, SymbolData, group_bars, load_symbol_csv, write_symbol_csv
+from paperpilot.intraday.cli import main
+from paperpilot.intraday.strategy import RuleConfig, ScanConfig, candidates, find_entry, opening_range, pick
+from paperpilot.intraday.synthetic import synthetic_universe
+
+NY = ZoneInfo("America/New_York")
+RULE = RuleConfig()
+ZERO = bt.Costs(bps=0.0, slippage=0.0, commission=0.0)
+D = date(2026, 12, 16)  # Wednesday
+
+
+def ts(d: date, hh: int, mm: int) -> datetime:
+    return datetime(d.year, d.month, d.day, hh, mm, tzinfo=NY)
+
+
+def flat_day(d: date, price=100.0, vol=1000.0, overrides=None) -> list[MinuteBar]:
+    """A full session of flat bars; ``overrides`` maps (hh, mm) -> (o, h, l, c)."""
+    overrides = overrides or {}
+    out = []
+    t = ts(d, 9, 30)
+    end = datetime.combine(d, session_close(d), tzinfo=NY)
+    while t < end:
+        o, h, l, c = overrides.get((t.hour, t.minute), (price, price + 0.05, price - 0.05, price))
+        out.append(MinuteBar(t, o, h, l, c, vol))
+        t += timedelta(minutes=1)
+    return out
+
+
+def breakout_day(d: date, *, after=None, vol=1000.0):
+    """OR 99.95..100.05; 10:00 closes at 100.50 (signal); 10:01 opens at 100.60 (fill)."""
+    ov = {(10, 0): (100.0, 100.55, 99.98, 100.50), (10, 1): (100.60, 100.70, 100.55, 100.65)}
+    ov.update(after or {})
+    bars = flat_day(d, vol=vol, overrides=ov)
+    # after the fill, hold 100.65 unless overridden
+    return [b if b.ts <= ts(d, 10, 1) or (b.ts.hour, b.ts.minute) in (after or {})
+            else MinuteBar(b.ts, 100.65, 100.70, 100.60, 100.65, b.volume) for b in bars]
+
+
+# --------------------------------------------------------------------------- calendar
+
+def test_early_closes_match_nyse():
+    assert date(2026, 11, 27) in early_closes(2026) and date(2026, 12, 24) in early_closes(2026)
+    assert date(2025, 7, 3) in early_closes(2025) and date(2024, 7, 3) in early_closes(2024)
+    assert date(2026, 7, 3) not in early_closes(2026)    # observed Independence Day (holiday)
+    assert date(2021, 12, 24) not in early_closes(2021)  # observed Christmas (holiday)
+    assert date(2022, 12, 23) not in early_closes(2022)
+    assert session_close(date(2026, 11, 27)) == time(13, 0)
+    assert session_close(D) == time(16, 0)
+
+
+# --------------------------------------------------------------------------- bars
+
+def test_load_drops_extended_hours_and_converts_utc(tmp_path):
+    f = tmp_path / "SPY.csv"
+    f.write_text("# REAL minute bars. Source: test\nTimestamp,Open,High,Low,Close,Volume\n"
+                 "2026-12-16T14:29:00Z,1,1,1,1,5\n"      # 09:29 New York: pre-market, dropped
+                 "2026-12-16T14:30:00Z,1,2,0.5,1.5,10\n"  # 09:30
+                 "2026-12-16T20:59:00Z,1,1,1,1,5\n"      # 15:59
+                 "2026-12-16T21:00:00Z,1,1,1,1,5\n")     # 16:00 after-hours, dropped
+    data = load_symbol_csv(f)
+    assert data.symbol == "SPY" and not data.synthetic
+    assert [b.ts for b in data.days[D]] == [ts(D, 9, 30), ts(D, 15, 59)]
+    # summer time: 13:30Z is 09:30 New York
+    f.write_text("Timestamp,Open,High,Low,Close,Volume\n2026-07-01T13:30:00Z,1,1,1,1,1\n")
+    assert load_symbol_csv(f).days[date(2026, 7, 1)][0].ts == ts(date(2026, 7, 1), 9, 30)
+
+
+def test_load_rejects_bad_data(tmp_path):
+    f = tmp_path / "X.csv"
+    bad = {
+        "holiday": "2026-12-25T15:00:00Z,1,1,1,1,1\n",
+        "order": "2026-12-16T15:01:00Z,1,1,1,1,1\n2026-12-16T15:00:00Z,1,1,1,1,1\n",
+        "hilo": "2026-12-16T15:00:00Z,1,0.9,0.8,1,1\n",
+        "naive": "2026-12-16T10:00:00,1,1,1,1,1\n",
+    }
+    for rows in bad.values():
+        f.write_text("Timestamp,Open,High,Low,Close,Volume\n" + rows)
+        with pytest.raises(BarError):
+            load_symbol_csv(f)
+
+
+def test_early_close_day_keeps_only_bars_before_13(tmp_path):
+    half = date(2026, 11, 27)
+    data = group_bars("SPY", flat_day(half) + [MinuteBar(ts(half, 13, 0), 1, 1, 1, 1, 1)])
+    assert data.days[half][-1].ts == ts(half, 12, 59)
+
+
+def test_csv_round_trip_and_synthetic_flag(tmp_path):
+    data = synthetic_universe(date(2026, 12, 14), date(2026, 12, 16), {"SPY": 600.0})["SPY"]
+    write_symbol_csv(tmp_path / "SPY.csv", data, "SYNTHETIC minute bars")
+    back = load_symbol_csv(tmp_path / "SPY.csv")
+    assert back.synthetic and back.dates == data.dates
+    assert len(back.days[D]) == 390 and abs(back.days[D][5].close - data.days[D][5].close) < 1e-3
+
+
+# --------------------------------------------------------------------------- entry rule
+
+def test_signal_fills_at_next_bar_open_never_the_signal_close():
+    bars = breakout_day(D)
+    sig = find_entry("SPY", bars, D, RULE)
+    assert sig.signal_ts == ts(D, 10, 0) and sig.signal_close == 100.50
+    assert bars[sig.fill_index].ts == ts(D, 10, 1)
+    t = bt.simulate_trade(sig, bars, RULE, 500.0, 25.0, ZERO)
+    assert t.entry_ts == ts(D, 10, 1) and t.entry_price == 100.60 != sig.signal_close
+    assert t.entry_ts > t.signal_ts
+
+
+def test_no_entry_inside_the_opening_range_or_after_last_entry():
+    # a close above the range high at 09:40 is inside the OR and is part of it, not a signal
+    bars = flat_day(D, overrides={(9, 40): (100, 101, 100, 101)})
+    assert find_entry("SPY", bars, D, RULE) is None
+    late = flat_day(D, overrides={(12, 0): (100, 100.5, 100, 100.5)})
+    assert find_entry("SPY", late, D, RULE) is None
+    assert find_entry("SPY", late, D, replace(RULE, last_entry=time(12, 1))) is not None
+
+
+def test_no_opening_bar_means_no_trade():
+    bars = flat_day(D)[1:]
+    assert opening_range(bars, D, RULE) is None and find_entry("SPY", bars, D, RULE) is None
+
+
+def test_stop_exit_and_gap_through_stop():
+    bars = breakout_day(D, after={(10, 30): (100.65, 100.65, 99.80, 99.85)})
+    t = bt.simulate_trade(find_entry("SPY", bars, D, RULE), bars, RULE, 500.0, 25.0, ZERO)
+    assert t.reason == "stop" and t.exit_price == 99.95 and t.exit_ts == ts(D, 10, 30)
+    gap = breakout_day(D, after={(10, 30): (99.50, 99.60, 99.40, 99.45)})
+    t = bt.simulate_trade(find_entry("SPY", gap, D, RULE), gap, RULE, 500.0, 25.0, ZERO)
+    assert t.reason == "stop" and t.exit_price == 99.50  # opened below the stop
+
+
+def test_target_and_conservative_same_bar_rule():
+    rule = replace(RULE, target_r=1.0)  # risk 100.60 - 99.95 = 0.65 -> target 101.25
+    bars = breakout_day(D, after={(11, 0): (100.65, 101.30, 100.60, 101.0)})
+    t = bt.simulate_trade(find_entry("SPY", bars, D, rule), bars, rule, 500.0, 25.0, ZERO)
+    assert t.reason == "target" and t.exit_price == pytest.approx(101.25)
+    both = breakout_day(D, after={(11, 0): (100.65, 101.30, 99.90, 101.0)})
+    t = bt.simulate_trade(find_entry("SPY", both, D, rule), both, rule, 500.0, 25.0, ZERO)
+    assert t.reason == "stop"
+
+
+def test_time_exit_before_the_close_and_on_half_days():
+    t = bt.simulate_trade(find_entry("SPY", breakout_day(D), D, RULE), breakout_day(D), RULE, 500.0, 25.0, ZERO)
+    assert t.reason == "time" and t.exit_ts == ts(D, 15, 55)
+    half = date(2026, 11, 27)
+    bars = breakout_day(half)
+    t = bt.simulate_trade(find_entry("SPY", bars, half, RULE), bars, RULE, 500.0, 25.0, ZERO)
+    assert t.reason == "time" and t.exit_ts == ts(half, 12, 55)
+
+
+def test_never_holds_overnight():
+    uni = synthetic_universe(date(2026, 10, 1), date(2026, 12, 18))
+    dates = uni["SPY"].dates[20:]
+    r = bt.run_orb(uni, dates, name="x", rule=RULE, scan=ScanConfig(), capital=500, costs=bt.Costs(),
+                   loss_limit=25)
+    assert r.trades
+    for t in r.trades:
+        assert t.exit_ts.date() == t.entry_ts.date() == t.day
+        assert t.exit_ts < datetime.combine(t.day, session_close(t.day), tzinfo=NY)
+
+
+# --------------------------------------------------------------------------- sizing + account
+
+def test_stop_out_loses_at_most_the_loss_limit_with_costs():
+    costs = bt.Costs(bps=1.0, slippage=0.02, commission=0.5)
+    bars = breakout_day(D, after={(10, 30): (100.65, 100.65, 99.80, 99.85)})
+    for limit in (10.0, 25.0, 50.0):
+        t = bt.simulate_trade(find_entry("SPY", bars, D, RULE), bars, RULE, 100_000.0, limit, costs)
+        assert -limit - 1e-9 <= t.pnl < -limit * 0.95
+
+
+def test_position_is_capped_by_settled_cash():
+    shares = bt.size_position(100.0, 99.99, 500.0, 25.0, ZERO)  # tiny risk would allow 2500 shares
+    assert shares == pytest.approx(5.0)
+    assert bt.size_position(100.0, 99.0, 500.0, 25.0, ZERO, whole_shares=True) == 5
+    assert bt.size_position(100.0, 100.0, 500.0, 25.0, ZERO) == 0.0  # entry at the stop: no trade
+
+
+def test_only_settled_cash_can_buy(monkeypatch):
+    d1, d2, d3 = date(2026, 12, 15), date(2026, 12, 16), date(2026, 12, 17)
+    spy = SymbolData("SPY", {d: breakout_day(d) for d in (d1, d2, d3)})
+    kw = dict(name="x", rule=RULE, scan=ScanConfig(), capital=500.0, costs=ZERO, loss_limit=1_000.0, symbol="SPY")
+    # T+1: day 1's sale settles on day 2, so every day can trade with the whole account.
+    r = bt.run_orb({"SPY": spy}, [d1, d2, d3], **kw)
+    assert [t.day for t in r.trades] == [d1, d2, d3]
+    assert r.trades[1].shares * r.trades[1].entry_price == pytest.approx(r.equity[0][1])
+    # If proceeds took two sessions to settle, day 2 would have no settled cash and could not trade.
+    monkeypatch.setattr(bt, "next_session", lambda d, extra=(): d + timedelta(days=2))
+    r = bt.run_orb({"SPY": spy}, [d1, d2, d3], **kw)
+    assert [t.day for t in r.trades] == [d1, d3]
+
+
+def test_settlement_skips_weekends_and_holidays():
+    assert bt.next_session(date(2026, 12, 18)) == date(2026, 12, 21)   # Fri -> Mon
+    assert bt.next_session(date(2026, 11, 25)) == date(2026, 11, 27)   # Thanksgiving
+
+
+def test_doubled_costs_lower_returns_without_moving_trades():
+    uni = synthetic_universe(date(2026, 9, 1), date(2026, 12, 18))
+    dates = uni["SPY"].dates[20:]
+    kw = dict(rule=RULE, scan=ScanConfig(), capital=500, loss_limit=25, symbol="SPY")
+    base = bt.run_orb(uni, dates, name="b", costs=bt.Costs(), **kw)
+    stress = bt.run_orb(uni, dates, name="s", costs=bt.Costs().scaled(2), **kw)
+    assert [t.entry_ts for t in base.trades] == [t.entry_ts for t in stress.trades]
+    assert stress.final_value < base.final_value
+
+
+# --------------------------------------------------------------------------- scanner
+
+def _scan_universe():
+    days = [date(2026, 11, 30) + timedelta(days=i) for i in range(21)]
+    days = [d for d in days if d.weekday() < 5][:12]
+    today = days[-1]
+    uni = {}
+    for sym, today_vol in (("SPY", 1000.0), ("AAA", 5000.0), ("BBB", 2500.0)):
+        dd = {d: flat_day(d, price=100.0, vol=1_000_000.0) for d in days[:-1]}
+        dd[today] = flat_day(today, price=100.0, vol=1_000_000.0 * today_vol / 1000.0)
+        uni[sym] = SymbolData(sym, dd)
+    return uni, today
+
+
+def test_scanner_picks_highest_relative_opening_volume():
+    uni, today = _scan_universe()
+    c = candidates(uni, today, RULE, ScanConfig())
+    assert [x.symbol for x in c] == ["AAA", "BBB"] and c[0].rel_volume == pytest.approx(5.0)
+    assert pick(uni, today, RULE, ScanConfig(min_rel_volume=6.0)) is None  # nothing qualifies -> skip day
+
+
+def test_scanner_ignores_bars_after_0945_and_later_sessions():
+    uni, today = _scan_universe()
+    before = pick(uni, today, RULE, ScanConfig()).symbol
+    # BBB trades enormous volume from 09:45 on, and a later session exists: the 09:45 pick is unchanged.
+    bbb = uni["BBB"].days[today]
+    uni["BBB"].days[today] = [b if b.ts < ts(today, 9, 45) else replace(b, volume=1e12) for b in bbb]
+    uni["BBB"].days[today + timedelta(days=3)] = flat_day(today + timedelta(days=3), vol=1e12)
+    uni["BBB"].cache.clear()
+    assert pick(uni, today, RULE, ScanConfig()).symbol == before == "AAA"
+
+
+def test_scanner_filters_price_liquidity_and_gap():
+    uni, today = _scan_universe()
+    assert pick(uni, today, RULE, ScanConfig(min_dollar_volume=1e15)) is None
+    assert pick(uni, today, RULE, ScanConfig(min_price=1_000.0)) is None
+    assert pick(uni, today, RULE, ScanConfig(min_gap=0.01)) is None  # flat open: no gap
+    assert pick(uni, today, RULE, ScanConfig(min_history=50)) is None
+
+
+# --------------------------------------------------------------------------- periods + CLI
+
+def test_held_out_period_cannot_change_in_sample_results():
+    uni = synthetic_universe(date(2026, 8, 3), date(2026, 12, 18))
+    ins, test = bt.split_periods(bt.trading_dates(uni), 20)
+    assert ins.dates[-1] < test.dates[0]
+    kw = dict(rule=RULE, scan=ScanConfig(), capital=500, costs=bt.Costs(), stress_factor=2, loss_limit=25)
+    before = bt.run_period(uni, ins, **kw).results["base"]["scanner ORB"].final_value
+    for sym, v in uni.items():
+        for d in test.dates:
+            v.days[d] = [replace(b, open=b.open * 3, high=b.high * 3, low=b.low * 3, close=b.close * 3,
+                                 volume=b.volume * 50) for b in v.days[d]]
+        v.cache.clear()
+    after = bt.run_period(uni, ins, **kw).results["base"]["scanner ORB"].final_value
+    assert before == after
+
+
+def test_split_needs_history_and_both_periods():
+    dates = [date(2026, 12, 1) + timedelta(days=i) for i in range(10)]
+    with pytest.raises(ValueError):
+        bt.split_periods(dates, 20)
+    with pytest.raises(ValueError):
+        bt.split_periods(dates, 2, test_start=date(2027, 1, 1))
+
+
+def test_cli_synthetic_demo_and_json(capsys):
+    assert main(["--synthetic"]) == 0
+    out = capsys.readouterr().out
+    assert "SYNTHETIC MINUTE BARS" in out and "scanner ORB" in out and "SPY buy and hold" in out
+    assert "HELD-OUT TEST" in out and "2x costs" in out
+    assert main(["--synthetic", "--json", "--loss-limit", "10"]) == 0
+    data = json.loads(capsys.readouterr().out)
+    assert data["meta"]["synthetic"] is True and data["meta"]["loss_limit"] == 10
+    trades = data["periods"][1]["scenarios"]["base"]["scanner ORB"]["trade_list"]
+    assert all(t["entry"] > t["signal"] and t["entry"][:10] == t["exit"][:10] for t in trades)
+
+
+def test_cli_missing_data_points_to_downloader(tmp_path, capsys):
+    assert main([str(tmp_path)]) == 2
+    assert "download_minute_bars.py" in capsys.readouterr().err

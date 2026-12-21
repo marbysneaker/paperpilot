@@ -135,3 +135,19 @@ better. The owner chose daily for paper trading.
 | D8 | Retries (replacing A12's weekend retries): every day 07:15 New York, before the next 09:30 open, acting only if the latest signal's run hasn't finished. |
 | D9 | Missed-run detection (A9): the 08:00 New York pre-open check runs every weekday and alerts if the latest signal has no done record and targets today's open (New York date); on a holiday it stays quiet and the targeted day's check decides. The "no completed run" alarm (A7) tightens from 4 days to 2, since the retry runs every day. |
 | D10 | The Lambda has no dry-run mode. A manual invoke is a real run that can finish the current signal day; the local `--dry-run` is the way to check keys. |
+
+## Phase 5: intraday research (v0.5, simulation only)
+
+The owner wants a more aggressive, day-trading approach and to retire the
+200-day rule. Sprint 1 builds and tests the strategy before any live change.
+
+| # | Requirement |
+|---|-------------|
+| I1 | One-minute bars per symbol (UTC or offset timestamps); regular hours only (09:30 to 16:00, 13:00 on NYSE half-days); bars on closed days, out-of-order bars and inconsistent prices are rejected. Synthetic data is labelled in the file and in every report. |
+| I2 | Long-only opening-range breakout: 15-minute range; signal on a one-minute close above the range high before 12:00; fill at the next minute's open, never the signal close; stop at the range low (gap-through fills at the open); optional target in R; exit by close minus 5 minutes; flat every night; one trade per day. |
+| I3 | Scanner at 09:45 picks at most one symbol from a fixed watchlist using only data known then (relative opening volume vs 20 prior sessions, gap, price and dollar-volume filters); no pick, no trade. |
+| I4 | Cash account: settled funds only (T+1), no margin, no shorting. No day-trade count (FINRA replaced the PDT rule in June 2026). |
+| I5 | Position size: the smaller of settled cash and the size at which a stop-out loses the daily loss limit after costs (default $25, owner to confirm). Worst trade and worst day are reported. |
+| I6 | Costs on every fill (bps, per-share slippage, commission) and a doubled-cost stress run. |
+| I7 | In-sample and held-out periods simulated separately from $500; the in-sample run cannot see held-out data. Report net return, max drawdown, worst day, trades, win rate, costs for the scanner, the same rule on SPY only, and buy-and-hold SPY. |
+| I8 | No orders and no AWS changes in this phase. The live intraday Lambda (design in PP-3) follows only after real-data results are reviewed. |
