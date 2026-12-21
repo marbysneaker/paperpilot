@@ -7,7 +7,9 @@ name = "paperpilot"
 version = "0.1.0"
 description = "Local backtester for a weekly 200-day-average SPY rule vs buy-and-hold (simulation only)."
 requires-python = ">=3.9"
-dependencies = []
+# tzdata: IANA time zone data for zoneinfo where the OS has none (Windows);
+# used for New York market hours in the downloader and its tests.
+dependencies = ["tzdata"]
 
 [project.optional-dependencies]
 test = ["pytest>=7"]

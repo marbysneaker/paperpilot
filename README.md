@@ -12,8 +12,9 @@ test period. No credentials, no broker calls, no deployment. See [docs/brd.md](d
 ## Quick start
 
 ```bash
+pip install -e ".[test]"             # installs tzdata (time zone data, needed on Windows) and pytest
 python -m paperpilot                 # runs on the bundled SYNTHETIC demo CSV
-python -m pytest                     # tests (needs pytest)
+python -m pytest
 ```
 
 ## Real SPY data
