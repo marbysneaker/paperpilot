@@ -1,18 +1,22 @@
-"""AWS Lambda entry point: the weekly paper trade with no human step.
+"""AWS Lambda entry point: the scheduled paper trade with no human step.
 
-EventBridge Scheduler invokes ``handler`` every weekday at 17:15 New York time.
-The handler acts only inside the weekly signal window: the latest completed
-session must be the last session of its ISO week (Friday, or Thursday in a
-holiday-shortened week such as the one ending Thu 2026-12-24), and the next
-session's 09:30 open must not have passed. Other weekdays are quiet no-ops
-that still emit a heartbeat metric.
+The ``CADENCE`` environment variable picks the signal cadence: ``daily`` (the
+default) or ``weekly``. The handler acts only inside the signal window: the
+next session's 09:30 New York open after the latest completed session must
+not have passed, and for ``weekly`` that session must also be the last of its
+ISO week. A session counts as completed from 16:15 New York, which is after
+both the regular 16:00 close and the 13:00 early closes.
 
 Scheduled invocations (see infra/):
-- ``{"mode": "trade"}`` weekdays 17:15 and Sat/Sun 10:15 New York. Weekend
-  runs are retries: like any run they skip if this week's signal run is
-  already done (a WEEKDONE record exists), so Friday's success is not repeated.
-- ``{"mode": "check"}`` weekdays 08:00 New York: if we are before the open that
-  this week's signal targets and no WEEKDONE record exists, it emits
+- ``{"mode": "trade"}`` weekdays 17:15 New York, after every session's close.
+  On an exchange holiday (e.g. Thanksgiving) the latest completed session is
+  the day before, whose run is already done, so the run is a quiet no-op.
+- ``{"mode": "trade"}`` every day 07:15 New York: a retry before the next
+  open. Like any run it skips if the signal run is already done (a DAYDONE
+  record for daily, WEEKDONE for weekly), so a success is never repeated.
+- ``{"mode": "check"}`` weekdays 08:00 New York: if the latest signal targets
+  today's open (New York date), that open hasn't passed and no done record
+  exists, it emits
   ``SignalRunMissing`` and emails an alert (no trading).
 
 Inside the window a trade run refreshes SPY data from Yahoo only (no silent
@@ -52,12 +56,14 @@ from paperpilot.data import DataError, load_csv
 
 METRIC_NAMESPACE = "PaperPilot"
 DATA_SOURCE = "yahoo"  # the only source the automatic run trusts (same as the backtest)
-# Weekly outcomes that count as "this week's signal run is done" (no retry needed).
+# Outcomes that count as "this signal's run is done" (no retry needed).
 # "blocked" means a kill switch value of something other than "off" was actually
 # read; an unreadable kill switch becomes "kill_switch_unreadable" (not done).
 DONE_STATUSES = {"submitted", "no_order", "blocked"}
 PLACEHOLDER = "REPLACE_ME"
 KILL_OFF_VALUE = "off"
+# Done-record partition key per cadence.
+DONE_PK = {"daily": "DAYDONE", "weekly": "WEEKDONE"}
 
 
 class ConfigError(RuntimeError):
@@ -108,9 +114,10 @@ class DynamoLog:
     """Audit log in DynamoDB (pk/sk table). Items are only ever put, never updated.
 
     - ``AUDIT#<run date>`` / ``<ts>#<run id>#<seq>#<event>``: every event of every run
-    - ``SIGNAL`` / ``<signal date>#<run id>``: each weekly signal, per run
+    - ``SIGNAL`` / ``<signal date>#<run id>``: each signal, per run
     - ``ORDER`` / ``<client order id>``: each submitted order
-    - ``WEEKDONE`` / ``<signal date>``: the week's signal run finished (see DONE_STATUSES)
+    - ``DAYDONE`` (daily) or ``WEEKDONE`` (weekly) / ``<signal date>``: the
+      signal's run finished (see DONE_STATUSES)
 
     The run ID is in every key, and puts are conditional on the key being new,
     so concurrent runs can never overwrite each other's records.
@@ -136,17 +143,37 @@ class DynamoLog:
         self.table.put_item(Item={"pk": pk, "sk": sk, **record},
                             ConditionExpression="attribute_not_exists(pk)")
 
-    def mark_week_done(self, signal_date: date, status: str) -> None:
+    def mark_done(self, signal_date: date, status: str, cadence: str = "daily") -> None:
         try:
-            self._put("WEEKDONE", str(signal_date), {"status": status, "run_id": self.run_id,
+            self._put(DONE_PK[cadence], str(signal_date), {"status": status, "run_id": self.run_id,
                                                      "ts": self.clock().astimezone(timezone.utc).isoformat()})
         except Exception as exc:  # noqa: BLE001
             if "ConditionalCheckFailed" not in type(exc).__name__ + str(exc):
                 raise  # an earlier run already marked it: fine
 
 
-def week_done(table, signal_date: date) -> dict | None:
-    return table.get_item(Key={"pk": "WEEKDONE", "sk": str(signal_date)}).get("Item")
+def signal_done(table, signal_date: date, cadence: str = "daily") -> dict | None:
+    """The done record for this signal date, under either cadence.
+
+    The rule and the order ID are the same for both cadences, so a signal date
+    finished under one cadence is finished under the other. This matters at a
+    cutover: a weekly run that ended ``blocked`` (kill switch) or ``no_order``
+    wrote WEEKDONE and placed no order at the broker, so without this a daily
+    run before the same next open would re-decide it and could place the order
+    the kill switch stopped.
+    """
+    for pk in [DONE_PK[cadence]] + [v for k, v in DONE_PK.items() if k != cadence]:
+        item = table.get_item(Key={"pk": pk, "sk": str(signal_date)}).get("Item")
+        if item is not None:
+            return item
+    return None
+
+
+def lambda_cadence(env: dict[str, str]) -> str:
+    cadence = env.get("CADENCE", paper.DEFAULT_CADENCE).strip().lower()
+    if cadence not in DONE_PK:
+        raise ConfigError(f"CADENCE must be daily or weekly, not {cadence!r}")
+    return cadence
 
 
 def read_credentials(secrets, secret_id: str, base_url: str | None):
@@ -167,17 +194,17 @@ def read_credentials(secrets, secret_id: str, base_url: str | None):
 
 # --------------------------------------------------------------------------- window
 
-def in_signal_window(now: datetime, extra_closures=()) -> tuple[bool, date, date]:
+def in_signal_window(now: datetime, extra_closures=(), cadence: str = "daily") -> tuple[bool, date, date]:
     """(inside the window?, latest completed session, the session after it)."""
     last = paper.latest_completed_session(now, extra_closures)
     nxt = paper._next_session(last, extra_closures)
-    week_end = nxt.isocalendar()[:2] != last.isocalendar()[:2]
+    is_signal_session = cadence == "daily" or nxt.isocalendar()[:2] != last.isocalendar()[:2]
     try:
         paper.check_before_open(nxt, now)
         before_open = True
     except paper.StaleDataError:
         before_open = False
-    return week_end and before_open, last, nxt
+    return is_signal_session and before_open, last, nxt
 
 
 def require_real_new_york_tz() -> None:
@@ -224,9 +251,10 @@ def _notify(deps: Deps, subject: str, lines: list[str]) -> None:
     deps.sns.publish(TopicArn=deps.env["TOPIC_ARN"], Subject=subject[:100], Message="\n".join(lines))
 
 
-def run_weekly(deps: Deps) -> dict:
+def run_signal(deps: Deps) -> dict:
     env = deps.env
     now = deps.clock()
+    cadence = lambda_cadence(env)
     run_id = uuid.uuid4().hex[:12]
     log = DynamoLog(deps.table, run_id, deps.clock)
     lines: list[str] = []
@@ -234,16 +262,16 @@ def run_weekly(deps: Deps) -> dict:
     kill: SsmKillSwitch | None = None
 
     require_real_new_york_tz()
-    inside, last, nxt = in_signal_window(now)
+    inside, last, nxt = in_signal_window(now, cadence=cadence)
     if not inside:
         _metric(deps, "RunCompleted")
         return {"status": "not_signal_window", "latest_session": str(last), "next_session": str(nxt)}
-    if (done := week_done(deps.table, last)) is not None:
-        # A retry (weekend, or async retry) after this week's run already finished.
+    if (done := signal_done(deps.table, last, cadence)) is not None:
+        # A retry (pre-open, holiday, or async retry) after this signal's run already finished.
         _metric(deps, "RunCompleted")
         return {"status": "already_done", "signal_date": str(last), "previous": done.get("status")}
 
-    log.write("start", mode="scheduled", base_url=env.get(BASE_URL_VAR))
+    log.write("start", mode="scheduled", cadence=cadence, base_url=env.get(BASE_URL_VAR))
     try:
         budget = paper.positive_budget(env.get("BUDGET", str(paper.DEFAULT_BUDGET)))
         creds = read_credentials(deps.secrets, env["SECRET_ID"], env.get(BASE_URL_VAR))
@@ -274,7 +302,7 @@ def run_weekly(deps: Deps) -> dict:
             outcome = paper.execute(
                 data, creds=creds, client_factory=deps.client_factory, clock=deps.clock, log=log,
                 kill_switch=kill, approve=lambda order, round_no: True, say=say, budget=budget,
-                approval_mode="auto",
+                approval_mode="auto", cadence=cadence,
             )
 
     if outcome.status == "blocked" and kill is not None and kill.last_read_failed:
@@ -284,15 +312,17 @@ def run_weekly(deps: Deps) -> dict:
         outcome.status = "kill_switch_unreadable"
     ok = outcome.status in {"submitted", "no_order"}
     if outcome.status in DONE_STATUSES:
-        log.mark_week_done(last, outcome.status)
+        log.mark_done(last, outcome.status, cadence)
     _metric(deps, "RunCompleted")
     _metric(deps, "SignalRunCompleted")
     if not ok:
         _metric(deps, "RunProblem")
     sig = outcome.signal
-    subject = f"PaperPilot {outcome.status.replace('_', ' ')}" + (f" for week ending {sig.signal_date}" if sig else "")
+    subject = (f"PaperPilot {outcome.status.replace('_', ' ')}"
+               + (f" for {cadence} signal {sig.signal_date}" if sig else ""))
     _notify(deps, subject, [
-        f"Run {run_id} at {now.astimezone(paper.NEW_YORK):%Y-%m-%d %H:%M} New York (Alpaca PAPER, automatic mode)",
+        f"Run {run_id} at {now.astimezone(paper.NEW_YORK):%Y-%m-%d %H:%M} New York "
+        f"(Alpaca PAPER, automatic mode, {cadence} signal)",
         "",
         *lines,
         "",
@@ -308,17 +338,23 @@ def run_weekly(deps: Deps) -> dict:
     }
 
 
-def check_weekly(deps: Deps) -> dict:
-    """Pre-open check: alert if this week's signal run has not finished."""
+def check_signal(deps: Deps) -> dict:
+    """Pre-open check: alert if the latest signal's run has not finished."""
     require_real_new_york_tz()
+    cadence = lambda_cadence(deps.env)
     now = deps.clock()
-    inside, last, nxt = in_signal_window(now)
+    inside, last, nxt = in_signal_window(now, cadence=cadence)
     if not inside:
         return {"status": "not_signal_window", "latest_session": str(last), "next_session": str(nxt)}
-    if week_done(deps.table, last) is not None:
+    if nxt != now.astimezone(paper.NEW_YORK).date():
+        # The targeted open is on a later day (e.g. the check runs on Thanksgiving
+        # or Christmas): the 07:15 retry on the targeted day can still act, and that
+        # day's check decides whether to alert. Alerting now would be early.
+        return {"status": "not_due", "signal_date": str(last), "next_session": str(nxt)}
+    if signal_done(deps.table, last, cadence) is not None:
         return {"status": "ok", "signal_date": str(last)}
     _metric(deps, "SignalRunMissing")
-    _notify(deps, f"PaperPilot MISSED weekly run for week ending {last}", [
+    _notify(deps, f"PaperPilot MISSED {cadence} run for signal {last}", [
         f"No completed signal run is recorded for the session of {last}.",
         f"The order it would place targets the {nxt} 09:30 New York open.",
         "Check the earlier emails and the function's logs. To run it now, invoke the",
@@ -332,10 +368,10 @@ def handler(event, context, deps: Deps | None = None):  # Lambda entry point
     mode = (event or {}).get("mode", "trade") if isinstance(event, dict) else "trade"
     try:
         if mode == "check":
-            return check_weekly(deps)
+            return check_signal(deps)
         if mode != "trade":
             raise ConfigError(f"unknown mode {mode!r}")
-        return run_weekly(deps)
+        return run_signal(deps)
     except Exception as exc:
         # Unexpected failure: email it, count it, and re-raise so the Lambda
         # Errors alarm fires too. Only the exception type/message is sent.
@@ -345,3 +381,8 @@ def handler(event, context, deps: Deps | None = None):  # Lambda entry point
         except Exception:  # noqa: BLE001 - never mask the original failure
             pass
         raise
+
+
+# Earlier names, kept for compatibility.
+run_weekly = run_signal
+check_weekly = check_signal

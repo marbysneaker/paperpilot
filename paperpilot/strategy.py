@@ -1,10 +1,14 @@
-"""Signal logic for the weekly 200-day-average rule.
+"""Signal logic for the 200-day-average rule, at a weekly or daily cadence.
 
-Rule: on the last trading session of each calendar (ISO) week, compare that
-session's close with the simple average of the last ``window`` closes
-(including that close). Close strictly above the average -> hold SPY;
-otherwise -> hold cash. The resulting target is acted on at the *next*
-session's open, never at the signal close.
+Rule: on a signal session, compare that session's close with the simple
+average of the last ``window`` closes (including that close). Close strictly
+above the average -> hold SPY; otherwise -> hold cash. The resulting target is
+acted on at the *next* session's open, never at the signal close.
+
+Cadence decides which sessions are signal sessions:
+
+- ``weekly``: the last trading session of each calendar (ISO) week.
+- ``daily``: every trading session.
 """
 
 from __future__ import annotations
@@ -53,16 +57,42 @@ def week_end_flags(dates: list[date]) -> list[bool]:
     return flags
 
 
-def weekly_signals(bars: list[Bar], window: int = 200) -> dict[int, bool]:
-    """Map week-end session index -> target (True = hold SPY, False = cash).
+CADENCES = ("weekly", "daily")
 
-    Only week-ends with a full ``window`` of closes are included.
+
+def signal_flags(dates: list[date], cadence: str = "weekly") -> list[bool]:
+    """True where a session is a signal session for ``cadence``.
+
+    As for the weekly flags, the final session in the data is never flagged:
+    there is no next open in the data at which its signal could be filled.
+    """
+    if cadence == "weekly":
+        return week_end_flags(dates)
+    if cadence == "daily":
+        return [i < len(dates) - 1 for i in range(len(dates))]
+    raise ValueError(f"unknown cadence {cadence!r}; expected one of {', '.join(CADENCES)}")
+
+
+def rule_signals(bars: list[Bar], window: int = 200, cadence: str = "weekly") -> dict[int, bool]:
+    """Map signal session index -> target (True = hold SPY, False = cash).
+
+    Only signal sessions with a full ``window`` of closes are included.
     """
     closes = [b.close for b in bars]
     avg = sma(closes, window)
-    flags = week_end_flags([b.date for b in bars])
+    flags = signal_flags([b.date for b in bars], cadence)
     return {
         i: closes[i] > avg[i]  # type: ignore[operator]
         for i in range(len(bars))
         if flags[i] and avg[i] is not None
     }
+
+
+def weekly_signals(bars: list[Bar], window: int = 200) -> dict[int, bool]:
+    """Week-end session index -> target (the weekly cadence of ``rule_signals``)."""
+    return rule_signals(bars, window, "weekly")
+
+
+def daily_signals(bars: list[Bar], window: int = 200) -> dict[int, bool]:
+    """Session index -> target for every session (the daily cadence of ``rule_signals``)."""
+    return rule_signals(bars, window, "daily")

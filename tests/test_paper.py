@@ -290,11 +290,70 @@ def test_stale_data_refuses(tmp_path):
     assert "latest completed session is 2026-12-18" in out
 
 
-def test_midweek_run_refuses(tmp_path):
+def test_weekly_cadence_midweek_run_refuses(tmp_path):
+    fake = FakeAlpaca()
+    wed = write_csv(tmp_path / "wed.csv", True, end=date(2026, 12, 16))
+    code, out, _ = run(tmp_path, fake, csv=wed, now=datetime(2026, 12, 16, 18, 0, tzinfo=NY),
+                       extra=["--cadence", "weekly"])
+    assert code == paper.EXIT_STALE and "not the last session of its week" in out
+    assert fake.submitted == []
+
+
+def test_daily_cadence_trades_midweek(tmp_path):
+    # Daily is the default: Wednesday's close is a signal; the order targets Thursday's open.
     fake = FakeAlpaca()
     wed = write_csv(tmp_path / "wed.csv", True, end=date(2026, 12, 16))
     code, out, _ = run(tmp_path, fake, csv=wed, now=datetime(2026, 12, 16, 18, 0, tzinfo=NY))
-    assert code == paper.EXIT_STALE and "not the last session of its week" in out
+    assert code == paper.EXIT_OK and len(fake.submitted) == 1
+    assert fake.submitted[0]["client_order_id"] == "paperpilot-SPY-2026-12-16-buy"
+    assert "daily signal 2026-12-16" in out and "targets the 2026-12-17 open" in out
+
+
+def test_daily_order_id_is_per_signal_day(tmp_path):
+    # Tuesday's order exists; Wednesday's signal gets its own ID, and a Wednesday
+    # rerun sees its own order and does not resubmit.
+    tue = paper.Signal(date(2026, 12, 15), 110.0, 100.0, True, date(2026, 12, 16))
+    wed = paper.Signal(date(2026, 12, 16), 110.0, 100.0, True, date(2026, 12, 17))
+    assert paper.client_order_id(tue) != paper.client_order_id(wed)
+    fake = FakeAlpaca()
+    csv = write_csv(tmp_path / "wed.csv", True, end=date(2026, 12, 16))
+    now = datetime(2026, 12, 16, 18, 0, tzinfo=NY)
+    assert run(tmp_path, fake, csv=csv, now=now)[0] == paper.EXIT_OK
+    code, out, asked = run(tmp_path, fake, csv=csv, now=now)
+    assert code == paper.EXIT_OK and len(fake.submitted) == 1 and "already exists" in out and asked == []
+
+
+def test_daily_unchanged_signal_places_no_order(tmp_path):
+    fake = FakeAlpaca(positions=[{"symbol": "SPY", "qty": "3", "side": "long"}])
+    csv = write_csv(tmp_path / "wed.csv", True, end=date(2026, 12, 16))
+    code, out, asked = run(tmp_path, fake, csv=csv, now=datetime(2026, 12, 16, 18, 0, tzinfo=NY))
+    assert code == paper.EXIT_OK and fake.submitted == [] and asked == [] and "signal unchanged" in out
+
+
+def test_daily_signal_before_holiday_targets_next_session():
+    # Thanksgiving 2026-11-26 is closed: Wednesday's signal targets Friday's (early-close) open.
+    from paperpilot.data import Bar
+    days = sessions_between(date(2025, 11, 3), date(2026, 11, 25))
+    bars = [Bar(date=d, open=100.0, close=100.0 + i) for i, d in enumerate(days)]
+    sig = paper.evaluate_signal(bars, datetime(2026, 11, 26, 12, 0, tzinfo=NY))
+    assert sig.signal_date == date(2026, 11, 25) and sig.target_session == date(2026, 11, 27)
+    assert sig.cadence == "daily"
+
+
+def test_daily_signal_after_early_close():
+    # Fri 2026-11-27 closes at 13:00; by the 17:15 run it is the latest completed session.
+    from paperpilot.data import Bar
+    days = sessions_between(date(2025, 11, 3), date(2026, 11, 27))
+    bars = [Bar(date=d, open=100.0, close=100.0 + i) for i, d in enumerate(days)]
+    sig = paper.evaluate_signal(bars, datetime(2026, 11, 27, 17, 15, tzinfo=NY))
+    assert sig.signal_date == date(2026, 11, 27) and sig.target_session == date(2026, 11, 30)
+
+
+def test_unknown_cadence_rejected():
+    with pytest.raises(ValueError):
+        paper.evaluate_signal([], SAT_NOON, cadence="hourly")
+    with pytest.raises(SystemExit):
+        paper.build_parser().parse_args(["--cadence", "hourly"])
 
 
 def test_friday_before_close_refuses(tmp_path):
@@ -314,7 +373,7 @@ def test_holiday_shortened_week_signal_on_thursday():
     days = sessions_between(date(2025, 4, 1), date(2026, 4, 2))
     from paperpilot.data import Bar
     bars = [Bar(date=d, open=100.0, close=100.0 + i) for i, d in enumerate(days)]
-    sig = paper.evaluate_signal(bars, datetime(2026, 4, 4, 10, 0, tzinfo=NY))
+    sig = paper.evaluate_signal(bars, datetime(2026, 4, 4, 10, 0, tzinfo=NY), cadence="weekly")
     assert sig.signal_date == date(2026, 4, 2) and sig.target_session == date(2026, 4, 6) and sig.hold
 
 
@@ -324,8 +383,20 @@ def test_signal_matches_backtest_rule():
     days = sessions_between(date(2025, 6, 2), date(2026, 12, 21))  # includes the following Monday
     bars = [Bar(date=d, open=100.0, close=100 + 10 * ((i * 37) % 11) / 11) for i, d in enumerate(days)]
     i = days.index(date(2026, 12, 18))
-    sig = paper.evaluate_signal(bars[: i + 1], SAT_NOON)
+    sig = paper.evaluate_signal(bars[: i + 1], SAT_NOON, cadence="weekly")
     assert sig.hold == weekly_signals(bars, 200)[i]
+
+
+def test_daily_signal_matches_backtest_rule():
+    from paperpilot.data import Bar
+    from paperpilot.strategy import daily_signals
+    days = sessions_between(date(2025, 6, 2), date(2026, 12, 21))
+    bars = [Bar(date=d, open=100.0, close=100 + 10 * ((i * 37) % 11) / 11) for i, d in enumerate(days)]
+    sigs = daily_signals(bars, 200)
+    for d in (date(2026, 12, 14), date(2026, 12, 15), date(2026, 12, 16), date(2026, 12, 17)):
+        i = days.index(d)
+        sig = paper.evaluate_signal(bars[: i + 1], datetime.combine(d, datetime.min.time(), NY).replace(hour=18))
+        assert sig.hold == sigs[i]
 
 
 def test_synthetic_data_refused(tmp_path):

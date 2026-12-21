@@ -1,12 +1,16 @@
-"""Weekly Alpaca **paper** trading step for the locked 200-day rule.
+"""Alpaca **paper** trading step for the locked 200-day rule.
 
-Run once a week after the week's final close (normally Friday evening or the
-weekend):
+Daily cadence (the default): run after every trading session's close and
+before the next session's open:
 
     python -m paperpilot.paper --refresh
 
-It downloads/loads daily SPY data, computes this week's signal with the same
-rule as the backtest (week's last close vs its 200-session simple average),
+Weekly cadence (``--cadence weekly``): run once a week after the week's final
+close (normally Friday evening or the weekend).
+
+It downloads/loads daily SPY data, computes the signal with the same rule as
+the backtest (signal close vs its 200-session simple average; the signal close
+is the latest session for daily, the week's last session for weekly),
 compares it with the paper account, and, only if the position should change,
 proposes ONE order and waits for you to type ``yes`` before submitting it to
 Alpaca Paper. The order is a day market order that targets the next
@@ -16,12 +20,13 @@ is whatever Alpaca Paper gives at/after that open.
 Safety:
 - Paper only: the only accepted base URL is Alpaca's paper endpoint, and the
   account number must be a paper account ("PA..."), or the program refuses.
-- Deterministic client order ID per signal + checks of existing orders and
+- Deterministic client order ID per signal day + checks of existing orders and
   positions, so reruns cannot duplicate an order.
 - Kill switch: a ``KILL_SWITCH`` file (or ``PAPERPILOT_KILL_SWITCH=1``) blocks
   every submission.
-- Stale-data check: data must end at the latest completed session, that
-  session must be the last of its week, and the next open must not have passed.
+- Stale-data check: data must end at the latest completed session, the next
+  open must not have passed, and (weekly cadence only) that session must be
+  the last of its week.
 - Append-only JSONL log of signals, proposals, approvals and orders.
 - Long-only, SPY only, one position, fractional shares; buys are capped at the
   pilot budget (default $500) and at the account's cash.
@@ -47,6 +52,7 @@ from paperpilot.alpaca import (
 )
 from paperpilot.data import Bar, DataError, load_csv
 from paperpilot.exchange_calendar import is_session
+from paperpilot.strategy import CADENCES
 
 try:
     from zoneinfo import ZoneInfo
@@ -63,8 +69,9 @@ SESSION_COMPLETE_AFTER = time(16, 15)  # same cutoff as scripts/download_spy.py
 CASH_BUFFER = 0.005  # keep 0.5% of cash unspent so a market buy is not rejected
 MIN_NOTIONAL = 1.00  # Alpaca's minimum notional for fractional orders
 DEFAULT_BUDGET = 500.00  # pilot budget: the most any buy may spend
+DEFAULT_CADENCE = "daily"
 MAX_APPROVAL_ROUNDS = 3
-# Alpaca order states meaning the week's order will not (fully) execute.
+# Alpaca order states meaning the signal's order will not (fully) execute.
 FAILED_ORDER_STATUSES = {"rejected", "canceled", "cancelled", "expired", "suspended", "stopped"}
 KILL_ENV = "PAPERPILOT_KILL_SWITCH"
 
@@ -100,16 +107,26 @@ def latest_completed_session(now: datetime, extra_closures=()) -> date:
 
 
 @dataclass(frozen=True)
-class WeeklySignal:
+class Signal:
     signal_date: date
     close: float
     sma: float
     hold: bool  # True = hold SPY, False = cash
     target_session: date  # the order targets this session's open
+    cadence: str = DEFAULT_CADENCE
 
     @property
     def target(self) -> str:
         return "SPY" if self.hold else "cash"
+
+
+WeeklySignal = Signal  # earlier name, kept for compatibility
+
+
+def require_cadence(cadence: str) -> str:
+    if cadence not in CADENCES:
+        raise ValueError(f"unknown cadence {cadence!r}; expected one of {', '.join(CADENCES)}")
+    return cadence
 
 
 def check_before_open(session: date, now: datetime) -> None:
@@ -119,8 +136,14 @@ def check_before_open(session: date, now: datetime) -> None:
         raise StaleDataError(f"too late: the targeted open ({session} 09:30 New York) has already passed")
 
 
-def evaluate_signal(bars: list[Bar], now: datetime, extra_closures=(), window: int = WINDOW) -> WeeklySignal:
-    """This week's signal, or StaleDataError if it cannot be acted on now."""
+def evaluate_signal(bars: list[Bar], now: datetime, extra_closures=(), window: int = WINDOW,
+                    cadence: str = DEFAULT_CADENCE) -> Signal:
+    """The current signal, or StaleDataError if it cannot be acted on now.
+
+    Daily: the latest completed session is the signal session. Weekly: it must
+    also be the last session of its ISO week.
+    """
+    require_cadence(cadence)
     if now.tzinfo is None:
         raise ValueError("now must be timezone-aware")
     if len(bars) < window:
@@ -133,19 +156,21 @@ def evaluate_signal(bars: list[Bar], now: datetime, extra_closures=(), window: i
             "refresh the data (scripts/download_spy.py or --refresh)"
         )
     nxt = _next_session(last.date, extra_closures)
-    if nxt.isocalendar()[:2] == last.date.isocalendar()[:2]:
+    if cadence == "weekly" and nxt.isocalendar()[:2] == last.date.isocalendar()[:2]:
         raise StaleDataError(
             f"{last.date} is not the last session of its week; run after the week's final close "
             f"(next week's signal is on its last session)"
         )
     check_before_open(nxt, now)
     sma = sum(b.close for b in bars[-window:]) / window
-    return WeeklySignal(signal_date=last.date, close=last.close, sma=sma, hold=last.close > sma, target_session=nxt)
+    return Signal(signal_date=last.date, close=last.close, sma=sma, hold=last.close > sma, target_session=nxt,
+                  cadence=cadence)
 
 
 # --------------------------------------------------------------------------- order planning
 
-def client_order_id(signal: WeeklySignal) -> str:
+def client_order_id(signal: Signal) -> str:
+    """One ID per signal day and side: a rerun for the same signal can never add a second order."""
     return f"paperpilot-{SYMBOL}-{signal.signal_date.isoformat()}-{'buy' if signal.hold else 'sell'}"
 
 
@@ -164,7 +189,7 @@ def check_paper_account(account: dict) -> None:
         raise RefusedError("account is blocked from trading")
 
 
-def plan_order(signal: WeeklySignal, account: dict, positions: list[dict],
+def plan_order(signal: Signal, account: dict, positions: list[dict],
                open_orders: list[dict], existing: dict | None,
                budget: float = DEFAULT_BUDGET) -> OrderPlan:
     check_paper_account(account)
@@ -172,10 +197,10 @@ def plan_order(signal: WeeklySignal, account: dict, positions: list[dict],
     if existing is not None:
         status = str(existing.get("status", "")).lower()
         if status in FAILED_ORDER_STATUSES:
-            # This week's order did not go through. Never place a replacement
+            # This signal's order did not go through. Never place a replacement
             # automatically: a person has to look at why.
             raise RefusedError(
-                f"this week's order {cid} was {status}; not placing a replacement automatically "
+                f"this signal's order {cid} was {status}; not placing a replacement automatically "
                 "(check the Alpaca paper dashboard)"
             )
         return OrderPlan("none", f"order {cid} already exists (status {status}); not resubmitting")
@@ -242,12 +267,12 @@ def kill_switch_reason(path: str | Path, env: dict[str, str] | None = None) -> s
 
 @dataclass
 class Outcome:
-    """Result of one weekly run, for the CLI exit code and for notifications."""
+    """Result of one signal run, for the CLI exit code and for notifications."""
 
     code: int
     status: str  # stale | no_order | blocked | dry_run | not_approved | submitted | refused | config
     message: str
-    signal: WeeklySignal | None = None
+    signal: Signal | None = None
     order: dict | None = None
     result: dict | None = None
 
@@ -266,6 +291,7 @@ def execute(
     extra_closures=(),
     dry_run: bool = False,
     approval_mode: str = "human",
+    cadence: str = DEFAULT_CADENCE,
 ) -> Outcome:
     """Signal -> plan -> approval -> revalidation -> at most one PAPER order.
 
@@ -280,7 +306,7 @@ def execute(
 
     # Signal from complete, fresh, real data.
     try:
-        signal = evaluate_signal(data.bars, clock(), extra_closures)
+        signal = evaluate_signal(data.bars, clock(), extra_closures, cadence=cadence)
     except StaleDataError as exc:
         log.write("stale", reason=str(exc))
         return done(EXIT_STALE, "stale", f"not trading: {exc}")
@@ -288,7 +314,7 @@ def execute(
         log.write("stale", reason="synthetic data")
         return done(EXIT_STALE, "stale", "not trading: the CSV is SYNTHETIC; use real SPY data")
     log.write("signal", **{k: str(v) if isinstance(v, date) else v for k, v in asdict(signal).items()})
-    say(f"signal {signal.signal_date}: close {signal.close:.2f} vs 200-day avg {signal.sma:.2f} "
+    say(f"{signal.cadence} signal {signal.signal_date}: close {signal.close:.2f} vs 200-day avg {signal.sma:.2f} "
         f"-> target {signal.target}; any order targets the {signal.target_session} open")
 
     # Account state -> at most one order.
@@ -412,7 +438,7 @@ def positive_budget(text: str) -> float:
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="paperpilot-paper",
-        description="Weekly signal -> at most one Alpaca PAPER order, submitted only after you type yes.",
+        description="Daily (or weekly) signal -> at most one Alpaca PAPER order, submitted only after you type yes.",
     )
     p.add_argument("--csv", default=str(ROOT / "data" / "spy_daily.csv"), help="real SPY daily CSV")
     p.add_argument("--refresh", action="store_true", help="download fresh SPY data first")
@@ -422,6 +448,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help="if this file exists, no order is submitted")
     p.add_argument("--budget", type=positive_budget, default=DEFAULT_BUDGET,
                    help="pilot budget: maximum dollars any buy may spend (default 500)")
+    p.add_argument("--cadence", choices=CADENCES, default=DEFAULT_CADENCE,
+                   help="daily: signal on every session's close (default); weekly: only on the week's last session")
     p.add_argument("--dry-run", action="store_true", help="show the proposal, never ask or submit")
     p.add_argument("--extra-closure", type=date.fromisoformat, action="append", default=[],
                    metavar="YYYY-MM-DD", help="unscheduled exchange closure (repeatable)")
@@ -457,7 +485,7 @@ def run(
     except AlpacaError as exc:
         say(f"error: {exc}")
         return EXIT_CONFIG
-    log.write("start", base_url=creds.base_url, dry_run=args.dry_run)
+    log.write("start", base_url=creds.base_url, dry_run=args.dry_run, cadence=args.cadence)
 
     # 2. Data.
     if args.refresh and _refresh_data(args.csv) != 0:
@@ -483,6 +511,7 @@ def run(
         data, creds=creds, client_factory=client_factory, clock=clock, log=log,
         kill_switch=lambda: kill_switch_reason(args.kill_switch, env), approve=typed_yes, say=say,
         budget=args.budget, extra_closures=args.extra_closure, dry_run=args.dry_run, approval_mode="human",
+        cadence=args.cadence,
     )
     return outcome.code
 

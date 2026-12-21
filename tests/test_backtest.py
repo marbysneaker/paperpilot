@@ -345,3 +345,91 @@ def test_nyse_calendar_rules():
     assert is_session(date(1997, 1, 20))               # MLK Day not observed before 1998
     assert not is_session(date(1998, 1, 19))
     assert calendar_mismatches([date(2024, 1, 2), date(2024, 1, 4)]) == ([date(2024, 1, 3)], [])
+
+
+# --------------------------------------------------------------------------- daily cadence
+
+from paperpilot.strategy import daily_signals, signal_flags  # noqa: E402
+
+
+def test_daily_flags_every_session_but_the_last():
+    dates = weekdays(date(2024, 1, 1), 7)
+    assert signal_flags(dates, "daily") == [True] * 6 + [False]
+    assert signal_flags(dates, "weekly") == week_end_flags(dates)
+    with pytest.raises(ValueError):
+        signal_flags(dates, "hourly")
+
+
+def test_daily_no_same_close_fills_on_bundled_data():
+    data = load_csv(DEFAULT_CSV)
+    for per in split_periods(data.bars, 200):
+        rep = run_period(data, per, capital=500, costs=CostModel(), stress_factor=2, dividends=True,
+                         window=200, cadences=("daily",))
+        rule = rep.results["base"]["daily 200d rule"]
+        changes = [t for t in rule.trades if t.reason == "signal"]
+        assert changes
+        for t in changes:
+            # a change seen on close i is filled at exactly the open of session i + 1
+            assert t.fill_index == t.signal_index + 1 and t.fill_date > t.signal_date
+            assert t.price == data.bars[t.fill_index].open
+
+
+def test_daily_acts_midweek_where_weekly_waits():
+    # 5-day SMA; Tuesday's close drops below -> daily sells Wednesday open, weekly waits for Friday.
+    dates = weekdays(date(2024, 1, 1), 20)  # Mon 2024-01-01 ...
+    closes = [100 + i for i in range(11)] + [80] * 9  # index 11 = Tue 2024-01-16
+    opens = [c + 0.5 for c in closes]
+    bars = make_bars(dates, closes, opens)
+    daily_t, daily_s = strategy_targets(bars, 5, 19, 5, "daily")
+    daily = simulate(bars, 5, 19, daily_t, daily_s, name="d", capital=500, costs=ZERO, dividends=False)
+    weekly = run_rule(bars, 5, 19, window=5)
+    d_sell = next(t for t in daily.trades if t.side == "sell")
+    w_sell = next(t for t in weekly.trades if t.side == "sell")
+    assert d_sell.signal_date == dates[11] and d_sell.fill_date == dates[12]
+    assert w_sell.signal_date == dates[14] and w_sell.fill_date == dates[15]  # Fri -> Mon
+
+
+def test_daily_holiday_skips_to_next_session():
+    # Good Friday 2024-03-29 closed: Thursday's daily signal fills Monday's open.
+    gf = date(2024, 3, 29)
+    dates = weekdays(date(2024, 3, 1), 25, skip={gf})
+    closes = [100 + i for i in range(len(dates))]
+    thu = dates.index(date(2024, 3, 28))
+    closes[thu] = 50  # crash on Thursday close
+    bars = make_bars(dates, closes)
+    t, s = strategy_targets(bars, 5, len(dates) - 1, 5, "daily")
+    res = simulate(bars, 5, len(dates) - 1, t, s, name="d", capital=500, costs=ZERO, dividends=False)
+    sell = next(x for x in res.trades if x.side == "sell")
+    assert sell.signal_date == date(2024, 3, 28) and sell.fill_date == date(2024, 4, 1)
+
+
+def test_daily_unchanged_signal_does_not_trade():
+    dates = weekdays(date(2024, 1, 1), 40)
+    bars = make_bars(dates, [100 + i for i in range(40)])  # always above the SMA
+    t, s = strategy_targets(bars, 5, 39, 5, "daily")
+    res = simulate(bars, 5, 39, t, s, name="d", capital=500, costs=ZERO, dividends=False)
+    assert [x.reason for x in res.trades] == ["entry"]
+    assert len(daily_signals(bars, 5)) == 40 - 5  # every full-window session but the last
+
+
+def test_both_cadences_share_periods_and_buy_and_hold():
+    data = load_csv(DEFAULT_CSV)
+    ins, test = split_periods(data.bars, 200)
+    kw = dict(capital=500, costs=CostModel(), stress_factor=2, dividends=True, window=200)
+    both = run_period(data, test, cadences=("weekly", "daily"), **kw)
+    weekly_only = run_period(data, test, **kw)
+    assert set(both.results["base"]) == {"weekly 200d rule", "daily 200d rule", "buy and hold"}
+    for scen in both.results:
+        for acct in ("weekly 200d rule", "buy and hold"):
+            assert both.results[scen][acct].final_value == weekly_only.results[scen][acct].final_value
+    with pytest.raises(ValueError):
+        run_period(data, test, cadences=("hourly",), **kw)
+
+
+def test_cli_cadence_option(capsys):
+    assert main(["--cadence", "daily"]) == 0
+    out = capsys.readouterr().out
+    assert "daily 200d rule" in out and "weekly 200d rule" not in out
+    assert main([]) == 0  # default: both side by side
+    out = capsys.readouterr().out
+    assert "daily 200d rule" in out and "weekly 200d rule" in out and "SYNTHETIC" in out

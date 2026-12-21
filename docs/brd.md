@@ -1,4 +1,10 @@
-# BRD summary: weekly 200-day-average SPY backtest (v0.1)
+# BRD summary: 200-day-average SPY rule, backtest to automatic paper trading
+
+Phases 1 to 3 below were written for the weekly cadence. Phase 4 (at the end)
+moves paper trading to a daily cadence and keeps weekly as an option; where
+Phase 4 differs from an earlier requirement, Phase 4 wins.
+
+## Phase 1: weekly 200-day-average SPY backtest (v0.1)
 
 ## Purpose
 Give a single user a local, reproducible way to judge whether a simple weekly
@@ -97,3 +103,35 @@ The owner asked for PaperPilot to run automatically. Deployed by the owner with 
 | A11 | Audit keys include the run ID and puts are conditional, so concurrent runs cannot overwrite records. |
 | A12 | Weekend retries on Saturday and Sunday at 10:15 New York act only if this week's signal run hasn't finished and the next open hasn't passed; duplicate-order protection applies. Finished means submitted, no order needed, or a kill-switch value other than `off` was actually read. An unreadable kill switch still blocks the order, but is alerted and leaves the week open for a retry that needs a fresh read of `off`. |
 | A13 | If this week's order (same client order ID) was rejected, canceled or expired, the run reports it as needing attention (alert, week not finished) and never places a replacement automatically; the CLI refuses the same way. |
+
+## Phase 4: daily cadence (v0.4)
+
+The owner asked PaperPilot to decide every trading day instead of weekly. The
+rule itself is unchanged (R3, R4); only which closes are signal closes changes.
+
+Backtest on real SPY (same data and held-out split as Phase 2; $500 per period;
+cash dividends, not reinvested; switches = entry + signal changes):
+
+| period | costs | daily rule | weekly rule | buy and hold |
+|---|---|---|---|---|
+| held-out 2017-01-11 to 2026-12-18 | base | +139.78% / −22.62% / 62 | +157.90% / −20.78% / 34 | +248.47% / −32.21% / 1 |
+| held-out | 2x | +132.48% / −23.39% / 62 | +153.56% / −21.25% / 34 | +248.13% / −32.21% / 1 |
+| in-sample 1993-11-15 to 2017-01-10 | base | +392.86% / −29.30% / 165 | +322.48% / −30.79% / 85 | +497.48% / −47.24% / 1 |
+| in-sample | 2x | +353.68% / −30.70% / 165 | +304.76% / −31.41% / 85 | +496.94% / −47.24% / 1 |
+
+(net return / max drawdown / switches). On the held-out period the daily rule
+did worse than the weekly rule on both return and drawdown; in-sample it did
+better. The owner chose daily for paper trading.
+
+| # | Requirement |
+|---|-------------|
+| D1 | Cadence is an option everywhere: `daily` signals on every session's close, `weekly` on the week's last session (R2). Backtest default: both side by side (`--cadence both`); paper CLI and Lambda default: `daily`. Weekly stays available. |
+| D2 | The backtest reports daily, weekly and buy-and-hold on the same in-sample and held-out periods (the split is computed from the weekly cadence, so it is identical for every account), at base and stressed costs. |
+| D3 | Daily: a change seen on close *i* is filled at the open of session *i + 1* (the next real session across holidays); an unchanged signal trades nothing (R4, R5). |
+| D4 | Paper step (P1, P7): the latest completed session is the signal session; the order targets the next session's open, which must not have passed. The weekly-only "last session of its week" check applies only with `--cadence weekly`. All other safety checks are unchanged (P2 to P6, P8 to P11; A2 to A6, A8, A10, A11). |
+| D5 | The client order ID stays `paperpilot-SPY-<signal date>-<buy|sell>`, so it is unique per signal day; reruns for the same day cannot duplicate. A rejected/canceled/expired order is never replaced for that day (A13); the next session's signal is evaluated afresh. |
+| D6 | Lambda (A1): runs after every session's close, weekdays 17:15 New York, which is after the 16:00 close and any 13:00 early close. On a holiday the latest completed session is the previous one, whose run is already done, so the run is a no-op. `CADENCE` (`daily` default, `weekly` with `-c cadence=weekly`) is validated in CDK and in the Lambda. |
+| D7 | Done records (A9, A12): `DAYDONE/<signal date>` for daily, `WEEKDONE/<signal date>` for weekly; same meaning of finished. A done record under either cadence finishes that signal date for both, so a cadence cutover never re-decides a date already finished (e.g. a weekly run stopped by the kill switch is not placed by a daily retry). |
+| D8 | Retries (replacing A12's weekend retries): every day 07:15 New York, before the next 09:30 open, acting only if the latest signal's run hasn't finished. |
+| D9 | Missed-run detection (A9): the 08:00 New York pre-open check runs every weekday and alerts if the latest signal has no done record and targets today's open (New York date); on a holiday it stays quiet and the targeted day's check decides. The "no completed run" alarm (A7) tightens from 4 days to 2, since the retry runs every day. |
+| D10 | The Lambda has no dry-run mode. A manual invoke is a real run that can finish the current signal day; the local `--dry-run` is the way to check keys. |

@@ -93,7 +93,11 @@ ENV = {
     "TABLE_NAME": "paperpilot",
     "TOPIC_ARN": "arn:aws:sns:us-east-1:111111111111:paperpilot",
     "BUDGET": "500",
+    # The tests above the daily section were written for the weekly cadence and
+    # keep covering it; the daily section below uses DAILY_ENV.
+    "CADENCE": "weekly",
 }
+DAILY_ENV = {**ENV, "CADENCE": "daily"}
 
 
 def make(tmp_path, now, *, rising=True, data_end=None, alpaca=None, ssm=None, secrets=None,
@@ -129,7 +133,7 @@ def make(tmp_path, now, *, rising=True, data_end=None, alpaca=None, ssm=None, se
     (datetime(2026, 4, 2, 17, 15, tzinfo=NY), True),       # Thursday before Good Friday
 ])
 def test_signal_window(now, inside):
-    assert lam.in_signal_window(now)[0] is inside
+    assert lam.in_signal_window(now, cadence="weekly")[0] is inside
 
 
 def test_outside_window_is_a_quiet_heartbeat(tmp_path):
@@ -287,6 +291,10 @@ def test_cdk_stack_matches_python_side():
     assert "://api.alpaca.markets" not in ts
     # weekday 17:15 New York schedule; the handler itself decides the signal window
     assert 'SCHEDULE = "cron(15 17 ? * MON-FRI *)"' in ts and 'SCHEDULE_TZ = "America/New_York"' in ts
+    # the cadences the stack accepts are the ones the handler understands
+    stack_cadences = re.search(r'CADENCES = \[([^\]]+)\]', ts).group(1).replace('"', "").replace(" ", "")
+    assert sorted(stack_cadences.split(",")) == sorted(lam.DONE_PK)
+    assert 'DEFAULT_CADENCE = "daily"' in ts
 
 
 
@@ -368,10 +376,10 @@ def test_blocked_counts_as_done_but_stale_does_not(tmp_path):
     table = FakeTable()
     out, _, _ = run_at(tmp_path, FRI, table, ssm=FakeSSM("on"))
     assert out["status"] == "blocked"
-    assert lam.week_done(table, date(2026, 12, 18))["status"] == "blocked"
+    assert lam.signal_done(table, date(2026, 12, 18), "weekly")["status"] == "blocked"
     table2 = FakeTable()
     run_at(tmp_path, FRI, table2, data_end=date(2026, 12, 17))
-    assert lam.week_done(table2, date(2026, 12, 18)) is None
+    assert lam.signal_done(table2, date(2026, 12, 18), "weekly") is None
 
 
 def test_non_yahoo_data_refused(tmp_path):
@@ -444,7 +452,7 @@ def test_unreadable_kill_switch_alerts_and_does_not_finish_week(tmp_path):
     table = FakeTable()
     out, deps, alpaca = run_at(tmp_path, FRI, table, ssm=FakeSSM(fail=True))
     assert out["status"] == "kill_switch_unreadable" and alpaca.submitted == []
-    assert lam.week_done(table, date(2026, 12, 18)) is None
+    assert lam.signal_done(table, date(2026, 12, 18), "weekly") is None
     assert "RunProblem" in deps.cloudwatch.metrics
     assert "needs attention" in deps.sns.messages[0]["message"]
     assert "kill_switch_unreadable" in table.events()
@@ -463,14 +471,14 @@ def test_weekend_retry_after_unreadable_kill_switch_needs_fresh_off(tmp_path):
     sun = datetime(2026, 12, 20, 10, 15, tzinfo=NY)
     out, _, alpaca = run_at(tmp_path, sun, table, ssm=FakeSSM("off"), data_end=date(2026, 12, 18))
     assert out["status"] == "submitted" and len(alpaca.submitted) == 1
-    assert lam.week_done(table, date(2026, 12, 18))["status"] == "submitted"
+    assert lam.signal_done(table, date(2026, 12, 18), "weekly")["status"] == "submitted"
 
 
 def test_kill_switch_confirmed_on_still_finishes_week(tmp_path):
     table = FakeTable()
     out, deps, _ = run_at(tmp_path, FRI, table, ssm=FakeSSM("on"))
     assert out["status"] == "blocked"
-    assert lam.week_done(table, date(2026, 12, 18))["status"] == "blocked"
+    assert lam.signal_done(table, date(2026, 12, 18), "weekly")["status"] == "blocked"
 
 
 def test_read_fails_then_value_read_on_is_deliberate_block(tmp_path):
@@ -493,7 +501,7 @@ def test_failed_weekly_order_needs_attention_and_is_not_replaced(tmp_path, statu
     table = FakeTable()
     out, deps, _ = run_at(tmp_path, FRI, table, alpaca=alpaca)
     assert out["status"] == "refused" and alpaca.submitted == []
-    assert lam.week_done(table, date(2026, 12, 18)) is None
+    assert lam.signal_done(table, date(2026, 12, 18), "weekly") is None
     assert f"was {status}" in deps.sns.messages[0]["message"]
     assert "needs attention" in deps.sns.messages[0]["message"]
     assert "RunProblem" in deps.cloudwatch.metrics
@@ -510,4 +518,195 @@ def test_live_or_filled_weekly_order_is_done(tmp_path, status):
     table = FakeTable()
     out, _, _ = run_at(tmp_path, FRI, table, alpaca=alpaca)
     assert out["status"] == "no_order" and alpaca.submitted == []
-    assert lam.week_done(table, date(2026, 12, 18))["status"] == "no_order"
+    assert lam.signal_done(table, date(2026, 12, 18), "weekly")["status"] == "no_order"
+
+
+# --------------------------------------------------------------------------- daily cadence
+
+TUE = datetime(2026, 12, 15, 17, 15, tzinfo=NY)
+WED = datetime(2026, 12, 16, 17, 15, tzinfo=NY)
+
+
+def daily_run(tmp_path, now, table, alpaca=None, **kw):
+    deps, alpaca = make(tmp_path, now, table=table, alpaca=alpaca, env=DAILY_ENV, **kw)
+    return lam.handler({"mode": "trade"}, None, deps), deps, alpaca
+
+
+def daily_check(tmp_path, now, table):
+    deps, _ = make(tmp_path, now, table=table, env=DAILY_ENV)
+    return lam.handler({"mode": "check"}, None, deps), deps
+
+
+def test_default_cadence_is_daily():
+    env = {k: v for k, v in ENV.items() if k != "CADENCE"}
+    assert lam.lambda_cadence(env) == "daily"
+    with pytest.raises(lam.ConfigError):
+        lam.lambda_cadence({**ENV, "CADENCE": "hourly"})
+
+
+def test_bad_cadence_env_fails_loudly(tmp_path):
+    deps, alpaca = make(tmp_path, WED, env={**ENV, "CADENCE": "hourly"})
+    with pytest.raises(lam.ConfigError):
+        lam.handler({}, None, deps)
+    assert alpaca.submitted == [] and "FAILED" in deps.sns.messages[0]["subject"]
+
+
+@pytest.mark.parametrize("now, inside, last", [
+    (datetime(2026, 12, 14, 17, 15, tzinfo=NY), True, date(2026, 12, 14)),   # Monday
+    (WED, True, date(2026, 12, 16)),                                         # midweek
+    (datetime(2026, 12, 16, 15, 0, tzinfo=NY), False, date(2026, 12, 15)),   # before the close: open passed
+    (datetime(2026, 12, 17, 7, 15, tzinfo=NY), True, date(2026, 12, 16)),    # pre-open retry
+    (datetime(2026, 12, 17, 9, 31, tzinfo=NY), False, date(2026, 12, 16)),   # after the open
+    (datetime(2026, 12, 19, 7, 15, tzinfo=NY), True, date(2026, 12, 18)),    # Saturday retry of Friday
+    (datetime(2026, 11, 26, 17, 15, tzinfo=NY), True, date(2026, 11, 25)),   # Thanksgiving: Wednesday's signal
+    (datetime(2026, 11, 27, 17, 15, tzinfo=NY), True, date(2026, 11, 27)),   # early close (13:00) Friday
+])
+def test_daily_signal_window(now, inside, last):
+    got_inside, got_last, _ = lam.in_signal_window(now, cadence="daily")
+    assert got_inside is inside and got_last == last
+
+
+def test_daily_runs_every_session_with_per_day_order_ids(tmp_path):
+    table = FakeTable()
+    # Tuesday: cash -> buy.  Wednesday: still above the average, already long -> no order.
+    alpaca = FakeAlpaca(cash=100_000.0)
+    out, deps, _ = daily_run(tmp_path, TUE, table, alpaca=alpaca)
+    assert out["status"] == "submitted" and out["signal_date"] == "2026-12-15"
+    assert alpaca.submitted[0]["client_order_id"] == "paperpilot-SPY-2026-12-15-buy"
+    assert alpaca.submitted[0]["notional"] == "500.00"
+    assert "daily signal 2026-12-15" in deps.sns.messages[0]["subject"]
+    alpaca.positions = [{"symbol": "SPY", "qty": "0.75", "side": "long"}]
+    out, _, _ = daily_run(tmp_path, WED, table, alpaca=alpaca)
+    assert out["status"] == "no_order" and len(alpaca.submitted) == 1
+    done = {i["sk"]: i["status"] for i in table.items if i["pk"] == "DAYDONE"}
+    assert done == {"2026-12-15": "submitted", "2026-12-16": "no_order"}
+    assert not any(i["pk"] == "WEEKDONE" for i in table.items)
+    # Wednesday's signal flips to cash -> a separate, per-day sell order.
+    held = FakeAlpaca(positions=[{"symbol": "SPY", "qty": "0.75", "side": "long"}])
+    out, _, _ = daily_run(tmp_path, WED, FakeTable(), alpaca=held, rising=False)
+    assert held.submitted[0]["client_order_id"] == "paperpilot-SPY-2026-12-16-sell"
+
+
+def test_daily_pre_open_retry_runs_after_failed_evening(tmp_path):
+    table = FakeTable()
+    out, _, alpaca = daily_run(tmp_path, WED, table, fetch_ok=False)  # Yahoo down at 17:15
+    assert out["status"] == "stale" and alpaca.submitted == []
+    assert daily_check(tmp_path, datetime(2026, 12, 17, 6, 0, tzinfo=NY), table)[0]["status"] == "missing"
+    retry = datetime(2026, 12, 17, 7, 15, tzinfo=NY)
+    out, _, alpaca = daily_run(tmp_path, retry, table, data_end=date(2026, 12, 16))
+    assert out["status"] == "submitted" and alpaca.submitted[0]["client_order_id"] == "paperpilot-SPY-2026-12-16-buy"
+    out, _, again = daily_run(tmp_path, retry, table, data_end=date(2026, 12, 16))
+    assert out["status"] == "already_done" and again.creds is None
+    out, deps = daily_check(tmp_path, datetime(2026, 12, 17, 8, 0, tzinfo=NY), table)
+    assert out["status"] == "ok" and deps.sns.messages == []
+
+
+def test_daily_pre_open_retry_skips_when_evening_run_succeeded(tmp_path):
+    table = FakeTable()
+    assert daily_run(tmp_path, WED, table)[0]["status"] == "submitted"
+    out, deps, alpaca = daily_run(tmp_path, datetime(2026, 12, 17, 7, 15, tzinfo=NY), table,
+                                  data_end=date(2026, 12, 16))
+    assert out["status"] == "already_done" and alpaca.creds is None and deps.sns.messages == []
+
+
+def test_daily_holiday_run_is_quiet(tmp_path):
+    # Thanksgiving 17:15: latest completed session is Wednesday, already done.
+    table = FakeTable()
+    wed = datetime(2026, 11, 25, 17, 15, tzinfo=NY)
+    assert daily_run(tmp_path, wed, table)[0]["status"] == "submitted"
+    out, deps, alpaca = daily_run(tmp_path, datetime(2026, 11, 26, 17, 15, tzinfo=NY), table,
+                                  data_end=date(2026, 11, 25))
+    assert out["status"] == "already_done" and alpaca.creds is None
+    assert deps.cloudwatch.metrics == ["RunCompleted"]
+
+
+def test_daily_early_close_trades_after_close(tmp_path):
+    out, _, alpaca = daily_run(tmp_path, datetime(2026, 11, 27, 17, 15, tzinfo=NY), FakeTable())
+    assert out["status"] == "submitted" and out["signal_date"] == "2026-11-27"
+    assert alpaca.submitted[0]["client_order_id"] == "paperpilot-SPY-2026-11-27-buy"
+
+
+def test_daily_check_runs_every_trading_day(tmp_path):
+    # No run recorded for Tuesday's close: Wednesday 08:00 alerts (not just Mondays).
+    out, deps = daily_check(tmp_path, datetime(2026, 12, 16, 8, 0, tzinfo=NY), FakeTable())
+    assert out == {"status": "missing", "signal_date": "2026-12-15", "next_session": "2026-12-16"}
+    assert "MISSED daily run" in deps.sns.messages[0]["subject"]
+    assert deps.cloudwatch.metrics == ["SignalRunMissing"]
+
+
+def test_daily_kill_switch_and_paper_checks_unchanged(tmp_path):
+    deps, alpaca = make(tmp_path, WED, env=DAILY_ENV, ssm=FakeSSM("on"))
+    assert lam.handler({}, None, deps)["status"] == "blocked" and alpaca.submitted == []
+    deps, alpaca = make(tmp_path, WED, env={**DAILY_ENV, "APCA_API_BASE_URL": "https://api.alpaca.markets"})
+    assert lam.handler({}, None, deps)["status"] == "config" and alpaca.submitted == []
+    deps, alpaca = make(tmp_path, WED, env=DAILY_ENV, alpaca=FakeAlpaca(account_number="123"))
+    assert lam.handler({}, None, deps)["status"] == "config" and alpaca.submitted == []
+
+
+def test_failed_daily_order_is_not_replaced_the_same_day(tmp_path):
+    cid = "paperpilot-SPY-2026-12-16-buy"
+    alpaca = FakeAlpaca(existing={cid: {"id": "x", "status": "rejected", "client_order_id": cid}})
+    table = FakeTable()
+    out, _, _ = daily_run(tmp_path, WED, table, alpaca=alpaca)
+    assert out["status"] == "refused" and alpaca.submitted == []
+    assert lam.signal_done(table, date(2026, 12, 16)) is None
+
+
+# --------------------------------------------------------------------------- cutover + holiday checks (PR #6 review)
+
+FRI_WEEKLY = datetime(2026, 12, 18, 17, 15, tzinfo=NY)
+MON_RETRY = datetime(2026, 12, 21, 7, 15, tzinfo=NY)
+
+
+@pytest.mark.parametrize("ssm, rising, status", [(FakeSSM("on"), True, "blocked"), (FakeSSM("off"), False, "no_order")])
+def test_cutover_weekly_done_counts_for_daily(tmp_path, ssm, rising, status):
+    # Weekly Friday run finishes (kill switch stop, or no order needed) -> WEEKDONE.
+    table = FakeTable()
+    out, _, alpaca = run_at(tmp_path, FRI_WEEKLY, table, ssm=ssm, rising=rising)
+    assert out["status"] == status and alpaca.submitted == []
+    # Switch to daily; Monday 07:15 retry with the kill switch off must not re-decide Friday.
+    out, deps, alpaca = daily_run(tmp_path, MON_RETRY, table, ssm=FakeSSM("off"), data_end=date(2026, 12, 18))
+    assert out == {"status": "already_done", "signal_date": "2026-12-18", "previous": status}
+    assert alpaca.creds is None and alpaca.submitted == [] and deps.sns.messages == []
+    assert not any(i["pk"] == "DAYDONE" for i in table.items)
+    # ...and the Monday 08:00 daily check sees it as done.
+    out, deps = daily_check(tmp_path, datetime(2026, 12, 21, 8, 0, tzinfo=NY), table)
+    assert out["status"] == "ok" and deps.sns.messages == []
+
+
+def test_cutover_daily_done_counts_for_weekly(tmp_path):
+    table = FakeTable()
+    assert daily_run(tmp_path, FRI_WEEKLY, table, ssm=FakeSSM("on"))[0]["status"] == "blocked"
+    out, _, alpaca = run_at(tmp_path, MON_RETRY, table, data_end=date(2026, 12, 18))
+    assert out["status"] == "already_done" and alpaca.submitted == []
+
+
+def test_unfinished_weekly_run_does_not_block_daily(tmp_path):
+    # A weekly run that failed (stale) wrote no done record: daily may still act.
+    table = FakeTable()
+    assert run_at(tmp_path, FRI_WEEKLY, table, fetch_ok=False)[0]["status"] == "stale"
+    out, _, alpaca = daily_run(tmp_path, MON_RETRY, table, data_end=date(2026, 12, 18))
+    assert out["status"] == "submitted" and len(alpaca.submitted) == 1
+
+
+@pytest.mark.parametrize("holiday_8am, signal, target", [
+    (datetime(2026, 11, 26, 8, 0, tzinfo=NY), "2026-11-25", date(2026, 11, 27)),  # Thanksgiving
+    (datetime(2026, 12, 25, 8, 0, tzinfo=NY), "2026-12-24", date(2026, 12, 28)),  # Christmas (Friday)
+])
+def test_daily_check_on_holiday_waits_for_target_day(tmp_path, holiday_8am, signal, target):
+    table = FakeTable()  # the signal's run is missing
+    out, deps = daily_check(tmp_path, holiday_8am, table)
+    assert out == {"status": "not_due", "signal_date": signal, "next_session": str(target)}
+    assert deps.sns.messages == [] and deps.cloudwatch.metrics == []
+    # On the targeted day's morning it alerts, once.
+    out, deps = daily_check(tmp_path, datetime.combine(target, datetime.min.time(), NY).replace(hour=8), table)
+    assert out["status"] == "missing" and out["signal_date"] == signal
+    assert len(deps.sns.messages) == 1 and deps.cloudwatch.metrics == ["SignalRunMissing"]
+
+
+def test_weekly_check_on_good_friday_waits_for_monday(tmp_path):
+    table = FakeTable()
+    out, deps = check_at(tmp_path, datetime(2026, 4, 3, 8, 0, tzinfo=NY), table)  # Good Friday
+    assert out["status"] == "not_due" and deps.sns.messages == []
+    out, _ = check_at(tmp_path, datetime(2026, 4, 6, 8, 0, tzinfo=NY), table)
+    assert out["status"] == "missing" and out["signal_date"] == "2026-04-02"
