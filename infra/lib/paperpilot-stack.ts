@@ -38,6 +38,12 @@ export interface PaperPilotStackProps extends cdk.StackProps {
   readonly notifyEmail?: string;
   /** Maximum dollars any buy may spend. Default 500. */
   readonly budget?: number;
+  /**
+   * Leave out the reserved concurrency of 1 (the "never two runs at once" guard).
+   * Only for new AWS accounts whose Lambda concurrency limit is 10, where AWS
+   * refuses any reservation. Redeploy without it once the limit is raised.
+   */
+  readonly skipReservedConcurrency?: boolean;
 }
 
 /**
@@ -153,7 +159,8 @@ export class PaperPilotStack extends cdk.Stack {
       code: lambdaCode(),
       timeout: cdk.Duration.minutes(3),
       memorySize: 512,
-      reservedConcurrentExecutions: 1, // never two runs at once
+      // Never two runs at once (unless skipped for a low-limit new account).
+      reservedConcurrentExecutions: props.skipReservedConcurrency ? undefined : 1,
       retryAttempts: 2,
       description: "PaperPilot weekly 200-day rule -> at most one Alpaca PAPER order",
       environment: {
@@ -169,6 +176,11 @@ export class PaperPilotStack extends cdk.Stack {
         removalPolicy: cdk.RemovalPolicy.DESTROY,
       }),
     });
+    if (props.skipReservedConcurrency) {
+      cdk.Annotations.of(this.fn).addWarningV2("paperpilot:no-reserved-concurrency",
+        "Reserved concurrency is OFF: two runs could overlap. Keep the kill switch on and " +
+          "redeploy without skipReservedConcurrency once your Lambda concurrency limit is raised.");
+    }
     secret.grantRead(this.fn);
     killSwitch.grantRead(this.fn);
     table.grantReadWriteData(this.fn); // reads WEEKDONE to skip finished weeks

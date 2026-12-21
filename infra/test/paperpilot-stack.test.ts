@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import * as assert from "node:assert/strict";
 import * as cdk from "aws-cdk-lib";
-import { Match, Template } from "aws-cdk-lib/assertions";
+import { Annotations, Match, Template } from "aws-cdk-lib/assertions";
 import * as lambda from "aws-cdk-lib/aws-lambda";
 import {
   CHECK_SCHEDULE, findPython, KILL_SWITCH_PARAM, PAPER_BASE_URL, PaperPilotStack, RETRY_SCHEDULE, SCHEDULE, SCHEDULE_TZ,
@@ -101,6 +101,20 @@ test("function uses ARM and a single concurrent run", () => {
   const { stack } = synth();
   const cfn = stack.fn.node.defaultChild as lambda.CfnFunction;
   assert.deepEqual(cfn.architectures, ["arm64"]);
+});
+
+test("reserved concurrency can be skipped for low-limit new accounts, with a warning", () => {
+  const { template } = synth({ skipReservedConcurrency: true });
+  const fns = Object.values(template.findResources("AWS::Lambda::Function"));
+  assert.equal(fns.length, 1);
+  assert.equal(fns[0].Properties.ReservedConcurrentExecutions, undefined);
+  const { stack } = synth({ skipReservedConcurrency: true });
+  const warnings = Annotations.fromStack(stack).findWarning("*", Match.stringLikeRegexp("Reserved concurrency is OFF"));
+  assert.equal(warnings.length, 1);
+  // Default keeps the guard and warns about nothing.
+  const def = synth();
+  def.template.hasResourceProperties("AWS::Lambda::Function", { ReservedConcurrentExecutions: 1 });
+  assert.equal(Annotations.fromStack(def.stack).findWarning("*", Match.anyValue()).length, 0);
 });
 
 test("lambda can read the table (to skip weeks already done)", () => {
