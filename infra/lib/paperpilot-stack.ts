@@ -40,6 +40,31 @@ export interface PaperPilotStackProps extends cdk.StackProps {
   readonly budget?: number;
 }
 
+/**
+ * Python commands tried, in order, for local bundling. Windows usually has
+ * `python` or the `py` launcher but no `python3` (or only the Microsoft Store
+ * stub, which exits with an error).
+ */
+export const PYTHON_CANDIDATES = ["python3", "python", "py -3"];
+
+/** Default probe: does `cmd` run a Python 3 that has pip? Quiet, so stub errors don't clutter output. */
+function pythonWorks(cmd: string): boolean {
+  try {
+    execSync(`${cmd} -c "import sys, pip; sys.exit(sys.version_info[0] != 3)"`, { stdio: "ignore" });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** The first candidate that is a working Python 3 with pip, or undefined. */
+export function findPython(
+  candidates: readonly string[] = PYTHON_CANDIDATES,
+  works: (cmd: string) => boolean = pythonWorks,
+): string | undefined {
+  return candidates.find((cmd) => works(cmd));
+}
+
 /** Copies only the Python package + downloader, and vendors tzdata (no .env, data or tests). */
 function lambdaCode(): lambda.Code {
   const copyFiles = (out: string) => {
@@ -61,8 +86,12 @@ function lambdaCode(): lambda.Code {
       ],
       local: {
         tryBundle(outputDir: string): boolean {
+          const python = findPython();
+          if (python === undefined) {
+            return false; // no local Python 3 with pip: fall back to Docker bundling
+          }
           try {
-            execSync(`python3 -m pip install --quiet --target "${outputDir}" tzdata`, { stdio: "inherit" });
+            execSync(`${python} -m pip install --quiet --target "${outputDir}" tzdata`, { stdio: "inherit" });
           } catch {
             return false; // fall back to Docker bundling
           }
