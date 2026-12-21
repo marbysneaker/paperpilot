@@ -1,4 +1,6 @@
+import contextlib
 import csv
+import io
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -51,15 +53,47 @@ class MinuteDownloadTest(unittest.TestCase):
             self.assertEqual(len(written), 211)
         self.assertEqual(len(calls), 2)
 
-    def test_missing_bars_do_not_overwrite_prior_file(self):
+    def test_partial_session_is_retained_with_warning(self):
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "SPY.csv"
+            warning = io.StringIO()
+            with contextlib.redirect_stderr(warning):
+                count = dl.download_symbol(
+                    CREDS, "SPY", {DAY: (OPEN, CLOSE)}, "iex", path,
+                    lambda *_: {"bars": {"SPY": [bar(OPEN), bar(OPEN + timedelta(minutes=2))]}})
+            self.assertEqual(count, 2)
+            self.assertIn("208 missing minute bar(s) across 1 session(s)", warning.getvalue())
+            self.assertNotIn("2025-11-28T14:31:00Z", path.read_text())
+            self.assertEqual(len(path.read_text().splitlines()), 4)
+
+    def test_no_bars_do_not_overwrite_prior_file(self):
         with TemporaryDirectory() as tmp:
             path = Path(tmp) / "SPY.csv"
             path.write_text("previous")
-            with self.assertRaisesRegex(dl.DownloadError, "missing minute bars"):
+            with self.assertRaisesRegex(dl.DownloadError, "no regular-session bars"):
                 dl.download_symbol(CREDS, "SPY", {DAY: (OPEN, CLOSE)}, "sip", path,
-                                   lambda *_: {"bars": {"SPY": [bar(OPEN)]}})
+                                   lambda *_: {"bars": {"SPY": [bar(CLOSE)]}})
+            self.assertEqual(path.read_text(), "previous")
+
+    def test_strict_missing_bars_do_not_overwrite_prior_file(self):
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "SPY.csv"
+            path.write_text("previous")
+            with self.assertRaisesRegex(dl.DownloadError, "missing minute bar"):
+                dl.download_symbol(CREDS, "SPY", {DAY: (OPEN, CLOSE)}, "sip", path,
+                                   lambda *_: {"bars": {"SPY": [bar(OPEN)]}}, strict=True)
             self.assertEqual(path.read_text(), "previous")
             self.assertEqual(list(Path(tmp).iterdir()), [path])
+
+    def test_cli_failure_does_not_print_credentials(self):
+        out = io.StringIO()
+        with patch.object(dl, "credentials_from_env", return_value=CREDS), \
+                patch.object(dl, "completed_sessions", side_effect=dl.DownloadError("no data")), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            self.assertEqual(dl.main(["--start", "2025-11-28", "--end", "2025-11-28"]), 1)
+        self.assertIn("no data", out.getvalue())
+        self.assertNotIn(CREDS.key_id, out.getvalue())
+        self.assertNotIn(CREDS.secret, out.getvalue())
 
     def test_repeated_page_token_fails(self):
         with TemporaryDirectory() as tmp:

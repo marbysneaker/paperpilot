@@ -19,6 +19,10 @@ from urllib.parse import urlencode
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 from zoneinfo import ZoneInfo
 
+# Also support the direct script invocation documented by the intraday CLI.
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
 from paperpilot.alpaca import AlpacaError, PaperOnlyError, credentials_from_env, require_paper_url
 
 UTC = timezone.utc
@@ -74,7 +78,7 @@ def iso(t):
     return t.isoformat(timespec="seconds").replace("+00:00", "Z")
 
 
-def download_symbol(creds, symbol, sessions, feed, path, request=get_json):
+def download_symbol(creds, symbol, sessions, feed, path, request=get_json, *, strict=False):
     if not SYMBOL.fullmatch(symbol) or feed not in {"sip", "iex"}:
         raise DownloadError("invalid symbol or feed")
     tz = ZoneInfo("America/New_York")
@@ -123,35 +127,46 @@ def download_symbol(creds, symbol, sessions, feed, path, request=get_json):
                     raise DownloadError(f"{symbol}: invalid or repeated pagination token")
                 seen_tokens.add(token)
                 query["page_token"] = token
-            missing = sorted(d for d, (o, c) in sessions.items()
-                             if counts[d] != (c - o) // timedelta(minutes=1))
+            total = sum(counts.values())
+            if total == 0:
+                raise DownloadError(f"{symbol}: no regular-session bars returned")
+            missing = {d: (c - o) // timedelta(minutes=1) - counts[d]
+                       for d, (o, c) in sessions.items() if counts[d] != (c - o) // timedelta(minutes=1)}
             if missing:
-                raise DownloadError(f"{symbol}: {len(missing)} session(s) missing minute bars; first {missing[0]}")
+                message = (f"{symbol}: {sum(missing.values())} missing minute bar(s) across "
+                           f"{len(missing)} session(s); first {min(missing)}")
+                if strict:
+                    raise DownloadError(message)
+                print(f"Warning: {message}. Preserving available bars without filling gaps.",
+                      file=sys.stderr)
         tmp_path.replace(path)
     finally:
         if tmp_path is not None:
             tmp_path.unlink(missing_ok=True)
-    return sum(counts.values())
+    return total
 
 
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--symbols", default="SPY", help="comma-separated symbols")
     p.add_argument("--start", required=True, type=date.fromisoformat)
-    p.add_argument("--end", required=True, type=date.fromisoformat)
+    p.add_argument("--end", type=date.fromisoformat,
+                   help="inclusive end date (default: today in New York; incomplete sessions excluded)")
+    p.add_argument("--strict", action="store_true", help="reject any missing regular-session minute")
     p.add_argument("--feed", choices=("sip", "iex"), default="sip")
     p.add_argument("--dotenv", type=Path, default=Path(".env"))
     p.add_argument("--out-dir", type=Path, default=Path("data/minute"))
     args = p.parse_args(argv)
     symbols = sorted(set(s.strip().upper() for s in args.symbols.split(",")))
-    if args.start > args.end or not all(SYMBOL.fullmatch(s) for s in symbols):
+    end = args.end or datetime.now(ZoneInfo("America/New_York")).date()
+    if args.start > end or not all(SYMBOL.fullmatch(s) for s in symbols):
         p.error("invalid date range or symbols")
     try:
         creds = credentials_from_env(dotenv_path=args.dotenv)
-        sessions = completed_sessions(creds, args.start, args.end, datetime.now(UTC))
+        sessions = completed_sessions(creds, args.start, end, datetime.now(UTC))
         for symbol in symbols:
             path = args.out_dir / f"{symbol}.csv"
-            count = download_symbol(creds, symbol, sessions, args.feed, path)
+            count = download_symbol(creds, symbol, sessions, args.feed, path, strict=args.strict)
             print(f"{symbol}: {count} minute bars across {len(sessions)} sessions -> {path}")
     except (DownloadError, AlpacaError, PaperOnlyError) as exc:
         print(f"Download failed: {exc}", file=sys.stderr)
