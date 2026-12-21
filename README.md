@@ -161,7 +161,10 @@ deploys the weekly rule instead):
   next open, and reruns cannot duplicate it.
 - **Pre-open check every trading day:** weekdays at 08:00 New York, a check
   confirms the latest signal run finished before the open it targets. If not,
-  it emails a **MISSED daily run** alert and fires an alarm.
+  it emails a **MISSED daily run** alert and fires an alarm. It only alerts on
+  the morning of the targeted open: on Thanksgiving or Christmas the 08:00
+  check stays quiet, because the 07:15 retry on the next trading day can still
+  act; that day's check alerts if it didn't.
 - When it acts, it downloads fresh SPY data from **Yahoo only**, the same source
   as the backtest. There is no fallback to Stooq: if Yahoo fails, no order is
   placed and you get an alert. It then computes the locked signal and runs the
@@ -237,14 +240,19 @@ without the flag once the limit is raised.
 
    Or paste them in the AWS console: Secrets Manager → `paperpilot/alpaca-paper`
    → Retrieve secret value → Edit. Keep the two key names.
-3. **Check it:** `aws lambda invoke --function-name <FunctionName output> out.json && cat out.json`.
-   - Between a session's 09:30 open and 16:15 New York this returns
-     `not_signal_window`.
-   - Otherwise (after the close until the next open), it reads your account
-     and either reports no order or proposes one and stops with `blocked`,
-     because the kill switch is still `on`. Both confirm the keys work.
-     `blocked` marks that signal day done, so switching the kill switch off
-     afterwards takes effect from the next session's signal.
+3. **Check the keys without using up a signal:** the Lambda has **no dry-run
+   mode**. Check your paper keys locally instead:
+   `python -m paperpilot.paper --refresh --dry-run` (with the same keys in
+   `.env`). It shows the signal and any proposed order and never submits.
+
+   Invoking the deployed function (`aws lambda invoke ...`) is a **real
+   scheduled run**, not a test. Between the close and the next open it acts
+   on the latest signal, and if it ends `blocked` (kill switch on) or
+   `no_order` it records that signal day as done (`DAYDONE`). The day's own
+   runs then skip it, so switching the kill switch off afterwards only takes
+   effect from the next session's signal. Only invoke it by hand if you accept
+   that, or between 09:30 and 16:15 New York, when it just returns
+   `not_signal_window` (that confirms the deployment, not the keys).
 4. **Switch it on** (allow paper orders):
 
    ```bash
@@ -255,9 +263,9 @@ without the flag once the limit is raised.
 
 From then on it runs by itself after every trading session's close. Each order
 is a fractional SPY market order that targets the next session's open. If an
-evening run fails, the 07:15 retry tries again automatically. You can also
-invoke the function yourself any time before the next 09:30 New York open;
-reruns cannot duplicate an order.
+evening run fails, the 07:15 retry tries again automatically. A manual invoke
+before the next 09:30 New York open is a real run (see step 3); reruns cannot
+duplicate an order.
 
 ### Switching an existing weekly deployment to daily
 
@@ -267,12 +275,16 @@ git pull                                                                       #
 cd infra && npm ci
 npx cdk diff                                   # expect: CADENCE=daily, schedules renamed/changed, alarms updated
 npx cdk deploy -c notifyEmail=you@example.com  # add -c skipReservedConcurrency=true if you still need it
-aws lambda invoke --function-name <FunctionName output> out.json && cat out.json
-aws ssm put-parameter --name /paperpilot/kill-switch --value off --overwrite  # resume
+python -m paperpilot.paper --refresh --dry-run # optional local key check; nothing is submitted
+aws ssm put-parameter --name /paperpilot/kill-switch --value off --overwrite  # resume, when ready
 ```
 
-The secret, kill switch value and DynamoDB table are kept. Old `WEEKDONE`
-records stay in the table and are ignored by the daily cadence.
+Don't use `aws lambda invoke` as a check after deploying: it is a real run and
+can use up that day's signal (see step 3 above). The secret, kill switch value
+and DynamoDB table are kept. Signal dates the weekly deployment already
+finished (`WEEKDONE`: submitted, no order, or stopped by the kill switch) count
+as done for the daily cadence too, so the cutover never re-decides them, e.g.
+a Friday buy the kill switch blocked is not placed by Monday's 07:15 retry.
 
 To see what happened, check the emails, or the DynamoDB table (`TableName`
 output; items `AUDIT#<date>`, `SIGNAL`, `ORDER`, `DAYDONE` or `WEEKDONE`) and the function's CloudWatch

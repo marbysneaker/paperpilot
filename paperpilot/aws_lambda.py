@@ -14,8 +14,9 @@ Scheduled invocations (see infra/):
 - ``{"mode": "trade"}`` every day 07:15 New York: a retry before the next
   open. Like any run it skips if the signal run is already done (a DAYDONE
   record for daily, WEEKDONE for weekly), so a success is never repeated.
-- ``{"mode": "check"}`` weekdays 08:00 New York: if we are before the open that
-  the latest signal targets and no done record exists, it emits
+- ``{"mode": "check"}`` weekdays 08:00 New York: if the latest signal targets
+  today's open (New York date), that open hasn't passed and no done record
+  exists, it emits
   ``SignalRunMissing`` and emails an alert (no trading).
 
 Inside the window a trade run refreshes SPY data from Yahoo only (no silent
@@ -152,7 +153,20 @@ class DynamoLog:
 
 
 def signal_done(table, signal_date: date, cadence: str = "daily") -> dict | None:
-    return table.get_item(Key={"pk": DONE_PK[cadence], "sk": str(signal_date)}).get("Item")
+    """The done record for this signal date, under either cadence.
+
+    The rule and the order ID are the same for both cadences, so a signal date
+    finished under one cadence is finished under the other. This matters at a
+    cutover: a weekly run that ended ``blocked`` (kill switch) or ``no_order``
+    wrote WEEKDONE and placed no order at the broker, so without this a daily
+    run before the same next open would re-decide it and could place the order
+    the kill switch stopped.
+    """
+    for pk in [DONE_PK[cadence]] + [v for k, v in DONE_PK.items() if k != cadence]:
+        item = table.get_item(Key={"pk": pk, "sk": str(signal_date)}).get("Item")
+        if item is not None:
+            return item
+    return None
 
 
 def lambda_cadence(env: dict[str, str]) -> str:
@@ -332,6 +346,11 @@ def check_signal(deps: Deps) -> dict:
     inside, last, nxt = in_signal_window(now, cadence=cadence)
     if not inside:
         return {"status": "not_signal_window", "latest_session": str(last), "next_session": str(nxt)}
+    if nxt != now.astimezone(paper.NEW_YORK).date():
+        # The targeted open is on a later day (e.g. the check runs on Thanksgiving
+        # or Christmas): the 07:15 retry on the targeted day can still act, and that
+        # day's check decides whether to alert. Alerting now would be early.
+        return {"status": "not_due", "signal_date": str(last), "next_session": str(nxt)}
     if signal_done(deps.table, last, cadence) is not None:
         return {"status": "ok", "signal_date": str(last)}
     _metric(deps, "SignalRunMissing")
