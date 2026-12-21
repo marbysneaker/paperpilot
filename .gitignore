@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+.pytest_cache/
+*.egg-info/
+build/
+dist/
+# Real market data downloaded by scripts/download_spy.py is not committed.
+data/spy_daily.csv

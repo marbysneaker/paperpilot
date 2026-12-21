@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "paperpilot"
+version = "0.1.0"
+description = "Local backtester for a weekly 200-day-average SPY rule vs buy-and-hold (simulation only)."
+requires-python = ">=3.9"
+# tzdata: IANA time zone data for zoneinfo where the OS has none (Windows);
+# used for New York market hours in the downloader and its tests.
+dependencies = ["tzdata"]
+
+[project.optional-dependencies]
+test = ["pytest>=7"]
+
+[project.scripts]
+paperpilot = "paperpilot.cli:main"
+
+[tool.setuptools]
+packages = ["paperpilot"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
