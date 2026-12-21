@@ -48,6 +48,13 @@ duplicate or overlapping runs can't double an order.
   An **invisible** entry stays "unknown": no other entry, never recorded as flat, and **its shares are never sold**, because
   any shares in the symbol could come from other activity. The worker alerts instead, with the held quantity, and the
   flat check records `entry_unknown_position` (alert plus `FlatCheckExposure`) or `entry_not_placed`.
+- **Every order is recorded before it is sent.** The stop, exit and flatten orders, like the entry, have their client ID (and
+  the order) saved in state *before* `submit_order`. If a reply is lost, later runs look the ID up. If Alpaca doesn't show it
+  yet, they resend the identical order, which is safe because Alpaca rejects a second order with the same client ID. While it's still
+  unknown it counts as possibly working, so nothing is sold over it. A repeated flat check reconciles its recorded sale
+  and never adds another.
+- **Invisible entry at the flat check:** sells nothing and cancels nothing, so a recorded stop is left in place. It alerts
+  with the held quantity.
 - **Confirmed cancels only.** Exits and the flat check send a sell only after the entry and stop orders are re-read in
   a terminal state (cancelled, filled, expired, rejected). A cancel acknowledgement isn't enough, and a recorded order
   that Alpaca doesn't show counts as **possibly still working**: it is never assumed cancelled or resubmitted. If cancellation can't be
@@ -102,3 +109,7 @@ The worker and the backtest share the signal function, but not the data feed or 
   limit at the signal close + 20 bps. If the price runs past it, the order **may not fill**, and the trade the backtest
   takes is skipped. A fill can also be partial. Fills land within seconds of the minute, not exactly at its open.
 - A gap through the stop can lose more than $25, the same as in the backtest.
+- **Pilot trade-off (open: Marby to decide):** if the strategy's own buy fills but its order never becomes visible
+  at Alpaca, the worker can't tell those shares from shares bought elsewhere. It places no stop, sells nothing, and
+  the shares are held overnight with alerts (`WorkerProblem`, `FlatCheckExposure`) until closed by hand in the
+  Alpaca paper dashboard. The worker never sells shares it can't prove it bought.

@@ -102,6 +102,8 @@ class FakeBroker:
         self.raise_before_submit = False     # the call errors and nothing reaches the broker
         self.hidden: set[str] = set()        # client IDs whose lookups 404 (not visible)
         self.sticky_cancel: set[str] = set() # cancel acknowledged, status never turns terminal
+        self.lose_reply: set[str] = set()    # accept these client IDs, then the call errors
+        self.duplicates: list[str] = []
 
     # account / assets / calendar
     def get_account(self):
@@ -135,7 +137,9 @@ class FakeBroker:
         return [dict(o) for o in self.orders.values() if o["status"] in live.OPEN_STATUSES]
 
     def submit_order(self, order):
-        assert order["client_order_id"] not in self.orders, "duplicate client order id"
+        if order["client_order_id"] in self.orders:   # like Alpaca: client IDs are unique (HTTP 422)
+            self.duplicates.append(order["client_order_id"])
+            raise AlpacaError("POST /v2/orders failed: HTTP 422 (client_order_id must be unique)")
         if self.raise_before_submit:
             raise AlpacaError("POST /v2/orders failed: timed out")
         self.submitted.append(order)
@@ -152,7 +156,7 @@ class FakeBroker:
             self._fill(o, qty, self.data.minute[sym][-1].close)
         elif order["type"] == "stop":
             o["status"] = self.stop_status
-        if self.raise_after_submit:
+        if self.raise_after_submit or order["client_order_id"] in self.lose_reply:
             raise AlpacaError("POST /v2/orders failed: timed out")
         return dict(o)
 
@@ -600,7 +604,7 @@ def test_entry_that_never_reached_alpaca_stays_unknown_until_flat_check():
     assert "NEEDS ATTENTION" in alerts[-1][0]
 
 
-def test_invisible_stop_is_treated_as_working_no_sell_no_resubmit():
+def test_invisible_stop_is_treated_as_working_no_sell_no_second_stop():
     deps, clock, broker, *_ , store, alerts, metrics = make(bars_after=breakout(at_minute=0))
     run(deps, clock, "scan", DAY, 9, 45)
     run(deps, clock, "monitor", DAY, 9, 46)
@@ -609,6 +613,7 @@ def test_invisible_stop_is_treated_as_working_no_sell_no_resubmit():
     assert run(deps, clock, "exit", DAY, 15, 55)["status"] == "cancel_pending"
     assert run(deps, clock, "flat_check", DAY, 16, 10)["status"] == "cancel_pending"
     assert [o["client_order_id"] for o in broker.submitted] == [ENTRY, STOP]   # no sell, no 2nd stop
+    assert set(broker.duplicates) <= {STOP}   # a resend of the same ID is rejected by Alpaca, never doubled
     assert broker.orders[STOP]["status"] == "new"   # never assumed cancelled
     body = "\n".join(alerts[-1][1])
     assert "NEEDS ATTENTION" in alerts[-1][0] and "not visible" in body
@@ -698,3 +703,89 @@ def test_expected_account_is_required():
     with pytest.raises(ValueError):
         live.WorkerConfig(expected_account="123")
     live.WorkerConfig(expected_account="PA3ABC")
+
+
+# --------------------------------------------------------------------------- lost replies on every leg (5b3b4fb review)
+
+def test_lost_stop_reply_is_reconciled_and_exit_cancels_it_before_selling():
+    deps, clock, broker, *_ , store, alerts, _ = make(bars_after=breakout(at_minute=0))
+    run(deps, clock, "scan", DAY, 9, 45)
+    broker.lose_reply.add(STOP)
+    run(deps, clock, "monitor", DAY, 9, 46)
+    assert "Reconciling by client ID" in "\n".join(alerts[-1][1])
+    st = store.states[DAY]
+    assert st["stop_cid"] == STOP and st["phase"] == "in_position"     # saved before sending
+    assert broker.orders[STOP]["status"] == "new"                       # Alpaca has it, working
+    assert run(deps, clock, "monitor", DAY, 9, 47)["status"] == "holding"
+    assert broker.duplicates == [] and [o["client_order_id"] for o in broker.submitted] == [ENTRY, STOP]
+
+
+def test_lost_stop_reply_then_exit_never_sells_over_the_working_stop():
+    # no monitor between the lost stop reply and the 15:55 exit
+    deps, clock, broker, *_ , store, alerts, _ = make(bars_after=breakout(at_minute=0))
+    run(deps, clock, "scan", DAY, 9, 45)
+    broker.lose_reply.add(STOP)
+    run(deps, clock, "monitor", DAY, 9, 46)
+    assert run(deps, clock, "exit", DAY, 15, 55)["status"] == "exited"
+    assert STOP in broker.cancelled and broker.orders[STOP]["status"] == "canceled"
+    order = [o["client_order_id"] for o in broker.submitted]
+    assert order == [ENTRY, STOP, EXIT] and broker.positions["SPY"] == 0
+    # and while the stop's cancel is unconfirmed, the exit sells nothing
+    deps, clock, broker, *_ , store, alerts, _ = make(bars_after=breakout(at_minute=0))
+    run(deps, clock, "scan", DAY, 9, 45)
+    broker.lose_reply.add(STOP)
+    run(deps, clock, "monitor", DAY, 9, 46)
+    broker.sticky_cancel.add(STOP)
+    assert run(deps, clock, "exit", DAY, 15, 55)["status"] == "cancel_pending"
+    assert EXIT not in broker.orders
+
+
+def test_lost_exit_reply_is_reconciled_without_a_second_sale():
+    deps, clock, broker, *_ , store, alerts, _ = make(bars_after=breakout(at_minute=0))
+    run(deps, clock, "scan", DAY, 9, 45)
+    run(deps, clock, "monitor", DAY, 9, 46)
+    broker.lose_reply.add(EXIT)
+    assert run(deps, clock, "exit", DAY, 15, 55)["status"] == "exiting"
+    assert store.states[DAY]["exit_cid"] == EXIT and broker.positions["SPY"] == 0
+    assert run(deps, clock, "exit", DAY, 15, 55, sec=40)["status"] == "exited"   # duplicate delivery reconciles
+    assert run(deps, clock, "flat_check", DAY, 16, 10)["status"] == "flat"
+    assert FLAT not in broker.orders and broker.duplicates == []
+
+
+def test_invisible_exit_blocks_the_flat_check_sale():
+    deps, clock, broker, *_ , store, alerts, metrics = make(bars_after=breakout(at_minute=0))
+    run(deps, clock, "scan", DAY, 9, 45)
+    run(deps, clock, "monitor", DAY, 9, 46)
+    broker.lose_reply.add(EXIT)
+    run(deps, clock, "exit", DAY, 15, 55)
+    broker.hidden.add(EXIT)
+    res = run(deps, clock, "flat_check", DAY, 16, 10)
+    assert res["status"] == "cancel_pending" and FLAT not in broker.orders
+    assert "not visible" in "\n".join(alerts[-1][1])
+
+
+def test_lost_flatten_reply_after_a_missed_exit_is_reconciled_not_doubled():
+    deps, clock, broker, *_ , store, alerts, metrics = make(bars_after=breakout(at_minute=0))
+    run(deps, clock, "scan", DAY, 9, 45)
+    run(deps, clock, "monitor", DAY, 9, 46)
+    broker.lose_reply.add(FLAT)            # the 15:55 exit run never arrived
+    assert run(deps, clock, "flat_check", DAY, 16, 10)["status"] == "flatten_unknown"
+    assert store.states[DAY]["flatten_cid"] == FLAT and broker.orders[STOP]["status"] == "canceled"
+    assert run(deps, clock, "flat_check", DAY, 16, 10, sec=40)["status"] == "flatten_submitted"
+    assert store.states[DAY]["outcome"] == "left_overnight"
+    assert [o["client_order_id"] for o in broker.submitted].count(FLAT) == 1
+    assert broker.duplicates == [] and broker.positions["SPY"] == 0
+
+
+def test_flat_check_with_invisible_entry_leaves_the_stop_in_place():
+    # e.g. the exit run was missed and the entry lookup is failing at 16:10
+    deps, clock, broker, *_ , store, alerts, metrics = make(bars_after=breakout(at_minute=0))
+    run(deps, clock, "scan", DAY, 9, 45)
+    run(deps, clock, "monitor", DAY, 9, 46)
+    held = broker.positions["SPY"]
+    broker.hidden.add(ENTRY)
+    res = run(deps, clock, "flat_check", DAY, 16, 10)
+    assert res["status"] == "unknown_exposure"
+    assert broker.cancelled == [] and broker.orders[STOP]["status"] == "new"   # stop untouched
+    assert broker.positions["SPY"] == pytest.approx(held) and FLAT not in broker.orders
+    assert "FlatCheckExposure" in metrics and "left in place" in "\n".join(alerts[-1][1])

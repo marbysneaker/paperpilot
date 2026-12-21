@@ -55,8 +55,11 @@ Safety:
   reconciled normally; an invisible one is treated as possibly filled (no new
   entry, never recorded as flat) but its shares are never sold, since they
   can't be proven to be the strategy's: the worker alerts instead.
-- A stop (or entry) order that was recorded but isn't visible at Alpaca counts as
-  possibly still working: nothing is sold over it or resubmitted; alert and retry.
+- Every order (entry, stop, exit, flatten) has its deterministic client ID saved
+  before it is sent; if the reply is lost, later runs reconcile by that ID. A
+  recorded order Alpaca doesn't show counts as possibly still working: nothing
+  is sold over it. Resending it is safe because Alpaca rejects a second order
+  with the same client ID.
 - A replacement sell (exit, flatten) is sent only after the entry and stop orders
   are re-read in a terminal state. A cancel acknowledgement alone is not enough;
   if cancellation can't be confirmed the run sells nothing and alerts, and the
@@ -251,6 +254,36 @@ class Run:
         self.log("order_submitted", client_order_id=order["client_order_id"], order=order,
                  order_id=result.get("id"), status=result.get("status"))
         return result
+
+    def submit_recorded(self, leg: str, order: dict, **changes) -> dict | None:
+        """Save the order's deterministic client ID (and the order) BEFORE sending it,
+        then submit. If the call errors, Alpaca may still have accepted it: return
+        None and let later runs reconcile by client ID (``recorded_order``)."""
+        cid = order["client_order_id"]
+        self.save(**{f"{leg}_cid": cid, f"{leg}_order": order}, **changes)
+        try:
+            return self.submit_once(order)
+        except AlpacaError as exc:
+            self.problem(f"{leg} order {cid}: submit returned an error ({exc}); Alpaca may have accepted it. "
+                         "Reconciling by client ID; nothing is sold over it until its state is known.")
+            return None
+
+    def recorded_order(self, leg: str) -> dict | None:
+        """The recorded order for this leg, by client ID. If Alpaca doesn't show it,
+        resend the identical order: Alpaca rejects a second order with the same
+        client ID, so this can never double it. None = still unknown."""
+        s = self.state or {}
+        cid = s.get(f"{leg}_cid")
+        if not cid:
+            return None
+        o = self.order_by_cid(cid)
+        if o is None and s.get(f"{leg}_order"):
+            try:
+                o = self.submit_once(s[f"{leg}_order"])
+            except AlpacaError as exc:
+                self.log("resubmit_error", client_order_id=cid, error=str(exc))
+                return None
+        return o
 
     def cancel_confirmed(self, cid: str | None) -> tuple[bool, dict | None]:
         """Cancel the order with this client ID if it is working; (confirmed terminal?, latest order).
@@ -480,9 +513,12 @@ def _place_stop(run: Run, qty: float) -> dict:
     if last and last[-1].close <= stop:
         return _exit_now(run, why=f"price {last[-1].close:.2f} already at/below the stop {stop:.2f}")
     cid = client_id(run.day, sym, "stop")
-    res = run.submit_once({"symbol": sym, "side": "sell", "type": "stop", "stop_price": f"{stop:.2f}",
-                           "qty": f"{qty:.6f}", "time_in_force": "day", "client_order_id": cid})
-    run.save(phase="in_position", stop_cid=cid, stop_order_id=res.get("id"), stop_price=stop)
+    res = run.submit_recorded("stop", {"symbol": sym, "side": "sell", "type": "stop", "stop_price": f"{stop:.2f}",
+                                       "qty": f"{qty:.6f}", "time_in_force": "day", "client_order_id": cid},
+                              phase="in_position", stop_price=stop)
+    if res is None:
+        return {"status": "stop_unknown"}
+    run.save(stop_order_id=res.get("id"))
     status = _status(res)
     if status in DEAD_STATUSES:
         run.problem(f"stop order for {sym} was {status}; selling at market now")
@@ -517,10 +553,13 @@ def _exit_now(run: Run, why: str) -> dict:
                  outcome=run.state.get("outcome") or ("flat" if filled else "entry_unfilled"))
         return {"status": "flat"}
     cid = client_id(run.day, sym, "exit")
-    res = run.submit_once({"symbol": sym, "side": "sell", "type": "market", "qty": f"{qty:.6f}",
-                           "time_in_force": "day", "client_order_id": cid})
-    run.save(phase="exiting", exit_pending=None, exit_cid=cid, exit_order_id=res.get("id"), exit_reason=why)
+    res = run.submit_recorded("exit", {"symbol": sym, "side": "sell", "type": "market", "qty": f"{qty:.6f}",
+                                       "time_in_force": "day", "client_order_id": cid},
+                              phase="exiting", exit_pending=None, exit_reason=why)
     run.note(f"EXIT {sym}: sell {qty:g} sh at market ({why})")
+    if res is None:
+        return {"status": "exiting"}
+    run.save(exit_order_id=res.get("id"))
     for _ in range(10):
         o = run.order_by_cid(cid) or res
         if _status(o) == "filled":
@@ -601,7 +640,7 @@ def _manage_position(run: Run) -> dict:
     s = run.state
     if not s.get("stop_cid"):
         return _place_stop(run, float(s["filled_qty"]))
-    stop = run.order_by_cid(s["stop_cid"])
+    stop = run.recorded_order("stop")
     if stop is None:
         # Recorded but not visible: possibly still working. Never resubmit or sell over it.
         if not s.get("stop_unknown_alerted"):
@@ -620,7 +659,7 @@ def _manage_position(run: Run) -> dict:
 
 def _check_exiting(run: Run) -> dict:
     s = run.state
-    o = run.order_by_cid(s["exit_cid"])
+    o = run.recorded_order("exit")
     if o and _status(o) == "filled":
         return _finish_exit(run, o)
     if o is None or _status(o) in DEAD_STATUSES:
@@ -701,6 +740,24 @@ def do_flat_check(run: Run) -> dict:
     if run.minute != close + timedelta(minutes=10):
         return {"status": "not_this_close"}
     s = run.load() or {}
+    sym = s.get("symbol")
+    others = [p for p in run.deps.broker.get_positions() if p.get("symbol") != sym]
+    if others:
+        run.note("positions not opened by the intraday strategy (left untouched): "
+                 + ", ".join(f"{p.get('symbol')} {p.get('qty')}" for p in others))
+    if s.get("entry_cid") and s.get("phase") != "done" and run.order_by_cid(s["entry_cid"]) is None:
+        # The strategy's own entry can't be seen: any shares can't be proven to be
+        # its own, so sell nothing and cancel nothing (a recorded stop stays).
+        held = run.held_qty(sym)
+        if held > 0:
+            run.deps.metric("FlatCheckExposure")
+        run.save(phase="done", outcome="entry_unknown_position" if held > 0 else "entry_not_placed")
+        run.problem(f"entry order {s['entry_cid']} is not visible at Alpaca; the account holds {held:g} {sym}. "
+                    + ("Nothing was sold or cancelled (any recorded stop is left in place) because the shares "
+                       "can't be proven to be the strategy's: check the Alpaca paper dashboard and close them "
+                       "yourself if they are. " if held > 0 else "Recorded as not placed. ")
+                    + "Check the Alpaca paper order history.")
+        return {"status": "unknown_exposure" if held > 0 else "flat", "entry": "not_visible"}
     prefix = f"{ORDER_PREFIX}-{run.day.isoformat()}-"
     cancelled, unconfirmed = [], []
     for o in run.deps.broker.list_open_orders():
@@ -710,40 +767,41 @@ def do_flat_check(run: Run) -> dict:
             (cancelled if ok else unconfirmed).append(cid)
     if cancelled:
         run.problem(f"flat check cancelled {len(cancelled)} open strategy order(s): {', '.join(cancelled)}")
-    sym = s.get("symbol")
-    others = [p for p in run.deps.broker.get_positions() if p.get("symbol") != sym]
-    if others:
-        run.note("positions not opened by the intraday strategy (left untouched): "
-                 + ", ".join(f"{p.get('symbol')} {p.get('qty')}" for p in others))
-    if s.get("stop_cid") and s.get("phase") != "done" and run.order_by_cid(s["stop_cid"]) is None:
-        unconfirmed.append(f"{s['stop_cid']} (not visible)")
+    # A recorded stop or exit that Alpaca doesn't show may still be working.
+    for leg, live_phases in (("stop", ("in_position", "entry_submitted")), ("exit", ("exiting",))):
+        cid = s.get(f"{leg}_cid")
+        if cid and s.get("phase") in live_phases and run.order_by_cid(cid) is None:
+            unconfirmed.append(f"{cid} (not visible)")
     if unconfirmed:
         run.deps.metric("FlatCheckExposure")
-        run.problem(f"could not confirm cancellation of {', '.join(unconfirmed)}; NOT sending a sale that could "
-                    f"compete with it. Check {sym} orders and position in the Alpaca paper dashboard now.")
+        run.problem(f"could not confirm that {', '.join(unconfirmed)} is no longer working; NOT sending a sale "
+                    f"that could compete with it. Check {sym} orders and position in the Alpaca paper dashboard now.")
         return {"status": "cancel_pending", "unconfirmed": unconfirmed}
+    if s.get("flatten_cid"):
+        # An earlier delivery of this check already recorded the sale: reconcile it, never add another.
+        res = run.recorded_order("flatten")
+        if res is None:
+            run.problem(f"sale {s['flatten_cid']} for {sym} still can't be confirmed; check the Alpaca paper dashboard")
+            return {"status": "flatten_unknown"}
+        run.save(phase="done", outcome="left_overnight", flatten_order_id=res.get("id"))
+        return {"status": "flatten_submitted", "order_status": res.get("status")}
     if s.get("entry_cid"):
         _record_fill(run, run.order_by_cid(s["entry_cid"]))
-    exposure, certain = run.strategy_qty()
-    if not certain:
-        if exposure > 0:
-            run.deps.metric("FlatCheckExposure")
-        run.save(phase="done", outcome="entry_unknown_position" if exposure > 0 else "entry_not_placed")
-        run.problem(f"entry order {s['entry_cid']} never became visible at Alpaca; the account holds "
-                    f"{run.held_qty(sym):g} {sym}. "
-                    + ("Those shares can't be proven to be the strategy's, so nothing was sold: check the Alpaca "
-                       "paper dashboard and close them yourself if they are. " if exposure > 0 else
-                       "Recorded as not placed. ")
-                    + "Check the Alpaca paper order history.")
-        return {"status": "unknown_exposure" if exposure > 0 else "flat", "entry": "not_visible"}
+    exposure, _certain = run.strategy_qty()
     if exposure > 0:
         cid = client_id(run.day, sym, "flatten")
-        res = run.submit_once({"symbol": sym, "side": "sell", "type": "market", "qty": f"{exposure:.6f}",
-                               "time_in_force": "day", "client_order_id": cid})
-        run.save(phase="done", outcome="left_overnight", flatten_cid=cid, flatten_order_id=res.get("id"))
+        res = run.submit_recorded("flatten", {"symbol": sym, "side": "sell", "type": "market",
+                                              "qty": f"{exposure:.6f}", "time_in_force": "day",
+                                              "client_order_id": cid})
         run.deps.metric("FlatCheckExposure")
-        run.problem(f"{sym}: {exposure:g} sh still held after the close. Submitted sale {cid} (status {res.get('status')}); the market is closed, so it fills at "
-                    "the next open unless you close it sooner in the Alpaca paper dashboard")
+        if res is None:
+            run.problem(f"{sym}: {exposure:g} sh still held after the close and the sale {cid} could not be "
+                        "confirmed; close it in the Alpaca paper dashboard")
+            return {"status": "flatten_unknown", "symbol": sym, "qty": exposure}
+        run.save(phase="done", outcome="left_overnight", flatten_order_id=res.get("id"))
+        run.problem(f"{sym}: {exposure:g} sh still held after the close. Submitted sale {cid} (status "
+                    f"{res.get('status')}); the market is closed, so it fills at the next open unless you close "
+                    "it sooner in the Alpaca paper dashboard")
         return {"status": "exposure", "symbol": sym, "qty": exposure}
     if s and s.get("phase") != "done":
         run.save(phase="done", outcome=s.get("outcome") or "flat")
