@@ -180,6 +180,14 @@ npx cdk bootstrap                                       # once per AWS account/r
 npx cdk deploy -c notifyEmail=you@example.com           # optional: -c budget=500
 ```
 
+**New AWS account?** Brand-new accounts may be limited to 10 concurrent Lambda
+executions, and then the deploy fails with "decreases account's
+UnreservedConcurrentExecution below its minimum value of [10]". Request an
+increase (Service Quotas → AWS Lambda → Concurrent executions → 1000). Until it
+is approved you can deploy with `-c skipReservedConcurrency=true`, which drops
+the "never two runs at once" guard: keep the kill switch on, and redeploy
+without the flag once the limit is raised.
+
 1. **Confirm the email:** AWS sends a "Subscription Confirmation" email to that
    address. Click the link, or you won't get results or alarms.
 2. **Put your paper keys in Secrets Manager.** This avoids writing them to a
