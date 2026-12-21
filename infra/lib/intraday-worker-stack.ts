@@ -26,8 +26,8 @@ export interface IntradayWorkerStackProps extends cdk.StackProps {
   readonly lossLimit?: number;
   /** Secrets Manager secret with the paper keys. Default: the daily stack's paperpilot/alpaca-paper. */
   readonly secretName?: string;
-  /** Optional: refuse any account number but this one (the $500 paper account). */
-  readonly expectedAccount?: string;
+  /** Required: the $500 Alpaca paper account number (PA...). Every run refuses any other account. */
+  readonly expectedAccount: string;
   /** Low-limit new accounts only: no reserved concurrency (the DynamoDB session lock still serialises runs). */
   readonly skipReservedConcurrency?: boolean;
 }
@@ -35,8 +35,12 @@ export interface IntradayWorkerStackProps extends cdk.StackProps {
 export class IntradayWorkerStack extends cdk.Stack {
   public readonly fn: lambda.Function;
 
-  constructor(scope: Construct, id: string, props: IntradayWorkerStackProps = {}) {
+  constructor(scope: Construct, id: string, props: IntradayWorkerStackProps) {
     super(scope, id, props);
+    if (typeof props.expectedAccount !== "string" || !/^PA[A-Z0-9]+$/.test(props.expectedAccount)) {
+      throw new Error("expectedAccount is required: the PaperPilot Alpaca paper account number (PA...), " +
+        "e.g. cdk deploy -c expectedAccount=PA...");
+    }
     const budget = props.budget ?? 500;
     const lossLimit = props.lossLimit ?? 25;
     for (const [name, v] of [["budget", budget], ["lossLimit", lossLimit]] as const) {
@@ -87,7 +91,7 @@ export class IntradayWorkerStack extends cdk.Stack {
         BUDGET: String(budget),
         LOSS_LIMIT: String(lossLimit),
         DATA_FEED: "iex",
-        ...(props.expectedAccount ? { EXPECTED_ACCOUNT: props.expectedAccount } : {}),
+        EXPECTED_ACCOUNT: props.expectedAccount,
       },
       logGroup: new logs.LogGroup(this, "WorkerLogs", {
         retention: logs.RetentionDays.THREE_MONTHS,

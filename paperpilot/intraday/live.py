@@ -39,7 +39,8 @@ Modes (New York time, weekdays; holidays are no-ops):
 
 Safety:
 - Paper only: the broker client accepts only Alpaca's paper URL; the account
-  number must start with "PA" (and match ``expected_account`` if configured).
+  number must start with "PA" and equal the required ``expected_account``, checked at
+  the start of every run (any mode) before any order is placed or cancelled.
 - Kill switch: blocks new **entries** only (fails closed if unreadable). Stops,
   exits and the flat check always run, so stopping the bot never strands a
   position overnight.
@@ -49,6 +50,14 @@ Safety:
   all order client IDs are deterministic per session and leg
   (``paperpilot-intra-<date>-<symbol>-entry|stop|exit|flatten``), and are looked
   up before submitting, so retries and overlaps can't duplicate an order.
+- The entry intent and its client ID are saved *before* the order is submitted. If
+  the submit errors or times out, later runs look the ID up: a visible order is
+  reconciled normally; an invisible one is treated as possibly filled (no new
+  entry; any position up to the planned size is closed), never as flat.
+- A replacement sell (exit, flatten) is sent only after the entry and stop orders
+  are re-read in a terminal state. A cancel acknowledgement alone is not enough;
+  if cancellation can't be confirmed the run sells nothing and alerts, and the
+  next run (monitor, exit or flat check) retries.
 - The worker only touches orders with its own client-ID prefix and positions
   in the symbol it traded that day, capped at the quantity it bought.
 """
@@ -56,6 +65,7 @@ Safety:
 from __future__ import annotations
 
 import math
+import re
 import uuid
 from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta, timezone
@@ -75,8 +85,10 @@ MAX_EVENT_AGE = timedelta(seconds=90)   # schedules use a 60 s max delivery age
 MAX_CLOCK_SKEW = timedelta(seconds=30)
 LOCK_TTL = timedelta(seconds=55)
 ORDER_PREFIX = "paperpilot-intra"
+# Orders that can still fill. "done_for_day" (after the close) can't fill today and
+# DAY orders don't carry over, so it counts as terminal.
 OPEN_STATUSES = {"new", "accepted", "pending_new", "partially_filled", "accepted_for_bidding",
-                 "pending_replace", "held", "calculated", "done_for_day", "replaced"}
+                 "pending_replace", "pending_cancel", "held", "calculated"}
 DEAD_STATUSES = {"canceled", "cancelled", "expired", "rejected", "suspended", "stopped"}
 CASH_BUFFER = 0.005
 
@@ -92,6 +104,7 @@ class WorkerConfig:
     watchlist: tuple[str, ...] = ("SPY", "QQQ", "AAPL", "MSFT", "NVDA", "AMZN", "META", "GOOGL", "TSLA", "AMD")
     expected_account: str | None = None
     entry_limit_bps: float = 20.0
+    # (expected_account is required; it has a default only so dataclass field order works)
     entry_fill_timeout: timedelta = timedelta(minutes=2)
     data_wait: timedelta = timedelta(seconds=20)
     rule: RuleConfig = field(default_factory=RuleConfig)
@@ -107,6 +120,8 @@ class WorkerConfig:
             raise ValueError("loss_limit cannot exceed the budget")
         if self.rule.target_r != 0:
             raise ValueError("the live worker supports target_r = 0 only (stop or time exit)")
+        if not (isinstance(self.expected_account, str) and re.fullmatch(r"PA[A-Z0-9]+", self.expected_account)):
+            raise ValueError("expected_account is required: the PaperPilot Alpaca paper account number (PA...)")
         if "SPY" not in self.watchlist or not self.watchlist:
             raise ValueError("watchlist must include SPY")
 
@@ -171,6 +186,10 @@ def validate_event(event: Any, now: datetime) -> tuple[str, datetime]:
 
 # --------------------------------------------------------------------------- helpers
 
+def _status(order: dict | None) -> str:
+    return str((order or {}).get("status", "")).lower()
+
+
 def client_id(day: date, symbol: str, leg: str) -> str:
     return f"{ORDER_PREFIX}-{day.isoformat()}-{symbol}-{leg}"
 
@@ -230,26 +249,35 @@ class Run:
                  order_id=result.get("id"), status=result.get("status"))
         return result
 
-    def cancel_if_open(self, cid: str | None) -> dict | None:
+    def cancel_confirmed(self, cid: str | None) -> tuple[bool, dict | None]:
+        """Cancel the order with this client ID if it is working; (confirmed terminal?, latest order).
+
+        A broker acknowledgement is not enough: only a re-read terminal status counts."""
         if not cid:
-            return None
+            return True, None
         o = self.order_by_cid(cid)
-        if o is not None and str(o.get("status", "")).lower() in OPEN_STATUSES:
-            self.deps.broker.cancel_order(o["id"])
+        if o is None or _status(o) not in OPEN_STATUSES:
+            return True, o
+        if _status(o) != "pending_cancel":
+            try:
+                self.deps.broker.cancel_order(o["id"])
+            except AlpacaError as exc:
+                self.log("order_cancel_error", client_order_id=cid, error=str(exc))
             self.log("order_cancel_requested", client_order_id=cid, order_id=o["id"])
-            for _ in range(10):
-                self.deps.sleep(0.5)
-                o = self.order_by_cid(cid) or o
-                if str(o.get("status", "")).lower() not in OPEN_STATUSES:
-                    break
-        return o
+        for _ in range(20):
+            self.deps.sleep(0.5)
+            o = self.order_by_cid(cid) or o
+            if _status(o) not in OPEN_STATUSES:
+                return True, o
+        self.log("order_cancel_unconfirmed", client_order_id=cid, status=_status(o))
+        return False, o
 
     def check_account(self) -> dict:
         acct = self.deps.broker.get_account()
         number = str(acct.get("account_number", ""))
         if not number.startswith("PA"):
             raise PaperOnlyError("refusing: account is not an Alpaca paper account (number must start with 'PA')")
-        if self.cfg.expected_account and number != self.cfg.expected_account:
+        if number != self.cfg.expected_account:
             raise PaperOnlyError("refusing: this is not the configured PaperPilot paper account")
         if acct.get("trading_blocked") or acct.get("account_blocked"):
             raise PaperOnlyError("refusing: the paper account is blocked from trading")
@@ -262,20 +290,27 @@ class Run:
         q = float(pos.get("qty", 0))
         return q if q > 0 else 0.0
 
-    def strategy_qty(self) -> float:
-        """Shares this strategy still holds today: its filled buys minus its filled sells,
-        capped by the account's actual position (other shares in the symbol are never sold)."""
+    def strategy_qty(self) -> tuple[float, bool]:
+        """(shares this strategy still holds today, known for certain?).
+
+        Its filled buys minus its filled sells, capped by the account's actual
+        position, so other shares in the symbol are never sold. If the entry intent
+        was saved but its order is not visible at Alpaca, the outcome is unknown:
+        the position, up to the planned size, is treated as possibly the strategy's."""
         s = self.state or {}
         sym = s.get("symbol")
         if not sym or not s.get("entry_cid"):
-            return 0.0
+            return 0.0, True
+        held = self.held_qty(sym)
+        if self.order_by_cid(s["entry_cid"]) is None:
+            return min(held, float(s.get("planned_qty") or 0)), False
         net = 0.0
         for leg in ("entry", "stop", "exit", "flatten"):
             o = self.order_by_cid(client_id(self.day, sym, leg))
             if o is not None:
                 q = float(o.get("filled_qty") or 0)
                 net += q if leg == "entry" else -q
-        return max(0.0, min(_floor(net, 9), self.held_qty(sym)))
+        return max(0.0, min(_floor(net, 9), held)), True
 
     def session_close(self) -> time:
         """The day's close; Alpaca's calendar must agree with the built-in NYSE calendar."""
@@ -395,58 +430,91 @@ def _enter(run: Run, signal_bar: MinuteBar) -> dict:
     cid = client_id(run.day, sym, "entry")
     order = {"symbol": sym, "side": "buy", "type": "limit", "limit_price": f"{limit:.2f}",
              "qty": f"{qty:.6f}", "time_in_force": "day", "client_order_id": cid}
-    res = run.submit_once(order)
-    run.save(phase="entry_submitted", entry_cid=cid, entry_order_id=res.get("id"),
-             entry_submitted_at=run.deps.clock().isoformat(), entry_limit=limit, planned_qty=qty,
-             signal_bar=signal_bar.ts.isoformat(), signal_close=signal_bar.close)
+    # Persist the intent (and its deterministic ID) BEFORE submitting: if the submit
+    # call fails or times out after Alpaca accepted it, every later run reconciles
+    # this ID and treats an unknown outcome as possibly filled, never as flat.
+    run.save(phase="entry_submitted", entry_cid=cid, entry_submitted_at=run.deps.clock().isoformat(),
+             entry_limit=limit, planned_qty=qty, signal_bar=signal_bar.ts.isoformat(),
+             signal_close=signal_bar.close)
     run.note(f"ENTRY {sym}: buy {qty:g} sh, limit {limit:.2f} (signal {signal_bar.ts:%H:%M} close "
              f"{signal_bar.close:.2f} > OR high {s['or_high']:.2f}); stop {s['or_low']:.2f}; "
              f"max planned loss ${cfg.loss_limit:g}")
+    try:
+        res = run.submit_once(order)
+    except AlpacaError as exc:
+        run.problem(f"entry submit for {sym} failed with an error ({exc}); Alpaca may still have accepted "
+                    f"it. Reconciling {cid} every minute; exits and the flat check treat it as possibly filled.")
+        return {"status": "entry_unknown"}
+    run.save(entry_order_id=res.get("id"))
     for _ in range(10):  # usually fills at once; protect it in the same run if so
         o = run.order_by_cid(cid) or res
-        if str(o.get("status", "")).lower() == "filled":
+        if _status(o) == "filled":
             break
         run.deps.sleep(1.0)
     return _manage_entry(run) | {"status": "entry_submitted"}
 
 
-def _place_stop(run: Run, qty: float) -> None:
+def _record_fill(run: Run, entry: dict | None) -> float:
+    s = run.state
+    filled = float((entry or {}).get("filled_qty") or 0)
+    if filled > float(s.get("filled_qty") or 0):
+        run.save(filled_qty=filled, avg_entry=float(entry.get("filled_avg_price") or s.get("entry_limit")))
+        run.note(f"FILLED {s['symbol']}: {filled:g} sh at {run.state['avg_entry']:.2f}")
+    return filled
+
+
+def _place_stop(run: Run, qty: float) -> dict:
     s = run.state
     sym = s["symbol"]
     stop = math.floor(s["or_low"] * 100) / 100
     last = run.deps.data.get_bars([sym], "1Min", run.minute - timedelta(minutes=3), run.minute).get(sym) or []
     if last and last[-1].close <= stop:
-        _exit_now(run, qty, why=f"price {last[-1].close:.2f} already at/below the stop {stop:.2f}")
-        return
+        return _exit_now(run, why=f"price {last[-1].close:.2f} already at/below the stop {stop:.2f}")
     cid = client_id(run.day, sym, "stop")
     res = run.submit_once({"symbol": sym, "side": "sell", "type": "stop", "stop_price": f"{stop:.2f}",
                            "qty": f"{qty:.6f}", "time_in_force": "day", "client_order_id": cid})
-    status = str(res.get("status", "")).lower()
     run.save(phase="in_position", stop_cid=cid, stop_order_id=res.get("id"), stop_price=stop)
+    status = _status(res)
     if status in DEAD_STATUSES:
         run.problem(f"stop order for {sym} was {status}; selling at market now")
-        _exit_now(run, qty, why="stop order not accepted")
+        return _exit_now(run, why="stop order not accepted")
+    return {"status": "in_position"}
 
 
-def _exit_now(run: Run, qty: float, why: str) -> dict:
+def _exit_now(run: Run, why: str) -> dict:
+    """Close this strategy's shares. Sells only once the entry and stop orders are
+    confirmed terminal (cancelled, filled, expired...), so a market sell never
+    competes with a working stop. If not confirmed: alert, sell nothing, retry later."""
     s = run.state
     sym = s["symbol"]
-    run.cancel_if_open(s.get("entry_cid"))
-    stop = run.cancel_if_open(s.get("stop_cid"))
-    if stop is not None and str(stop.get("status", "")).lower() == "filled":
-        return _finish_stopped(run, stop)
-    qty = min(qty, run.strategy_qty())
+    ok_e, entry = run.cancel_confirmed(s.get("entry_cid"))
+    ok_s, stop = run.cancel_confirmed(s.get("stop_cid"))
+    if not (ok_e and ok_s):
+        pending = [c for c, ok in ((s.get("entry_cid"), ok_e), (s.get("stop_cid"), ok_s)) if not ok]
+        run.save(exit_pending=why)
+        run.problem(f"could not confirm that {', '.join(pending)} is cancelled; NOT selling {sym} while it may "
+                    "still be working. The next monitor/exit run and the flat check retry.")
+        return {"status": "cancel_pending"}
+    _record_fill(run, entry)
+    qty, certain = run.strategy_qty()
     if qty <= 0:
-        run.save(phase="done", outcome=s.get("outcome") or "flat")
+        if stop is not None and _status(stop) == "filled":
+            return _finish_stopped(run, stop)
+        if not certain:
+            return {"status": "entry_unknown"}  # no position; the flat check settles it
+        filled = float(run.state.get("filled_qty") or 0)
+        run.save(phase="done", exit_pending=None,
+                 outcome=run.state.get("outcome") or ("flat" if filled else "entry_unfilled"))
         return {"status": "flat"}
     cid = client_id(run.day, sym, "exit")
     res = run.submit_once({"symbol": sym, "side": "sell", "type": "market", "qty": f"{qty:.6f}",
                            "time_in_force": "day", "client_order_id": cid})
-    run.save(phase="exiting", exit_cid=cid, exit_order_id=res.get("id"), exit_reason=why)
-    run.note(f"EXIT {sym}: sell {qty:g} sh at market ({why})")
+    run.save(phase="exiting", exit_pending=None, exit_cid=cid, exit_order_id=res.get("id"), exit_reason=why)
+    run.note(f"EXIT {sym}: sell {qty:g} sh at market ({why})"
+             + ("" if certain else "; the entry order was not visible, sold the position up to the planned size"))
     for _ in range(10):
         o = run.order_by_cid(cid) or res
-        if str(o.get("status", "")).lower() == "filled":
+        if _status(o) == "filled":
             return _finish_exit(run, o)
         run.deps.sleep(1.0)
     return {"status": "exiting"}
@@ -460,7 +528,7 @@ def _pnl_line(run: Run, exit_px: float) -> str:
 
 def _finish_stopped(run: Run, stop: dict) -> dict:
     px = float(stop.get("filled_avg_price") or 0)
-    run.save(phase="done", outcome="stopped", exit_price=px)
+    run.save(phase="done", outcome="stopped", exit_price=px, exit_pending=None)
     run.note(f"STOPPED OUT {run.state['symbol']} at {px:.2f}; {_pnl_line(run, px)}")
     return {"status": "stopped"}
 
@@ -474,53 +542,67 @@ def _finish_exit(run: Run, order: dict) -> dict:
 
 def _manage_entry(run: Run) -> dict:
     s = run.state
-    o = run.order_by_cid(s["entry_cid"])
+    sym, cid = s["symbol"], s["entry_cid"]
+    o = run.order_by_cid(cid)
     if o is None:
-        run.problem(f"entry order {s['entry_cid']} not found at Alpaca")
-        run.save(phase="done", outcome="entry_missing")
-        return {"status": "entry_missing"}
-    status = str(o.get("status", "")).lower()
-    filled = float(o.get("filled_qty") or 0)
+        held = run.held_qty(sym)
+        if held > 0:
+            run.problem(f"entry order {cid} is not visible at Alpaca but the account holds {held:g} {sym}; "
+                        "closing it rather than leaving it without a stop")
+            return _exit_now(run, why="entry order not visible, position present")
+        if not s.get("entry_unknown_alerted"):
+            run.save(entry_unknown_alerted=True)
+            run.problem(f"entry order {cid} is not visible at Alpaca yet and there is no {sym} position. "
+                        "Treating it as possibly filled: reconciling every minute, no other entry today.")
+        return {"status": "entry_unknown"}
+    status = _status(o)
+    if status == "filled":
+        return _place_stop(run, _record_fill(run, o))
     submitted = datetime.fromisoformat(s["entry_submitted_at"])
     timed_out = run.deps.clock() - submitted >= run.cfg.entry_fill_timeout
-    if status == "filled" or (filled > 0 and (timed_out or status in DEAD_STATUSES)):
-        if status != "filled":
-            o = run.cancel_if_open(s["entry_cid"]) or o
-            filled = float(o.get("filled_qty") or filled)
-        run.save(filled_qty=filled, avg_entry=float(o.get("filled_avg_price") or s.get("entry_limit")))
-        run.note(f"FILLED {s['symbol']}: {filled:g} sh at {run.state['avg_entry']:.2f}")
-        _place_stop(run, filled)
-        return {"status": "in_position"}
-    if status in DEAD_STATUSES:
-        run.save(phase="done", outcome="entry_" + status)
-        run.problem(f"entry order for {s['symbol']} was {status} with nothing filled; no trade today")
-        return {"status": "entry_failed"}
-    if timed_out:
-        o = run.cancel_if_open(s["entry_cid"]) or o
-        filled = float(o.get("filled_qty") or 0)
-        if filled > 0:
-            run.save(filled_qty=filled, avg_entry=float(o.get("filled_avg_price") or s.get("entry_limit")))
-            _place_stop(run, filled)
-            return {"status": "in_position"}
+    if status in OPEN_STATUSES and not timed_out:
+        return {"status": "waiting_for_fill"}
+    # Rejected/cancelled/expired, or still open after the timeout: final size only once terminal.
+    ok, o = run.cancel_confirmed(cid)
+    if not ok:
+        run.problem(f"could not confirm that entry {cid} is cancelled; not sizing the stop yet (retrying next minute)")
+        return {"status": "cancel_pending"}
+    filled = _record_fill(run, o)
+    if filled > 0:
+        return _place_stop(run, filled)
+    status = _status(o)
+    if status in ("canceled", "cancelled") and timed_out:
         run.save(phase="done", outcome="entry_unfilled")
-        run.note(f"entry limit for {s['symbol']} did not fill in {run.cfg.entry_fill_timeout}; cancelled, no trade today")
+        run.note(f"entry limit for {sym} did not fill in {run.cfg.entry_fill_timeout}; cancelled, no trade today")
         return {"status": "entry_unfilled"}
-    return {"status": "waiting_for_fill"}
+    run.save(phase="done", outcome="entry_" + status)
+    run.problem(f"entry order for {sym} was {status} with nothing filled; no trade today")
+    return {"status": "entry_failed"}
 
 
 def _manage_position(run: Run) -> dict:
     s = run.state
     stop = run.order_by_cid(s["stop_cid"]) if s.get("stop_cid") else None
     if stop is None:
-        _place_stop(run, float(s["filled_qty"]))
-        return {"status": "stop_placed"}
-    status = str(stop.get("status", "")).lower()
+        return _place_stop(run, float(s["filled_qty"]))
+    status = _status(stop)
     if status == "filled":
         return _finish_stopped(run, stop)
     if status in DEAD_STATUSES:
         run.problem(f"stop order for {s['symbol']} is {status} while the position is open; selling at market")
-        return _exit_now(run, float(s["filled_qty"]), why=f"stop order {status}")
+        return _exit_now(run, why=f"stop order {status}")
     return {"status": "holding"}
+
+
+def _check_exiting(run: Run) -> dict:
+    s = run.state
+    o = run.order_by_cid(s["exit_cid"])
+    if o and _status(o) == "filled":
+        return _finish_exit(run, o)
+    if o is None or _status(o) in DEAD_STATUSES:
+        run.problem(f"exit order {s['exit_cid']} is {_status(o) if o else 'not visible'}; "
+                    "the flat check will cancel, close and alert")
+    return {"status": "exiting"}
 
 
 def do_monitor(run: Run) -> dict:
@@ -530,15 +612,14 @@ def do_monitor(run: Run) -> dict:
     if s is None or s.get("phase") == "done":
         return {"status": "nothing_to_do" if s else "no_scan"}
     phase = s["phase"]
+    if s.get("exit_pending") and phase in ("entry_submitted", "in_position"):
+        return _exit_now(run, why=s["exit_pending"])
     if phase == "entry_submitted":
         return _manage_entry(run)
     if phase == "in_position":
         return _manage_position(run)
     if phase == "exiting":
-        o = run.order_by_cid(s["exit_cid"])
-        if o and str(o.get("status", "")).lower() == "filled":
-            return _finish_exit(run, o)
-        return {"status": "exiting"}
+        return _check_exiting(run)
     if phase != "watching":
         return {"status": phase}
     # Entry rule on completed bars only. The bar starting one minute before this
@@ -582,21 +663,9 @@ def do_exit(run: Run) -> dict:
         return {"status": "no_scan"}
     phase = s.get("phase")
     if phase in ("entry_submitted", "in_position"):
-        filled = float(s.get("filled_qty") or 0)
-        if phase == "entry_submitted":
-            o = run.cancel_if_open(s["entry_cid"])
-            filled = float((o or {}).get("filled_qty") or 0)
-            if filled > 0:
-                run.save(filled_qty=filled, avg_entry=float(o.get("filled_avg_price") or s.get("entry_limit")))
-        if filled <= 0:
-            run.save(phase="done", outcome="entry_unfilled")
-            return {"status": "flat"}
-        return _exit_now(run, filled, why="time exit before the close")
+        return _exit_now(run, why="time exit before the close")
     if phase == "exiting":
-        o = run.order_by_cid(s["exit_cid"])
-        if o and str(o.get("status", "")).lower() == "filled":
-            return _finish_exit(run, o)
-        return {"status": "exiting"}
+        return _check_exiting(run)
     if phase == "watching":
         run.save(phase="done", outcome="no_signal")
     return {"status": "flat"}
@@ -609,30 +678,43 @@ def do_flat_check(run: Run) -> dict:
         return {"status": "not_this_close"}
     s = run.load() or {}
     prefix = f"{ORDER_PREFIX}-{run.day.isoformat()}-"
-    cancelled = []
+    cancelled, unconfirmed = [], []
     for o in run.deps.broker.list_open_orders():
         cid = str(o.get("client_order_id") or "")
-        if cid.startswith(prefix) and not cid.endswith("-flatten"):
-            run.deps.broker.cancel_order(o["id"])
-            cancelled.append(cid)
+        if cid.startswith(prefix) and not cid.endswith("-flatten") and _status(o) in OPEN_STATUSES:
+            ok, _ = run.cancel_confirmed(cid)
+            (cancelled if ok else unconfirmed).append(cid)
     if cancelled:
         run.problem(f"flat check cancelled {len(cancelled)} open strategy order(s): {', '.join(cancelled)}")
     sym = s.get("symbol")
-    exposure = run.strategy_qty()
     others = [p for p in run.deps.broker.get_positions() if p.get("symbol") != sym]
     if others:
         run.note("positions not opened by the intraday strategy (left untouched): "
                  + ", ".join(f"{p.get('symbol')} {p.get('qty')}" for p in others))
+    if unconfirmed:
+        run.deps.metric("FlatCheckExposure")
+        run.problem(f"could not confirm cancellation of {', '.join(unconfirmed)}; NOT sending a sale that could "
+                    f"compete with it. Check {sym} orders and position in the Alpaca paper dashboard now.")
+        return {"status": "cancel_pending", "unconfirmed": unconfirmed}
+    if s.get("entry_cid"):
+        _record_fill(run, run.order_by_cid(s["entry_cid"]))
+    exposure, certain = run.strategy_qty()
     if exposure > 0:
         cid = client_id(run.day, sym, "flatten")
         res = run.submit_once({"symbol": sym, "side": "sell", "type": "market", "qty": f"{exposure:.6f}",
                                "time_in_force": "day", "client_order_id": cid})
         run.save(phase="done", outcome="left_overnight", flatten_cid=cid, flatten_order_id=res.get("id"))
         run.deps.metric("FlatCheckExposure")
-        run.problem(f"{sym}: {exposure:g} sh still held after the close. Submitted sale {cid} "
-                    f"(status {res.get('status')}); the market is closed, so it fills at the next open "
-                    "unless you close it sooner in the Alpaca paper dashboard")
+        run.problem(f"{sym}: {exposure:g} sh still held after the close"
+                    + ("" if certain else " (entry order not visible; sized to the position up to the planned size)")
+                    + f". Submitted sale {cid} (status {res.get('status')}); the market is closed, so it fills at "
+                    "the next open unless you close it sooner in the Alpaca paper dashboard")
         return {"status": "exposure", "symbol": sym, "qty": exposure}
+    if not certain:
+        run.save(phase="done", outcome="entry_not_placed")
+        run.problem(f"entry order {s['entry_cid']} never became visible at Alpaca and there is no {sym} position; "
+                    "recorded as not placed. Check the Alpaca paper order history.")
+        return {"status": "flat", "entry": "not_placed"}
     if s and s.get("phase") != "done":
         run.save(phase="done", outcome=s.get("outcome") or "flat")
     return {"status": "flat", "cancelled": cancelled}
@@ -685,6 +767,9 @@ def handle(event: Any, deps: Deps) -> dict:
         deps.sleep(1.0)
         waited += timedelta(seconds=1)
     try:
+        # Every run, before any broker read or change: this must be the configured
+        # $500 Alpaca paper account (also re-checked right before an entry).
+        run.check_account()
         result = HANDLERS[mode](run)
     except (PaperOnlyError, AlpacaError) as exc:
         run.problem(f"{type(exc).__name__}: {exc}")

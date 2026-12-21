@@ -43,6 +43,16 @@ so a stop at the opening-range low loses ≤ $25 after costs). Fractional shares
 Client IDs: `paperpilot-intra-<date>-<symbol>-entry|stop|exit|flatten`. Each is looked up before it is submitted, so
 duplicate or overlapping runs can't double an order.
 
+- **Entry intent first.** The entry's state, its client ID and planned size are saved *before* the order is submitted.
+  If the submit call errors or times out, later runs look the ID up. A visible order is handled normally: protected if filled.
+  If it is invisible and there is no position, it stays "unknown": one alert, no other entry, and it is never recorded as flat
+  until the flat check confirms nothing is held. If it is invisible but a position exists, the position is closed, up to the planned size,
+  rather than left without a stop.
+- **Confirmed cancels only.** Exits and the flat check send a sell only after the entry and stop orders are re-read in
+  a terminal state (cancelled, filled, expired, rejected). A cancel acknowledgement isn't enough. If cancellation can't be
+  confirmed, the run sells nothing, alerts, and records `exit_pending`; the next monitor, exit or flat check retries.
+  The stop after a partial fill is likewise sized only once the entry is terminal.
+
 - Entry: a DAY limit at the signal close + 20 bps. A partial fill is cancelled after 2 min and the stop is sized to the filled quantity.
   An entry with nothing filled is cancelled after 2 min. A rejected entry alerts, and there is no trade that day.
 - Stop: a DAY stop at the opening-range low for the filled quantity. If the price is already at or below it, or the stop is
@@ -52,8 +62,9 @@ duplicate or overlapping runs can't double an order.
 
 ## Safety
 
-- Paper only: the paper URL is required in code and in a CDK validation. The account number must start with `PA`,
-  and must equal `EXPECTED_ACCOUNT` if that is set. A blocked account is refused.
+- Paper only: the paper URL is required in code and in a CDK validation. `EXPECTED_ACCOUNT`, the $500 paper
+  account number, is **required** (in the CDK stack and the Lambda config). Every run, in any mode, checks it before reading or changing
+  orders. A wrong, non-`PA` or blocked account makes the run refuse and alert.
 - Kill switch: the SSM parameter `/paperpilot/intraday/kill-switch` deploys as `on`. Only `off` allows **new entries**,
   and an unreadable switch blocks them. Stops, exits and flat checks always run.
 - Lock: a DynamoDB session lock (`INTRA#<date>`/`LOCK`, 55 s TTL) serialises overlapping minutes. A busy monitor
@@ -69,7 +80,7 @@ duplicate or overlapping runs can't double an order.
 ```sh
 cd infra && npm ci && npm test
 npx cdk deploy --app "npx ts-node --prefer-ts-exts bin/paperpilot-intraday-worker.ts" PaperPilotIntradayWorker \
-  -c notifyEmail=you@example.com -c skipReservedConcurrency=true   # optional: -c expectedAccount=PA...
+  -c expectedAccount=PA... -c notifyEmail=you@example.com -c skipReservedConcurrency=true
 ```
 
 It reuses the daily stack's `paperpilot/alpaca-paper` secret (same paper account). The outputs `PaperWorkerName` and
@@ -79,8 +90,14 @@ enable the protective schedules (monitor, exits, flat checks, missed scan) and t
 Note: the daily 200-day bot trades SPY on the same account. While it holds SPY the worker refuses to enter SPY,
 and it never sells shares it didn't buy.
 
-## Known limits
+## Known limits: live is not equivalent to the backtest
 
-- IEX bars (the free feed) are thinner than SIP; the scan's relative volume is computed on the same feed for today and for history.
+The worker and the backtest share the signal function, but not the data feed or the execution:
+- **Feed:** the worker reads the free **IEX** feed. The PP-2 downloader and backtest can use **SIP**, which is consolidated.
+  IEX bars are a slice of volume and can have missing minutes and different highs and lows, so the opening range, breakouts and
+  relative volume can differ from the backtest's. The scan uses IEX for both today and its history, so it's
+  self-consistent, but it isn't the backtest's numbers. To compare like with like, download IEX bars for the backtest (`--feed iex`).
+- **Execution:** the backtest fills every signal at the next bar's open plus slippage. The worker sends a marketable
+  limit at the signal close + 20 bps. If the price runs past it, the order **may not fill**, and the trade the backtest
+  takes is skipped. A fill can also be partial. Fills land within seconds of the minute, not exactly at its open.
 - A gap through the stop can lose more than $25, the same as in the backtest.
-- The live fill is the market price within a few seconds of the minute's open, not exactly the open.

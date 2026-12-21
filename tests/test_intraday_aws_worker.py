@@ -75,7 +75,8 @@ class FakeSecrets:
 
 
 ENV = {"APCA_API_BASE_URL": "https://paper-api.alpaca.markets", "SECRET_ID": "s", "KILL_SWITCH_PARAM": "/k",
-       "TABLE_NAME": "t", "TOPIC_ARN": "arn:topic", "BUDGET": "500", "LOSS_LIMIT": "25"}
+       "TABLE_NAME": "t", "TOPIC_ARN": "arn:topic", "BUDGET": "500", "LOSS_LIMIT": "25",
+       "EXPECTED_ACCOUNT": "PA1234"}
 
 
 def test_store_state_versions_and_lock():
@@ -125,6 +126,8 @@ def test_build_deps_is_paper_only_and_reads_config():
         aws_worker.build_deps(ENV, aws | {"secrets": FakeSecrets("REPLACE_ME", "REPLACE_ME")})
     with pytest.raises(ConfigError):
         aws_worker.build_deps(ENV | {"LOSS_LIMIT": "600"}, aws)
+    with pytest.raises(ConfigError):  # the $500 paper account number is required
+        aws_worker.build_deps({k: v for k, v in ENV.items() if k != "EXPECTED_ACCOUNT"}, aws)
     assert "SECRETTEST" not in repr(deps.broker.__dict__.get("_creds", ""))
 
 

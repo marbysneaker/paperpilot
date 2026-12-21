@@ -9,7 +9,8 @@ Environment:
 - ``KILL_SWITCH_PARAM``: SSM String; only ``off`` allows new entries. Deployed ``on``.
 - ``TABLE_NAME``: DynamoDB pk/sk table for state, lock and audit.
 - ``TOPIC_ARN``: SNS topic for run results and failure alerts.
-- ``BUDGET`` (500), ``LOSS_LIMIT`` (25), ``WATCHLIST``, ``DATA_FEED`` (iex), ``EXPECTED_ACCOUNT`` (optional).
+- ``BUDGET`` (500), ``LOSS_LIMIT`` (25), ``WATCHLIST``, ``DATA_FEED`` (iex).
+- ``EXPECTED_ACCOUNT`` (required): the $500 Alpaca paper account number; every run checks it.
 
 DynamoDB items (partition ``INTRA#<session date>``):
 - ``STATE``: the day's state, JSON, written with an optimistic version check
@@ -104,8 +105,7 @@ def config_from_env(env: dict[str, str]) -> live.WorkerConfig:
     kw: dict[str, Any] = {"budget": num("BUDGET", 500.0), "loss_limit": num("LOSS_LIMIT", 25.0)}
     if env.get("WATCHLIST"):
         kw["watchlist"] = tuple(s.strip().upper() for s in env["WATCHLIST"].split(",") if s.strip())
-    if env.get("EXPECTED_ACCOUNT"):
-        kw["expected_account"] = env["EXPECTED_ACCOUNT"].strip()
+    kw["expected_account"] = env.get("EXPECTED_ACCOUNT", "").strip()
     try:
         return live.WorkerConfig(**kw)
     except ValueError as exc:

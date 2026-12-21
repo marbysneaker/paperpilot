@@ -98,6 +98,10 @@ class FakeBroker:
         self.cancelled: list[str] = []
         self.calendar_close: str | None = None
         self.assets = {s: {"tradable": True, "fractionable": True} for s in SYMS}
+        self.raise_after_submit = False      # accept the order, then the call errors (timeout)
+        self.raise_before_submit = False     # the call errors and nothing reaches the broker
+        self.hidden: set[str] = set()        # client IDs whose lookups 404 (not visible)
+        self.sticky_cancel: set[str] = set() # cancel acknowledged, status never turns terminal
 
     # account / assets / calendar
     def get_account(self):
@@ -122,6 +126,8 @@ class FakeBroker:
 
     # orders
     def get_order_by_client_id(self, cid):
+        if cid in self.hidden:
+            return None
         o = self.orders.get(cid)
         return dict(o) if o else None
 
@@ -130,6 +136,8 @@ class FakeBroker:
 
     def submit_order(self, order):
         assert order["client_order_id"] not in self.orders, "duplicate client order id"
+        if self.raise_before_submit:
+            raise AlpacaError("POST /v2/orders failed: timed out")
         self.submitted.append(order)
         o = dict(order, id=f"id-{len(self.orders)}", status="new", filled_qty="0", filled_avg_price=None)
         self.orders[order["client_order_id"]] = o
@@ -144,6 +152,8 @@ class FakeBroker:
             self._fill(o, qty, self.data.minute[sym][-1].close)
         elif order["type"] == "stop":
             o["status"] = self.stop_status
+        if self.raise_after_submit:
+            raise AlpacaError("POST /v2/orders failed: timed out")
         return dict(o)
 
     def _fill(self, o, qty, px):
@@ -160,8 +170,11 @@ class FakeBroker:
     def cancel_order(self, oid):
         for o in self.orders.values():
             if o["id"] == oid and o["status"] in live.OPEN_STATUSES:
-                o["status"] = "canceled"
                 self.cancelled.append(o["client_order_id"])
+                if o["client_order_id"] in self.sticky_cancel:
+                    o["status"] = "pending_cancel"   # acknowledged, not terminal
+                else:
+                    o["status"] = "canceled"
 
 
 class Clock:
@@ -183,7 +196,7 @@ def make(day=DAY, or_vol=None, bars_after=None, fill="full", kill=None, account=
     broker = FakeBroker(data, fill=fill, account=account, stop_status=stop_status)
     alerts, metrics = [], []
     store = live.MemoryStore()
-    cfg = config or live.WorkerConfig(watchlist=SYMS, data_wait=timedelta(seconds=4))
+    cfg = config or live.WorkerConfig(watchlist=SYMS, data_wait=timedelta(seconds=4), expected_account="PA1234")
     deps = live.Deps(broker=broker, data=data, store=store, kill_switch=lambda: kill,
                      notify=lambda subj, lines: alerts.append((subj, lines)),
                      metric=metrics.append, clock=clock, sleep=clock.sleep, config=cfg)
@@ -334,12 +347,13 @@ def test_kill_switch_blocks_entry_only():
     assert "BLOCKED" in "\n".join(alerts[-1][1])
 
 
-def test_refuses_live_or_wrong_account():
+def test_refuses_live_or_wrong_account_on_every_mode():
     deps, clock, broker, *_ , store, alerts, _ = make(bars_after=breakout(at_minute=0), account="123456")
     run(deps, clock, "scan", DAY, 9, 45)
     assert run(deps, clock, "monitor", DAY, 9, 46)["status"] == "error"
     assert broker.submitted == []
     cfg = live.WorkerConfig(watchlist=SYMS, expected_account="PA999", data_wait=timedelta(seconds=4))
+    # (the account is checked at the start of every run, so even the scan refuses)
     deps, clock, broker, *_ = make(bars_after=breakout(at_minute=0), config=cfg)
     run(deps, clock, "scan", DAY, 9, 45)
     assert run(deps, clock, "monitor", DAY, 9, 46)["status"] == "error"
@@ -471,11 +485,11 @@ def test_overlapping_run_waits_for_the_lock():
 
 def test_config_guards():
     with pytest.raises(ValueError):
-        live.WorkerConfig(loss_limit=0)
+        live.WorkerConfig(loss_limit=0, expected_account="PA1")
     with pytest.raises(ValueError):
-        live.WorkerConfig(rule=RuleConfig(target_r=2))
+        live.WorkerConfig(rule=RuleConfig(target_r=2), expected_account="PA1")
     with pytest.raises(ValueError):
-        live.WorkerConfig(watchlist=("QQQ",))
+        live.WorkerConfig(watchlist=("QQQ",), expected_account="PA1")
 
 
 def test_market_data_client_pages_converts_and_never_leaks_keys(monkeypatch):
@@ -498,3 +512,163 @@ def test_market_data_client_pages_converts_and_never_leaks_keys(monkeypatch):
     assert "SECRET" not in repr(client.__dict__.get("_opener"))
     with pytest.raises(AlpacaError):
         AlpacaDataClient(Credentials("k", "s"), feed="live")
+
+
+# --------------------------------------------------------------------------- review fixes (PR #10)
+
+ENTRY = "paperpilot-intra-2026-12-22-SPY-entry"
+STOP = "paperpilot-intra-2026-12-22-SPY-stop"
+EXIT = "paperpilot-intra-2026-12-22-SPY-exit"
+FLAT = "paperpilot-intra-2026-12-22-SPY-flatten"
+
+
+def test_entry_filled_then_submit_errors_is_recovered_and_protected_without_duplicate():
+    deps, clock, broker, *_ , store, alerts, _ = make(bars_after=breakout(at_minute=0))
+    run(deps, clock, "scan", DAY, 9, 45)
+    broker.raise_after_submit = True
+    assert run(deps, clock, "monitor", DAY, 9, 46)["status"] == "entry_unknown"
+    broker.raise_after_submit = False
+    st = store.states[DAY]
+    assert st["phase"] == "entry_submitted" and st["entry_cid"] == ENTRY  # saved before the submit
+    assert run(deps, clock, "monitor", DAY, 9, 47)["status"] == "in_position"
+    assert float(broker.orders[STOP]["qty"]) == float(broker.orders[ENTRY]["filled_qty"])
+    assert [o["client_order_id"] for o in broker.submitted].count(ENTRY) == 1
+
+
+def test_lost_entry_ack_is_closed_by_exit_even_without_monitor_runs():
+    # Dot's case: fill, raise, no monitor until the close; must not be called flat.
+    deps, clock, broker, *_ , store, alerts, _ = make(bars_after=breakout(at_minute=0))
+    run(deps, clock, "scan", DAY, 9, 45)
+    broker.raise_after_submit = True
+    run(deps, clock, "monitor", DAY, 9, 46)
+    broker.raise_after_submit = False
+    held = broker.positions["SPY"]
+    assert held > 0
+    assert run(deps, clock, "exit", DAY, 15, 55)["status"] == "exited"
+    assert float(broker.orders[EXIT]["qty"]) == pytest.approx(held) and broker.positions["SPY"] == 0
+    assert run(deps, clock, "flat_check", DAY, 16, 10)["status"] == "flat"
+
+
+def test_invisible_entry_with_position_is_closed_by_flat_check_not_called_flat():
+    deps, clock, broker, *_ , store, alerts, metrics = make(bars_after=breakout(at_minute=0))
+    run(deps, clock, "scan", DAY, 9, 45)
+    broker.raise_after_submit = True
+    run(deps, clock, "monitor", DAY, 9, 46)
+    broker.raise_after_submit = False
+    broker.hidden.add(ENTRY)          # lookups keep failing to see it
+    held = broker.positions["SPY"]
+    res = run(deps, clock, "flat_check", DAY, 16, 10)
+    assert res["status"] == "exposure" and res["qty"] == pytest.approx(held)
+    assert float(broker.orders[FLAT]["qty"]) == pytest.approx(held)
+    assert "FlatCheckExposure" in metrics and "not visible" in "\n".join(alerts[-1][1])
+
+
+def test_invisible_entry_with_position_during_monitor_is_closed_not_left_unprotected():
+    deps, clock, broker, *_ , store, alerts, _ = make(bars_after=breakout(at_minute=0))
+    run(deps, clock, "scan", DAY, 9, 45)
+    broker.raise_after_submit = True
+    run(deps, clock, "monitor", DAY, 9, 46)
+    broker.raise_after_submit = False
+    broker.hidden.add(ENTRY)
+    assert run(deps, clock, "monitor", DAY, 9, 47)["status"] == "exited"
+    assert broker.positions["SPY"] == 0
+    assert [o["client_order_id"] for o in broker.submitted].count(ENTRY) == 1
+
+
+def test_entry_that_never_reached_alpaca_stays_unknown_until_flat_check():
+    deps, clock, broker, *_ , store, alerts, _ = make(bars_after=breakout(at_minute=0))
+    run(deps, clock, "scan", DAY, 9, 45)
+    broker.raise_before_submit = True
+    run(deps, clock, "monitor", DAY, 9, 46)
+    broker.raise_before_submit = False
+    n_alerts = len(alerts)
+    assert run(deps, clock, "monitor", DAY, 9, 47)["status"] == "entry_unknown"
+    assert run(deps, clock, "monitor", DAY, 9, 48)["status"] == "entry_unknown"
+    assert len(alerts) == n_alerts + 1            # alerted once, not every minute
+    assert run(deps, clock, "exit", DAY, 15, 55)["status"] == "entry_unknown"
+    assert store.states[DAY]["phase"] == "entry_submitted"   # never recorded as flat
+    res = run(deps, clock, "flat_check", DAY, 16, 10)
+    assert res["entry"] == "not_placed" and store.states[DAY]["outcome"] == "entry_not_placed"
+    assert broker.submitted == []
+    assert "NEEDS ATTENTION" in alerts[-1][0]
+
+
+def test_exit_does_not_sell_while_stop_cancel_is_unconfirmed():
+    deps, clock, broker, *_ , store, alerts, metrics = make(bars_after=breakout(at_minute=0))
+    run(deps, clock, "scan", DAY, 9, 45)
+    run(deps, clock, "monitor", DAY, 9, 46)
+    broker.sticky_cancel.add(STOP)
+    assert run(deps, clock, "exit", DAY, 15, 55)["status"] == "cancel_pending"
+    assert STOP in broker.cancelled and EXIT not in broker.orders
+    assert "NEEDS ATTENTION" in alerts[-1][0]
+    # flat check: still unconfirmed -> no competing sale, alert
+    assert run(deps, clock, "flat_check", DAY, 16, 10)["status"] == "cancel_pending"
+    assert FLAT not in broker.orders and EXIT not in broker.orders
+    assert "FlatCheckExposure" in metrics
+
+
+def test_flat_check_sells_once_the_unconfirmed_stop_turns_terminal():
+    deps, clock, broker, *_ , store, alerts, _ = make(bars_after=breakout(at_minute=0))
+    run(deps, clock, "scan", DAY, 9, 45)
+    run(deps, clock, "monitor", DAY, 9, 46)
+    broker.sticky_cancel.add(STOP)
+    assert run(deps, clock, "exit", DAY, 15, 55)["status"] == "cancel_pending"
+    assert store.states[DAY]["exit_pending"]
+    broker.orders[STOP]["status"] = "canceled"   # the broker finally confirms
+    assert run(deps, clock, "flat_check", DAY, 16, 10)["status"] == "exposure"
+    assert broker.positions["SPY"] == 0 and FLAT in broker.orders
+
+
+def test_monitor_retries_a_pending_exit_and_sells_only_after_confirmation():
+    deps, clock, broker, *_ , store, alerts, _ = make(bars_after=breakout(at_minute=0))
+    run(deps, clock, "scan", DAY, 9, 45)
+    run(deps, clock, "monitor", DAY, 9, 46)
+    broker.sticky_cancel.add(STOP)
+    store.states[DAY]["exit_pending"] = "stop order expired"   # an earlier exit attempt was unconfirmed
+    assert run(deps, clock, "monitor", DAY, 10, 0)["status"] == "cancel_pending"
+    assert EXIT not in broker.orders
+    broker.orders[STOP]["status"] = "canceled"
+    assert run(deps, clock, "monitor", DAY, 10, 1)["status"] == "exited"
+    assert broker.positions["SPY"] == 0
+
+
+def test_dead_stop_triggers_immediate_exit():
+    deps, clock, broker, *_ , store, alerts, _ = make(bars_after=breakout(at_minute=0))
+    run(deps, clock, "scan", DAY, 9, 45)
+    run(deps, clock, "monitor", DAY, 9, 46)
+    broker.orders[STOP]["status"] = "expired"
+    assert run(deps, clock, "monitor", DAY, 10, 0)["status"] == "exited"
+    assert broker.positions["SPY"] == 0
+
+
+def test_partial_fill_stop_not_sized_until_entry_cancel_confirmed():
+    deps, clock, broker, *_ , store, alerts, _ = make(bars_after=breakout(at_minute=0), fill="partial")
+    run(deps, clock, "scan", DAY, 9, 45)
+    run(deps, clock, "monitor", DAY, 9, 46)
+    broker.sticky_cancel.add(ENTRY)
+    run(deps, clock, "monitor", DAY, 9, 47)
+    assert run(deps, clock, "monitor", DAY, 9, 48)["status"] == "cancel_pending"
+    assert STOP not in broker.orders
+    broker.orders[ENTRY]["status"] = "canceled"
+    assert run(deps, clock, "monitor", DAY, 9, 49)["status"] == "in_position"
+    assert float(broker.orders[STOP]["qty"]) == float(broker.orders[ENTRY]["filled_qty"])
+
+
+def test_wrong_account_blocks_exit_and_flat_check_mutations():
+    deps, clock, broker, *_ , store, alerts, _ = make(bars_after=breakout(at_minute=0))
+    run(deps, clock, "scan", DAY, 9, 45)
+    run(deps, clock, "monitor", DAY, 9, 46)
+    broker.account["account_number"] = "PA0THER"
+    n = len(broker.submitted)
+    assert run(deps, clock, "exit", DAY, 15, 55)["status"] == "error"
+    assert run(deps, clock, "flat_check", DAY, 16, 10)["status"] == "error"
+    assert len(broker.submitted) == n and broker.cancelled == []
+    assert "NEEDS ATTENTION" in alerts[-1][0]
+
+
+def test_expected_account_is_required():
+    with pytest.raises(ValueError):
+        live.WorkerConfig()
+    with pytest.raises(ValueError):
+        live.WorkerConfig(expected_account="123")
+    live.WorkerConfig(expected_account="PA3ABC")

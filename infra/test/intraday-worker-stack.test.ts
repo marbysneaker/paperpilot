@@ -5,9 +5,11 @@ import { Match, Template } from "aws-cdk-lib/assertions";
 import { INTRADAY_KILL_SWITCH_PARAM, IntradayWorkerStack, WORKER_NAME } from "../lib/intraday-worker-stack";
 import { PAPER_BASE_URL, SECRET_NAME } from "../lib/paperpilot-stack";
 
-function synth(props = {}) {
+const ACCOUNT = "PA0TEST000";
+
+function synth(props: Record<string, unknown> = {}) {
   const app = new cdk.App({ context: { "aws:cdk:bundling-stacks": [] } });
-  return Template.fromStack(new IntradayWorkerStack(app, "Test", props));
+  return Template.fromStack(new IntradayWorkerStack(app, "Test", { expectedAccount: ACCOUNT, ...props } as any));
 }
 
 test("worker is the paper-only function PP-6 expects, with $500 / $25 limits", () => {
@@ -19,7 +21,7 @@ test("worker is the paper-only function PP-6 expects, with $500 / $25 limits", (
     ReservedConcurrentExecutions: 1,
     Environment: { Variables: Match.objectLike({
       APCA_API_BASE_URL: PAPER_BASE_URL, BUDGET: "500", LOSS_LIMIT: "25",
-      KILL_SWITCH_PARAM: INTRADAY_KILL_SWITCH_PARAM, SECRET_ID: SECRET_NAME,
+      KILL_SWITCH_PARAM: INTRADAY_KILL_SWITCH_PARAM, SECRET_ID: SECRET_NAME, EXPECTED_ACCOUNT: ACCOUNT,
     }) },
   });
   assert.match(WORKER_NAME, /^paperpilot-intraday-paper(?:-[a-zA-Z0-9_-]{1,35})?$/);
@@ -61,6 +63,8 @@ test("failure alarms notify", () => {
 test("limits are validated", () => {
   assert.throws(() => synth({ lossLimit: 0 }));
   assert.throws(() => synth({ budget: 20, lossLimit: 25 }));
+  assert.throws(() => synth({ expectedAccount: undefined }), /expectedAccount is required/);
+  assert.throws(() => synth({ expectedAccount: "123456" }), /expectedAccount is required/);
   const t = synth({ skipReservedConcurrency: true });
   const fn: any = Object.values(t.findResources("AWS::Lambda::Function"))[0];
   assert.equal(fn.Properties.ReservedConcurrentExecutions, undefined);
