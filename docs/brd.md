@@ -54,3 +54,25 @@ routing, AWS or any cloud deployment, parameter optimisation.
 Held-out net return after **doubled** costs is competitive with buy-and-hold
 and max drawdown is meaningfully shallower, on **real** SPY data. Synthetic
 results do not count.
+
+## Phase 2: Alpaca Paper step (v0.2)
+
+Backtest on real SPY (Yahoo, 1993-01-29 to 2026-12-18; held-out 2017-01-11 to
+2026-12-18): the rule returned +157.90% (max DD −20.78%) vs buy-and-hold
++248.47% (−32.21%) at base cost; +153.56% vs +248.13% at doubled cost. The stop
+rule ("return per unit of drawdown") was not defined precisely: on total
+return ÷ max DD it fails narrowly, on annualized return ÷ max DD it passes. The
+owner chose to proceed to paper trading.
+
+| # | Requirement |
+|---|-------------|
+| P1 | Local command computes this week's signal with the locked rule (R2, R3) and proposes at most one order, only when the position should change. |
+| P2 | Nothing is submitted without the user typing exactly `yes`. |
+| P3 | Paper only, enforced in code: base URL must be `https://paper-api.alpaca.markets` and the account number must start with `PA`; otherwise refuse. No live endpoint anywhere. |
+| P4 | Keys only from environment variables or a git-ignored `.env`; `.env.example` holds placeholders; keys are never printed or logged. |
+| P5 | Deterministic client order ID per signal plus checks of existing orders and positions, so reruns cannot duplicate. |
+| P6 | Kill switch (`KILL_SWITCH` file or `PAPERPILOT_KILL_SWITCH=1`) blocks all submissions, re-checked right before submitting. |
+| P7 | Stale-data check: data ends at the latest completed session, which is the last session of its week, and the next open has not passed; synthetic data refused. |
+| P8 | Append-only JSONL log of signals, proposals, approvals and orders. |
+| P9 | Fractional SPY, long-only, one position; buys sized from account cash (0.5% buffer), sells close the whole position; market orders, `time_in_force=day` (fill at next open). |
+| P10 | Tests use a mocked Alpaca client; no real credentials or network calls. |

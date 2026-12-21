@@ -6,3 +6,8 @@ build/
 dist/
 # Real market data downloaded by scripts/download_spy.py is not committed.
 data/spy_daily.csv
+# Alpaca paper keys: never commit. Copy .env.example to .env locally.
+.env
+# Local append-only trading log and kill-switch file.
+logs/
+KILL_SWITCH

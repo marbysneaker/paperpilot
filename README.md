@@ -53,3 +53,52 @@ it exits with a clear message if the network blocks them.
 - `paperpilot/cli.py` — command line and report
 - `scripts/` — synthetic data generator, real-data downloader
 - `tests/` — pytest suite
+
+## Weekly paper trading (Alpaca Paper)
+
+`python -m paperpilot.paper` (or `paperpilot-paper`) computes this week's signal
+with the same locked rule and, **only if the position should change**, proposes
+one order and waits for you to type `yes` before sending it to **Alpaca Paper**.
+It is paper-only by construction: the only accepted endpoint is
+`https://paper-api.alpaca.markets`, the account number must be a paper account
+(`PA...`), and anything else makes it refuse to start. There is no live endpoint.
+
+### One-time setup
+
+1. Create a free Alpaca account at https://alpaca.markets and open the
+   **Paper Trading** dashboard. No funding or bank link is needed for paper.
+2. Reset the paper account and set its starting balance to **$500**, so it
+   matches the backtest. Alpaca lets you pick the balance when you reset or
+   create a paper account. Close any existing paper positions first:
+   paperpilot manages a single SPY position and refuses if others exist.
+3. In the paper dashboard, generate **paper** API keys.
+4. `cp .env.example .env` and paste the keys into `.env`. `.env` is
+   git-ignored; never commit it or paste keys into chats or issues.
+   Environment variables `APCA_API_KEY_ID` / `APCA_API_SECRET_KEY` work too.
+
+### Every week, after Friday's close
+
+Run it once between the week's final close (after 16:15 New York time) and the
+next session's open, e.g. Friday evening or the weekend:
+
+```bash
+python -m paperpilot.paper --refresh    # downloads fresh SPY data, then proposes
+python -m paperpilot.paper --dry-run    # show the proposal only
+```
+
+- If the week ended early (e.g. Good Friday), the signal uses that week's last session.
+- Orders are fractional SPY market orders with `time_in_force=day`, so they
+  execute at the next session's open, as in the backtest. Buys use the account's
+  cash less a 0.5% buffer; sells close the whole SPY position. Long-only.
+- **Kill switch:** `touch KILL_SWITCH` in the repo root (or set
+  `PAPERPILOT_KILL_SWITCH=1`) and no order is submitted. It is re-checked right
+  before submission. Remove the file to resume.
+- **Refusals** (nothing is sent): data not ending at the latest completed
+  session, a mid-week run, a run after the next open, synthetic data, open
+  orders, other positions, a short position, too little cash, a non-paper URL
+  or account.
+- **No duplicates:** each signal has a fixed client order ID
+  (`paperpilot-SPY-<signal date>-<buy|sell>`). A rerun finds it and does not
+  resubmit.
+- **Log:** every run appends signals, proposals, approvals and orders to
+  `logs/paperpilot_log.jsonl` (git-ignored, append-only, never contains keys).
