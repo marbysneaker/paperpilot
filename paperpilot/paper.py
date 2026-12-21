@@ -189,8 +189,8 @@ def plan_order(signal: WeeklySignal, account: dict, positions: list[dict],
     if not signal.hold and qty == 0:
         return OrderPlan("none", "signal unchanged: already in cash")
     if signal.hold:
-        if budget <= 0:
-            raise RefusedError("pilot budget must be positive")
+        if not (math.isfinite(budget) and budget > 0):
+            raise RefusedError(f"pilot budget must be a positive finite number of dollars, not {budget!r}")
         cash = float(account.get("cash", 0))
         # Spend at most the pilot budget, and never more than cash less a small buffer.
         notional = math.floor(min(budget, cash * (1 - CASH_BUFFER)) * 100) / 100
@@ -237,6 +237,17 @@ def _refresh_data(csv_path: str) -> int:
     return mod.main([csv_path])
 
 
+def positive_budget(text: str) -> float:
+    """argparse type: a finite dollar amount > 0 (rejects inf, nan, 0, negatives)."""
+    try:
+        value = float(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"budget must be a number of dollars, not {text!r}") from None
+    if not math.isfinite(value) or value <= 0:
+        raise argparse.ArgumentTypeError(f"budget must be a positive finite number of dollars, not {text!r}")
+    return value
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="paperpilot-paper",
@@ -248,7 +259,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--log", default=str(ROOT / "logs" / "paperpilot_log.jsonl"), help="append-only log file")
     p.add_argument("--kill-switch", default=str(ROOT / "KILL_SWITCH"),
                    help="if this file exists, no order is submitted")
-    p.add_argument("--budget", type=float, default=DEFAULT_BUDGET,
+    p.add_argument("--budget", type=positive_budget, default=DEFAULT_BUDGET,
                    help="pilot budget: maximum dollars any buy may spend (default 500)")
     p.add_argument("--dry-run", action="store_true", help="show the proposal, never ask or submit")
     p.add_argument("--extra-closure", type=date.fromisoformat, action="append", default=[],
@@ -395,7 +406,18 @@ def run(
             show(plan.order, plan.reason)
             continue
 
-        # 6. Unchanged since approval: submit exactly once.
+        # 6. The reads above take time: repeat the kill-switch and clock checks
+        #    after the final read, immediately before submitting.
+        if (code := blocked_exit()) is not None:
+            return code
+        try:
+            check_before_open(signal.target_session, clock())
+        except StaleDataError as exc:
+            log.write("stale", reason=str(exc), client_order_id=plan.order["client_order_id"])
+            say(f"not submitted: {exc}")
+            return EXIT_STALE
+
+        # 7. Unchanged since approval and still in time: submit exactly once.
         try:
             result = client.submit_order(plan.order)
         except AlpacaError as exc:

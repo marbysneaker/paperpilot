@@ -367,9 +367,24 @@ def test_budget_flag(tmp_path):
     fake = FakeAlpaca(cash=100_000.0)
     run(tmp_path, fake, extra=("--budget", "250"))
     assert fake.submitted[0]["notional"] == "250.00"
+
+
+@pytest.mark.parametrize("bad", ["inf", "-inf", "nan", "NaN", "0", "-5", "abc", "1e400"])
+def test_budget_rejects_non_finite_and_non_positive(tmp_path, bad, capsys):
     fake = FakeAlpaca(cash=100_000.0)
-    code, _, _ = run(tmp_path, fake, extra=("--budget", "0"))
-    assert code == paper.EXIT_REFUSED and fake.submitted == []
+    with pytest.raises(SystemExit) as exc:
+        run(tmp_path, fake, extra=(f"--budget={bad}",))
+    assert exc.value.code == 2
+    assert "budget must be" in capsys.readouterr().err
+    assert fake.creds is None and fake.submitted == []
+
+
+@pytest.mark.parametrize("bad", [float("inf"), float("nan"), 0.0, -1.0])
+def test_plan_order_rejects_bad_budget(bad):
+    sig = paper.WeeklySignal(date(2026, 12, 18), 110.0, 100.0, True, date(2026, 12, 21))
+    acct = FakeAlpaca(cash=100_000.0).account
+    with pytest.raises(paper.RefusedError):
+        paper.plan_order(sig, acct, [], [], None, budget=bad)
 
 
 # --------------------------------------------------------------------------- revalidation after "yes"
@@ -452,3 +467,60 @@ def test_order_that_keeps_changing_is_refused(tmp_path):
 
     code, out = _run_with(tmp_path, fake, ask, lambda: SAT_NOON)
     assert code == paper.EXIT_REFUSED and fake.submitted == []
+
+
+# --------------------------------------------------------------------------- checks right before submit
+
+class SlowReads(FakeAlpaca):
+    """Fake client whose final post-approval read takes long enough to change things."""
+
+    def __init__(self, during_last_read, **kw):
+        super().__init__(**kw)
+        self.approved = False
+        self.during_last_read = during_last_read
+
+    def get_order_by_client_id(self, cid):  # last read before submitting
+        if self.approved:
+            self.during_last_read()
+        return super().get_order_by_client_id(cid)
+
+
+def test_clock_crosses_open_during_final_read(tmp_path):
+    state = {"now": datetime(2026, 12, 21, 9, 29, 50, tzinfo=NY)}  # 10 s before the open
+
+    def slow():
+        state["now"] = datetime(2026, 12, 21, 9, 30, 5, tzinfo=NY)  # read finishes after 9:30 ET
+
+    fake = SlowReads(slow)
+
+    def ask(prompt):
+        fake.approved = True
+        return "yes"
+
+    code, out = _run_with(tmp_path, fake, ask, lambda: state["now"])
+    assert code == paper.EXIT_STALE and fake.submitted == []
+    assert "too late" in out
+    assert log_events(tmp_path)[-1]["event"] == "stale"
+
+
+def test_kill_switch_flipped_during_final_read(tmp_path):
+    fake = SlowReads(lambda: (tmp_path / "KILL_SWITCH").write_text(""))
+
+    def ask(prompt):
+        fake.approved = True
+        return "yes"
+
+    code, out = _run_with(tmp_path, fake, ask, lambda: SAT_NOON)
+    assert code == paper.EXIT_BLOCKED and fake.submitted == []
+    assert log_events(tmp_path)[-1]["event"] == "blocked"
+
+
+def test_submits_when_nothing_changes_during_final_read(tmp_path):
+    fake = SlowReads(lambda: None)
+
+    def ask(prompt):
+        fake.approved = True
+        return "yes"
+
+    code, _ = _run_with(tmp_path, fake, ask, lambda: SAT_NOON)
+    assert code == 0 and len(fake.submitted) == 1
