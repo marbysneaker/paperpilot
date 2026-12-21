@@ -4,8 +4,8 @@ import * as cdk from "aws-cdk-lib";
 import { Match, Template } from "aws-cdk-lib/assertions";
 import * as lambda from "aws-cdk-lib/aws-lambda";
 import {
-  CHECK_SCHEDULE, KILL_SWITCH_PARAM, PAPER_BASE_URL, PaperPilotStack, RETRY_SCHEDULE, SCHEDULE, SCHEDULE_TZ,
-  SECRET_NAME,
+  CHECK_SCHEDULE, findPython, KILL_SWITCH_PARAM, PAPER_BASE_URL, PaperPilotStack, RETRY_SCHEDULE, SCHEDULE, SCHEDULE_TZ,
+  PYTHON_CANDIDATES, SECRET_NAME,
 } from "../lib/paperpilot-stack";
 
 function synth(props = {}) {
@@ -107,4 +107,16 @@ test("lambda can read the table (to skip weeks already done)", () => {
   const { template } = synth();
   const json = JSON.stringify(template.findResources("AWS::IAM::Policy"));
   assert.ok(json.includes("dynamodb:GetItem") && json.includes("dynamodb:PutItem"));
+});
+
+test("local bundling falls back from python3 to python / py (Windows)", () => {
+  assert.deepEqual(PYTHON_CANDIDATES, ["python3", "python", "py -3"]);
+  const tried: string[] = [];
+  const only = (ok: string) => (cmd: string) => { tried.push(cmd); return cmd === ok; };
+  assert.equal(findPython(PYTHON_CANDIDATES, only("python3")), "python3");
+  tried.length = 0;
+  assert.equal(findPython(PYTHON_CANDIDATES, only("python")), "python");
+  assert.deepEqual(tried, ["python3", "python"]);
+  assert.equal(findPython(PYTHON_CANDIDATES, only("py -3")), "py -3");
+  assert.equal(findPython(PYTHON_CANDIDATES, () => false), undefined); // -> Docker bundling
 });

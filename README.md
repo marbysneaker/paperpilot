@@ -170,7 +170,8 @@ python -m paperpilot.paper --dry-run    # show the proposal only
 
 Prerequisites: an AWS account, the AWS CLI configured for it (`aws configure`),
 Node.js 22+, Python 3 with pip (or Docker), and your Alpaca **paper** keys
-(see "Weekly paper trading" above).
+(see "Weekly paper trading" above). Local bundling tries `python3`, then
+`python`, then `py -3`, so a standard Windows Python install works without Docker.
 
 ```bash
 cd infra
