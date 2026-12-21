@@ -74,5 +74,6 @@ owner chose to proceed to paper trading.
 | P6 | Kill switch (`KILL_SWITCH` file or `PAPERPILOT_KILL_SWITCH=1`) blocks all submissions, re-checked right before submitting. |
 | P7 | Stale-data check: data ends at the latest completed session, which is the last session of its week, and the next open has not passed; synthetic data refused. |
 | P8 | Append-only JSONL log of signals, proposals, approvals and orders. |
-| P9 | Fractional SPY, long-only, one position; buys sized from account cash (0.5% buffer), sells close the whole position; market orders, `time_in_force=day` (fill at next open). |
+| P9 | Fractional SPY, long-only, one position; buys capped at the pilot budget (default $500) and at account cash less 0.5%; sells close the whole position; market orders, `time_in_force=day`, targeting the next open. |
+| P11 | After approval, re-check that the targeted open has not passed and re-read account, cash, positions and open orders; refuse if the open passed, and show and re-ask if the order changed. |
 | P10 | Tests use a mocked Alpaca client; no real credentials or network calls. |

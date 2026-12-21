@@ -175,7 +175,7 @@ def test_buy_proposed_and_submitted_only_after_yes(tmp_path):
     [o] = fake.submitted
     assert o == {"symbol": "SPY", "side": "buy", "type": "market", "time_in_force": "day",
                  "notional": "497.50", "client_order_id": "paperpilot-SPY-2026-12-18-buy"}
-    assert "fills at 2026-12-21 open" in out
+    assert "targets the 2026-12-21 open" in out and "fills at" not in out
     events = [e["event"] for e in log_events(tmp_path)]
     assert events == ["start", "signal", "plan", "approval", "order_submitted"]
 
@@ -315,7 +315,7 @@ def test_holiday_shortened_week_signal_on_thursday():
     from paperpilot.data import Bar
     bars = [Bar(date=d, open=100.0, close=100.0 + i) for i, d in enumerate(days)]
     sig = paper.evaluate_signal(bars, datetime(2026, 4, 4, 10, 0, tzinfo=NY))
-    assert sig.signal_date == date(2026, 4, 2) and sig.fill_session == date(2026, 4, 6) and sig.hold
+    assert sig.signal_date == date(2026, 4, 2) and sig.target_session == date(2026, 4, 6) and sig.hold
 
 
 def test_signal_matches_backtest_rule():
@@ -349,3 +349,106 @@ def test_log_is_append_only(tmp_path):
     assert events[-1] == "order_submitted"
     approvals = [json.loads(l) for l in lines if json.loads(l)["event"] == "approval"]
     assert [a["approved"] for a in approvals] == [False, True]
+
+
+# --------------------------------------------------------------------------- pilot budget
+
+@pytest.mark.parametrize("cash, expected", [(500.0, "497.50"), (100_000.0, "500.00"), (300.0, "298.50")])
+def test_buy_capped_at_pilot_budget(tmp_path, cash, expected):
+    fake = FakeAlpaca(cash=cash)
+    code, out, _ = run(tmp_path, fake)
+    assert code == 0
+    [o] = fake.submitted
+    assert o["notional"] == expected
+    assert float(o["notional"]) <= paper.DEFAULT_BUDGET
+
+
+def test_budget_flag(tmp_path):
+    fake = FakeAlpaca(cash=100_000.0)
+    run(tmp_path, fake, extra=("--budget", "250"))
+    assert fake.submitted[0]["notional"] == "250.00"
+    fake = FakeAlpaca(cash=100_000.0)
+    code, _, _ = run(tmp_path, fake, extra=("--budget", "0"))
+    assert code == paper.EXIT_REFUSED and fake.submitted == []
+
+
+# --------------------------------------------------------------------------- revalidation after "yes"
+
+def _run_with(tmp_path, fake, ask, clock, rising=True):
+    out = io.StringIO()
+    code = paper.run(["--csv", str(write_csv(tmp_path / "s.csv", rising)), "--env-file", "/nonexistent",
+                      "--log", str(tmp_path / "log.jsonl"), "--kill-switch", str(tmp_path / "KILL_SWITCH")],
+                     clock=clock, client_factory=fake, ask=ask, out=out, env=dict(ENV))
+    return code, out.getvalue()
+
+
+def test_open_passes_while_waiting_for_yes(tmp_path):
+    fake = FakeAlpaca()
+    times = iter([SAT_NOON, datetime(2026, 12, 21, 9, 31, tzinfo=NY)])  # approve Monday after open
+    code, out = _run_with(tmp_path, fake, lambda p: "yes", lambda: next(times))
+    assert code == paper.EXIT_STALE and fake.submitted == []
+    assert "too late" in out
+
+
+def test_cash_change_while_waiting_asks_again(tmp_path):
+    fake = FakeAlpaca(cash=300.0)
+    prompts = []
+
+    def ask(prompt):
+        prompts.append(prompt)
+        if len(prompts) == 1:
+            fake.account["cash"] = "250.00"  # cash drops while waiting: order shrinks
+        return "yes"
+
+    code, out = _run_with(tmp_path, fake, ask, lambda: SAT_NOON)
+    assert code == 0 and len(prompts) == 2
+    [o] = fake.submitted
+    assert o["notional"] == "248.75"
+    assert "now different" in out
+    events = [e["event"] for e in log_events(tmp_path)]
+    assert events.count("approval") == 2 and "plan_changed" in events
+
+
+def test_changed_order_needs_fresh_yes(tmp_path):
+    fake = FakeAlpaca(cash=300.0)
+    answers = iter(["yes", "no"])
+
+    def ask(prompt):
+        fake.account["cash"] = "250.00"
+        return next(answers)
+
+    code, out = _run_with(tmp_path, fake, ask, lambda: SAT_NOON)
+    assert code == 0 and fake.submitted == []
+
+
+def test_position_appears_while_waiting(tmp_path):
+    fake = FakeAlpaca()
+
+    def ask(prompt):  # bought elsewhere meanwhile: nothing left to do
+        fake.positions.append({"symbol": "SPY", "qty": "0.7", "side": "long"})
+        return "yes"
+
+    code, out = _run_with(tmp_path, fake, ask, lambda: SAT_NOON)
+    assert code == 0 and fake.submitted == [] and "already holding" in out
+
+
+def test_open_order_appears_while_waiting(tmp_path):
+    fake = FakeAlpaca()
+
+    def ask(prompt):
+        fake.open_orders.append({"symbol": "SPY", "status": "new"})
+        return "yes"
+
+    code, out = _run_with(tmp_path, fake, ask, lambda: SAT_NOON)
+    assert code == paper.EXIT_REFUSED and fake.submitted == []
+
+
+def test_order_that_keeps_changing_is_refused(tmp_path):
+    fake = FakeAlpaca(cash=400.0)
+
+    def ask(prompt):
+        fake.account["cash"] = str(float(fake.account["cash"]) - 10)
+        return "yes"
+
+    code, out = _run_with(tmp_path, fake, ask, lambda: SAT_NOON)
+    assert code == paper.EXIT_REFUSED and fake.submitted == []

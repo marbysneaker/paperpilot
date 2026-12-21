@@ -9,8 +9,9 @@ It downloads/loads daily SPY data, computes this week's signal with the same
 rule as the backtest (week's last close vs its 200-session simple average),
 compares it with the paper account, and, only if the position should change,
 proposes ONE order and waits for you to type ``yes`` before submitting it to
-Alpaca Paper. The order is a day market order, so it executes at/after the
-next session's open: the same "fill at next open" as the backtest.
+Alpaca Paper. The order is a day market order that targets the next
+session's open, matching the backtest's next-open fill; the actual fill price
+is whatever Alpaca Paper gives at/after that open.
 
 Safety:
 - Paper only: the only accepted base URL is Alpaca's paper endpoint, and the
@@ -22,7 +23,10 @@ Safety:
 - Stale-data check: data must end at the latest completed session, that
   session must be the last of its week, and the next open must not have passed.
 - Append-only JSONL log of signals, proposals, approvals and orders.
-- Long-only, SPY only, one position, fractional shares sized from account cash.
+- Long-only, SPY only, one position, fractional shares; buys are capped at the
+  pilot budget (default $500) and at the account's cash.
+- After you type yes, the timing, account, positions and orders are re-read; if
+  the open has passed it refuses, and if the order would differ it asks again.
 """
 
 from __future__ import annotations
@@ -58,6 +62,8 @@ SESSION_OPEN = time(9, 30)
 SESSION_COMPLETE_AFTER = time(16, 15)  # same cutoff as scripts/download_spy.py
 CASH_BUFFER = 0.005  # keep 0.5% of cash unspent so a market buy is not rejected
 MIN_NOTIONAL = 1.00  # Alpaca's minimum notional for fractional orders
+DEFAULT_BUDGET = 500.00  # pilot budget: the most any buy may spend
+MAX_APPROVAL_ROUNDS = 3
 KILL_ENV = "PAPERPILOT_KILL_SWITCH"
 
 EXIT_OK, EXIT_CONFIG, EXIT_STALE, EXIT_BLOCKED, EXIT_REFUSED = 0, 2, 3, 4, 5
@@ -97,11 +103,18 @@ class WeeklySignal:
     close: float
     sma: float
     hold: bool  # True = hold SPY, False = cash
-    fill_session: date  # session whose open the order targets
+    target_session: date  # the order targets this session's open
 
     @property
     def target(self) -> str:
         return "SPY" if self.hold else "cash"
+
+
+def check_before_open(session: date, now: datetime) -> None:
+    """Raise StaleDataError if ``session``'s 09:30 New York open has passed."""
+    opens_at = datetime.combine(session, SESSION_OPEN, tzinfo=NEW_YORK)
+    if now.astimezone(NEW_YORK) >= opens_at:
+        raise StaleDataError(f"too late: the targeted open ({session} 09:30 New York) has already passed")
 
 
 def evaluate_signal(bars: list[Bar], now: datetime, extra_closures=(), window: int = WINDOW) -> WeeklySignal:
@@ -123,11 +136,9 @@ def evaluate_signal(bars: list[Bar], now: datetime, extra_closures=(), window: i
             f"{last.date} is not the last session of its week; run after the week's final close "
             f"(next week's signal is on its last session)"
         )
-    opens_at = datetime.combine(nxt, SESSION_OPEN, tzinfo=NEW_YORK)
-    if now.astimezone(NEW_YORK) >= opens_at:
-        raise StaleDataError(f"too late: the next open ({nxt} 09:30 New York) has already passed")
+    check_before_open(nxt, now)
     sma = sum(b.close for b in bars[-window:]) / window
-    return WeeklySignal(signal_date=last.date, close=last.close, sma=sma, hold=last.close > sma, fill_session=nxt)
+    return WeeklySignal(signal_date=last.date, close=last.close, sma=sma, hold=last.close > sma, target_session=nxt)
 
 
 # --------------------------------------------------------------------------- order planning
@@ -152,7 +163,8 @@ def check_paper_account(account: dict) -> None:
 
 
 def plan_order(signal: WeeklySignal, account: dict, positions: list[dict],
-               open_orders: list[dict], existing: dict | None) -> OrderPlan:
+               open_orders: list[dict], existing: dict | None,
+               budget: float = DEFAULT_BUDGET) -> OrderPlan:
     check_paper_account(account)
     cid = client_order_id(signal)
     if existing is not None:
@@ -177,8 +189,11 @@ def plan_order(signal: WeeklySignal, account: dict, positions: list[dict],
     if not signal.hold and qty == 0:
         return OrderPlan("none", "signal unchanged: already in cash")
     if signal.hold:
+        if budget <= 0:
+            raise RefusedError("pilot budget must be positive")
         cash = float(account.get("cash", 0))
-        notional = math.floor(cash * (1 - CASH_BUFFER) * 100) / 100
+        # Spend at most the pilot budget, and never more than cash less a small buffer.
+        notional = math.floor(min(budget, cash * (1 - CASH_BUFFER)) * 100) / 100
         if notional < MIN_NOTIONAL:
             raise RefusedError(f"not enough cash to buy (cash ${cash:.2f})")
         order = {"symbol": SYMBOL, "side": "buy", "type": "market", "time_in_force": "day",
@@ -233,6 +248,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--log", default=str(ROOT / "logs" / "paperpilot_log.jsonl"), help="append-only log file")
     p.add_argument("--kill-switch", default=str(ROOT / "KILL_SWITCH"),
                    help="if this file exists, no order is submitted")
+    p.add_argument("--budget", type=float, default=DEFAULT_BUDGET,
+                   help="pilot budget: maximum dollars any buy may spend (default 500)")
     p.add_argument("--dry-run", action="store_true", help="show the proposal, never ask or submit")
     p.add_argument("--extra-closure", type=date.fromisoformat, action="append", default=[],
                    metavar="YYYY-MM-DD", help="unscheduled exchange closure (repeatable)")
@@ -243,6 +260,7 @@ def run(
     argv: list[str] | None = None,
     *,
     now: datetime | None = None,
+    clock: Callable[[], datetime] | None = None,
     client_factory: Callable = AlpacaPaperClient,
     ask: Callable[[str], str] = input,
     out: TextIO = sys.stdout,
@@ -250,7 +268,9 @@ def run(
 ) -> int:
     args = build_parser().parse_args(argv)
     log = AppendOnlyLog(args.log)
-    now = now or datetime.now(timezone.utc)
+    if clock is None:
+        clock = (lambda: now) if now is not None else (lambda: datetime.now(timezone.utc))
+    now = clock()
 
     def say(msg: str) -> None:
         print(msg, file=out)
@@ -285,7 +305,7 @@ def run(
         return EXIT_STALE
     log.write("signal", **{k: str(v) if isinstance(v, date) else v for k, v in asdict(signal).items()})
     say(f"signal {signal.signal_date}: close {signal.close:.2f} vs 200-day avg {signal.sma:.2f} "
-        f"-> target {signal.target} (fills at {signal.fill_session} open)")
+        f"-> target {signal.target}; any order targets the {signal.target_session} open")
 
     # 3. Account state -> at most one order.
     try:
@@ -293,7 +313,7 @@ def run(
         account = client.get_account()
         cid = client_order_id(signal)
         plan = plan_order(signal, account, client.get_positions(), client.list_open_orders(),
-                          client.get_order_by_client_id(cid))
+                          client.get_order_by_client_id(cid), budget=args.budget)
     except PaperOnlyError as exc:
         log.write("refused_config", reason=str(exc))
         say(f"error: {exc}")
@@ -307,52 +327,89 @@ def run(
         say(f"no order: {plan.reason}")
         return EXIT_OK
 
-    o = plan.order
-    size = f"${o['notional']} notional" if "notional" in o else f"{o['qty']} shares (entire position)"
-    say(f"PROPOSED PAPER ORDER: {o['side'].upper()} {SYMBOL} {size}, market, day; id {o['client_order_id']}")
-    say(f"reason: {plan.reason}")
+    def show(order: dict, reason: str) -> None:
+        size = (f"${order['notional']} notional" if "notional" in order
+                else f"{order['qty']} shares (entire position)")
+        say(f"PROPOSED PAPER ORDER: {order['side'].upper()} {SYMBOL} {size}, market, day, targets the "
+            f"{signal.target_session} open; id {order['client_order_id']}")
+        say(f"reason: {reason}")
 
-    blocked = kill_switch_reason(args.kill_switch, env)
-    if blocked:
-        log.write("blocked", reason=blocked, client_order_id=o["client_order_id"])
-        say(f"BLOCKED by kill switch: {blocked}. Nothing submitted.")
-        return EXIT_BLOCKED
+    def blocked_exit() -> int | None:
+        blocked = kill_switch_reason(args.kill_switch, env)
+        if blocked:
+            log.write("blocked", reason=blocked, client_order_id=plan.order["client_order_id"])
+            say(f"BLOCKED by kill switch: {blocked}. Nothing submitted.")
+            return EXIT_BLOCKED
+        return None
+
+    show(plan.order, plan.reason)
+    if (code := blocked_exit()) is not None:
+        return code
     if args.dry_run:
-        log.write("dry_run", client_order_id=o["client_order_id"])
+        log.write("dry_run", client_order_id=plan.order["client_order_id"])
         say("dry run: nothing submitted")
         return EXIT_OK
 
-    # 4. Explicit human approval.
-    try:
-        answer = ask("Type yes to submit this order to Alpaca PAPER: ")
-    except EOFError:
-        answer = ""
-    approved = answer.strip() == "yes"
-    log.write("approval", approved=approved, client_order_id=o["client_order_id"])
-    if not approved:
-        say("not approved: nothing submitted")
+    for round_no in range(1, MAX_APPROVAL_ROUNDS + 1):
+        # 4. Explicit human approval of exactly this order.
+        try:
+            answer = ask("Type yes to submit this order to Alpaca PAPER: ")
+        except EOFError:
+            answer = ""
+        approved = answer.strip() == "yes"
+        log.write("approval", approved=approved, client_order_id=plan.order["client_order_id"],
+                  order=plan.order, round=round_no)
+        if not approved:
+            say("not approved: nothing submitted")
+            return EXIT_OK
+
+        # 5. Revalidate everything that could have changed while waiting for "yes".
+        if (code := blocked_exit()) is not None:
+            return code
+        try:
+            check_before_open(signal.target_session, clock())
+        except StaleDataError as exc:
+            log.write("stale", reason=str(exc), client_order_id=plan.order["client_order_id"])
+            say(f"not submitted: {exc}")
+            return EXIT_STALE
+        try:
+            account = client.get_account()
+            fresh = plan_order(signal, account, client.get_positions(), client.list_open_orders(),
+                               client.get_order_by_client_id(cid), budget=args.budget)
+        except PaperOnlyError as exc:
+            log.write("refused_config", reason=str(exc))
+            say(f"error: {exc}")
+            return EXIT_CONFIG
+        except (RefusedError, AlpacaError) as exc:
+            log.write("refused", reason=f"after approval: {exc}")
+            say(f"not submitted: {exc}")
+            return EXIT_REFUSED
+        if fresh.order is None:
+            log.write("plan_changed", action="none", reason=fresh.reason)
+            say(f"not submitted: {fresh.reason}")
+            return EXIT_OK
+        if fresh.order != plan.order:
+            log.write("plan_changed", previous=plan.order, order=fresh.order, reason=fresh.reason)
+            say("the account changed while waiting; the order is now different:")
+            plan = fresh
+            show(plan.order, plan.reason)
+            continue
+
+        # 6. Unchanged since approval: submit exactly once.
+        try:
+            result = client.submit_order(plan.order)
+        except AlpacaError as exc:
+            log.write("order_error", client_order_id=plan.order["client_order_id"], error=str(exc))
+            say(f"order failed: {exc}")
+            return EXIT_REFUSED
+        log.write("order_submitted", client_order_id=plan.order["client_order_id"],
+                  order_id=result.get("id"), status=result.get("status"), request=plan.order)
+        say(f"submitted to Alpaca PAPER: id {result.get('id')} status {result.get('status')}")
         return EXIT_OK
 
-    # 5. Re-check right before submitting (kill switch, duplicates), then submit once.
-    blocked = kill_switch_reason(args.kill_switch, env)
-    if blocked:
-        log.write("blocked", reason=blocked, client_order_id=o["client_order_id"])
-        say(f"BLOCKED by kill switch: {blocked}. Nothing submitted.")
-        return EXIT_BLOCKED
-    try:
-        if client.get_order_by_client_id(o["client_order_id"]) is not None:
-            log.write("duplicate_skipped", client_order_id=o["client_order_id"])
-            say("order with this id already exists; not resubmitting")
-            return EXIT_OK
-        result = client.submit_order(o)
-    except AlpacaError as exc:
-        log.write("order_error", client_order_id=o["client_order_id"], error=str(exc))
-        say(f"order failed: {exc}")
-        return EXIT_REFUSED
-    log.write("order_submitted", client_order_id=o["client_order_id"], order_id=result.get("id"),
-              status=result.get("status"), request=o)
-    say(f"submitted to Alpaca PAPER: id {result.get('id')} status {result.get('status')}")
-    return EXIT_OK
+    log.write("refused", reason="order kept changing during approval")
+    say(f"not submitted: the order changed {MAX_APPROVAL_ROUNDS} times while waiting; run again later")
+    return EXIT_REFUSED
 
 
 def main(argv: list[str] | None = None) -> int:

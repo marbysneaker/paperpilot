@@ -68,7 +68,7 @@ It is paper-only by construction: the only accepted endpoint is
 1. Create a free Alpaca account at https://alpaca.markets and open the
    **Paper Trading** dashboard. No funding or bank link is needed for paper.
 2. Reset the paper account and set its starting balance to **$500**, so it
-   matches the backtest. Alpaca lets you pick the balance when you reset or
+   matches the backtest (the `--budget` cap limits buys to $500 either way). Alpaca lets you pick the balance when you reset or
    create a paper account. Close any existing paper positions first:
    paperpilot manages a single SPY position and refuses if others exist.
 3. In the paper dashboard, generate **paper** API keys.
@@ -87,9 +87,17 @@ python -m paperpilot.paper --dry-run    # show the proposal only
 ```
 
 - If the week ended early (e.g. Good Friday), the signal uses that week's last session.
-- Orders are fractional SPY market orders with `time_in_force=day`, so they
-  execute at the next session's open, as in the backtest. Buys use the account's
-  cash less a 0.5% buffer; sells close the whole SPY position. Long-only.
+- Orders are fractional SPY market orders with `time_in_force=day` that
+  **target the next session's open**, like the backtest's next-open fill (the
+  actual paper fill price is whatever Alpaca gives at or after that open).
+  Sells close the whole SPY position. Long-only.
+- **Pilot budget:** a buy spends at most `--budget` dollars (default **$500**),
+  and never more than the account's cash less 0.5%. So even Alpaca's default
+  $100,000 paper account only buys $500 of SPY.
+- **Re-checked after you type yes:** before sending, it re-reads the clock,
+  account, cash, positions and open orders. If the targeted open has passed, it
+  refuses. If the order would now be different, it shows the new order and asks
+  for a fresh `yes`.
 - **Kill switch:** `touch KILL_SWITCH` in the repo root (or set
   `PAPERPILOT_KILL_SWITCH=1`) and no order is submitted. It is re-checked right
   before submission. Remove the file to resume.
