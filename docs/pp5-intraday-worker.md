@@ -109,7 +109,7 @@ The worker and the backtest share the signal function, but not the data feed or 
   limit at the signal close + 20 bps. If the price runs past it, the order **may not fill**, and the trade the backtest
   takes is skipped. A fill can also be partial. Fills land within seconds of the minute, not exactly at its open.
 - A gap through the stop can lose more than $25, the same as in the backtest.
-- **Pilot trade-off (open: Marby to decide):** if the strategy's own buy fills but its order never becomes visible
+- **Accepted pilot limitation (Marby, 2026-12-21):** if the strategy's own buy fills but its order never becomes visible
   at Alpaca, the worker can't tell those shares from shares bought elsewhere. It places no stop, sells nothing, and
   the shares are held overnight with alerts (`WorkerProblem`, `FlatCheckExposure`) until closed by hand in the
   Alpaca paper dashboard. The worker never sells shares it can't prove it bought.
