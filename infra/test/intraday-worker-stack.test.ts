@@ -1,0 +1,71 @@
+import { test } from "node:test";
+import * as assert from "node:assert/strict";
+import * as cdk from "aws-cdk-lib";
+import { Match, Template } from "aws-cdk-lib/assertions";
+import { INTRADAY_KILL_SWITCH_PARAM, IntradayWorkerStack, WORKER_NAME } from "../lib/intraday-worker-stack";
+import { PAPER_BASE_URL, SECRET_NAME } from "../lib/paperpilot-stack";
+
+const ACCOUNT = "PA0TEST000";
+
+function synth(props: Record<string, unknown> = {}) {
+  const app = new cdk.App({ context: { "aws:cdk:bundling-stacks": [] } });
+  return Template.fromStack(new IntradayWorkerStack(app, "Test", { expectedAccount: ACCOUNT, ...props } as any));
+}
+
+test("worker is the paper-only function PP-6 expects, with $500 / $25 limits", () => {
+  const t = synth();
+  t.hasResourceProperties("AWS::Lambda::Function", {
+    FunctionName: WORKER_NAME,
+    Handler: "paperpilot.intraday.aws_worker.handler",
+    Timeout: 55,
+    ReservedConcurrentExecutions: 1,
+    Environment: { Variables: Match.objectLike({
+      APCA_API_BASE_URL: PAPER_BASE_URL, BUDGET: "500", LOSS_LIMIT: "25",
+      KILL_SWITCH_PARAM: INTRADAY_KILL_SWITCH_PARAM, SECRET_ID: SECRET_NAME, EXPECTED_ACCOUNT: ACCOUNT,
+    }) },
+  });
+  assert.match(WORKER_NAME, /^paperpilot-intraday-paper(?:-[a-zA-Z0-9_-]{1,35})?$/);
+  const json = JSON.stringify(t.toJSON());
+  assert.ok(!json.includes("://api.alpaca.markets"));
+});
+
+test("kill switch starts on and nothing schedules the worker", () => {
+  const t = synth();
+  t.hasResourceProperties("AWS::SSM::Parameter", { Name: INTRADAY_KILL_SWITCH_PARAM, Value: "on" });
+  t.resourceCountIs("AWS::Scheduler::Schedule", 0);
+  t.resourceCountIs("AWS::Events::Rule", 0);
+  t.resourceCountIs("AWS::SecretsManager::Secret", 0);
+});
+
+test("published version, no async retries, 60 s event age, failures to SNS", () => {
+  const t = synth();
+  t.resourceCountIs("AWS::Lambda::Version", 1);
+  const configs = Object.values(t.findResources("AWS::Lambda::EventInvokeConfig")).map((r: any) => r.Properties);
+  assert.ok(configs.length >= 1);
+  for (const c of configs) {
+    assert.equal(c.MaximumRetryAttempts, 0);
+    assert.equal(c.MaximumEventAgeInSeconds, 60);
+    assert.ok(c.DestinationConfig.OnFailure.Destination);
+  }
+  assert.ok(configs.some((c) => c.Qualifier && c.Qualifier["Fn::GetAtt"]));
+});
+
+test("failure alarms notify", () => {
+  const t = synth();
+  for (const name of ["WorkerProblem", "ScanMissing", "FlatCheckExposure", "EventRejected"]) {
+    t.hasResourceProperties("AWS::CloudWatch::Alarm", {
+      MetricName: name, Namespace: "PaperPilotIntraday", AlarmActions: Match.anyValue(),
+    });
+  }
+  t.hasResourceProperties("AWS::CloudWatch::Alarm", { MetricName: "Errors", AlarmActions: Match.anyValue() });
+});
+
+test("limits are validated", () => {
+  assert.throws(() => synth({ lossLimit: 0 }));
+  assert.throws(() => synth({ budget: 20, lossLimit: 25 }));
+  assert.throws(() => synth({ expectedAccount: undefined }), /expectedAccount is required/);
+  assert.throws(() => synth({ expectedAccount: "123456" }), /expectedAccount is required/);
+  const t = synth({ skipReservedConcurrency: true });
+  const fn: any = Object.values(t.findResources("AWS::Lambda::Function"))[0];
+  assert.equal(fn.Properties.ReservedConcurrentExecutions, undefined);
+});

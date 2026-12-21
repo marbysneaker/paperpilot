@@ -1,0 +1,175 @@
+"""AWS Lambda entry point for the PP-5 intraday paper worker (``paperpilot-intraday-paper``).
+
+Invoked only by the PP-6 schedules (all deployed DISABLED). See
+``paperpilot.intraday.live`` for the modes and the safety rules.
+
+Environment:
+- ``APCA_API_BASE_URL`` must be Alpaca's paper URL (anything else refuses to start).
+- ``SECRET_ID``: Secrets Manager JSON with ``APCA_API_KEY_ID`` / ``APCA_API_SECRET_KEY`` (paper keys).
+- ``KILL_SWITCH_PARAM``: SSM String; only ``off`` allows new entries. Deployed ``on``.
+- ``TABLE_NAME``: DynamoDB pk/sk table for state, lock and audit.
+- ``TOPIC_ARN``: SNS topic for run results and failure alerts.
+- ``BUDGET`` (500), ``LOSS_LIMIT`` (25), ``WATCHLIST``, ``DATA_FEED`` (iex).
+- ``EXPECTED_ACCOUNT`` (required): the $500 Alpaca paper account number; every run checks it.
+
+DynamoDB items (partition ``INTRA#<session date>``):
+- ``STATE``: the day's state, JSON, written with an optimistic version check
+- ``LOCK``: the session lock (owner + expiry), conditional put/delete
+- ``AUDIT#<ts>#<run id>#<seq>#<event>``: every event, put-only
+- partition ``INTRAORDER`` / ``<client order id>``: each submitted order
+"""
+
+from __future__ import annotations
+
+import json
+import os
+from datetime import date, datetime, timedelta, timezone
+from typing import Any
+
+from paperpilot.alpaca import AlpacaPaperClient, PaperOnlyError, require_paper_url
+from paperpilot.aws_lambda import ConfigError, SsmKillSwitch, _clean, read_credentials, require_real_new_york_tz
+from paperpilot.intraday import live
+from paperpilot.intraday.market_data import AlpacaDataClient
+
+METRIC_NAMESPACE = "PaperPilotIntraday"
+
+
+def _conditional_failed(exc: Exception) -> bool:
+    return "ConditionalCheckFailed" in type(exc).__name__ + str(exc)
+
+
+class DynamoStore:
+    def __init__(self, table, clock):
+        self.table, self.clock = table, clock
+        self.seq = 0
+
+    def get_state(self, day: date) -> dict | None:
+        item = self.table.get_item(Key={"pk": f"INTRA#{day}", "sk": "STATE"}, ConsistentRead=True).get("Item")
+        return json.loads(item["state"]) if item else None
+
+    def put_state(self, day: date, state: dict, expected_version: int) -> None:
+        item = {"pk": f"INTRA#{day}", "sk": "STATE", "version": int(state["version"]),
+                "state": json.dumps(state, default=str)}
+        if expected_version == 0:
+            cond = {"ConditionExpression": "attribute_not_exists(pk)"}
+        else:
+            cond = {"ConditionExpression": "version = :v", "ExpressionAttributeValues": {":v": expected_version}}
+        self.table.put_item(Item=item, **cond)
+
+    def audit(self, day: date, run_id: str, event: str, **data) -> None:
+        self.seq += 1
+        ts = self.clock().astimezone(timezone.utc).isoformat(timespec="milliseconds")
+        record = {"event": event, "ts": ts, "run_id": run_id, **_clean(json.loads(json.dumps(data, default=str)))}
+        self.table.put_item(Item={"pk": f"INTRA#{day}", "sk": f"AUDIT#{ts}#{run_id}#{self.seq:03d}#{event}",
+                                  **record}, ConditionExpression="attribute_not_exists(pk)")
+        if event == "order_submitted":
+            try:
+                self.table.put_item(Item={"pk": "INTRAORDER", "sk": data["client_order_id"], **record},
+                                    ConditionExpression="attribute_not_exists(pk)")
+            except Exception as exc:  # noqa: BLE001
+                if not _conditional_failed(exc):
+                    raise
+
+    def acquire_lock(self, day: date, owner: str, now: datetime, ttl: timedelta) -> bool:
+        try:
+            self.table.put_item(
+                Item={"pk": f"INTRA#{day}", "sk": "LOCK", "owner": owner, "expires": int((now + ttl).timestamp())},
+                ConditionExpression="attribute_not_exists(pk) OR expires < :now OR #o = :me",
+                ExpressionAttributeNames={"#o": "owner"},
+                ExpressionAttributeValues={":now": int(now.timestamp()), ":me": owner},
+            )
+            return True
+        except Exception as exc:  # noqa: BLE001
+            if _conditional_failed(exc):
+                return False
+            raise
+
+    def release_lock(self, day: date, owner: str) -> None:
+        try:
+            self.table.delete_item(Key={"pk": f"INTRA#{day}", "sk": "LOCK"},
+                                   ConditionExpression="#o = :me",
+                                   ExpressionAttributeNames={"#o": "owner"},
+                                   ExpressionAttributeValues={":me": owner})
+        except Exception as exc:  # noqa: BLE001
+            if not _conditional_failed(exc):
+                raise
+
+
+def config_from_env(env: dict[str, str]) -> live.WorkerConfig:
+    def num(name: str, default: float) -> float:
+        try:
+            return float(env.get(name, default))
+        except ValueError:
+            raise ConfigError(f"{name} must be a number") from None
+
+    kw: dict[str, Any] = {"budget": num("BUDGET", 500.0), "loss_limit": num("LOSS_LIMIT", 25.0)}
+    if env.get("WATCHLIST"):
+        kw["watchlist"] = tuple(s.strip().upper() for s in env["WATCHLIST"].split(",") if s.strip())
+    kw["expected_account"] = env.get("EXPECTED_ACCOUNT", "").strip()
+    try:
+        return live.WorkerConfig(**kw)
+    except ValueError as exc:
+        raise ConfigError(str(exc)) from None
+
+
+def build_deps(env: dict[str, str], aws: dict[str, Any], clock=None, sleep=None) -> live.Deps:
+    """``aws``: boto3 clients/resources ``ssm``, ``secrets``, ``table``, ``sns``, ``cloudwatch``."""
+    import time as _time
+
+    require_real_new_york_tz()
+    require_paper_url(env.get("APCA_API_BASE_URL"))
+    clock = clock or (lambda: datetime.now(timezone.utc))
+    creds = read_credentials(aws["secrets"], env["SECRET_ID"], env.get("APCA_API_BASE_URL"))
+    broker = AlpacaPaperClient(creds)
+    if broker.base_url != "https://paper-api.alpaca.markets":  # belt and braces
+        raise PaperOnlyError("refusing: broker client is not on the paper endpoint")
+
+    def notify(subject: str, lines: list[str]) -> None:
+        aws["sns"].publish(TopicArn=env["TOPIC_ARN"], Subject=subject[:100], Message="\n".join(lines))
+
+    def metric(name: str) -> None:
+        aws["cloudwatch"].put_metric_data(Namespace=METRIC_NAMESPACE,
+                                          MetricData=[{"MetricName": name, "Value": 1.0, "Unit": "Count"}])
+
+    return live.Deps(
+        broker=broker,
+        data=AlpacaDataClient(creds, env.get("DATA_FEED", "iex")),
+        store=DynamoStore(aws["table"], clock),
+        kill_switch=SsmKillSwitch(aws["ssm"], env["KILL_SWITCH_PARAM"]),
+        notify=notify, metric=metric, clock=clock, sleep=sleep or _time.sleep,
+        config=config_from_env(env),
+    )
+
+
+def _boto() -> dict[str, Any]:  # pragma: no cover - needs boto3 + AWS
+    import boto3
+
+    return {"ssm": boto3.client("ssm"), "secrets": boto3.client("secretsmanager"),
+            "table": boto3.resource("dynamodb").Table(os.environ["TABLE_NAME"]),
+            "sns": boto3.client("sns"), "cloudwatch": boto3.client("cloudwatch")}
+
+
+def handler(event, context, deps: live.Deps | None = None, aws: dict | None = None):
+    env = dict(os.environ)
+    try:
+        aws = aws or (None if deps else _boto())
+        deps = deps or build_deps(env, aws)
+        result = live.handle(event, deps)
+        print(json.dumps(result, default=str))
+        return result
+    except Exception as exc:
+        # Unexpected failure: email it, count it, re-raise so the Lambda Errors alarm fires.
+        try:
+            if aws:
+                aws["cloudwatch"].put_metric_data(Namespace=METRIC_NAMESPACE, MetricData=[
+                    {"MetricName": "WorkerProblem", "Value": 1.0, "Unit": "Count"}])
+                aws["sns"].publish(TopicArn=env.get("TOPIC_ARN", ""), Subject="PaperPilot intraday worker FAILED",
+                                   Message=f"{type(exc).__name__}: {exc}\nMode: {(event or {}).get('mode')}\n"
+                                           "Check open orders/positions in the Alpaca PAPER dashboard; the "
+                                           "13:10/16:10 flat checks still run.")
+            elif deps:
+                deps.metric("WorkerProblem")
+                deps.notify("PaperPilot intraday worker FAILED", [f"{type(exc).__name__}: {exc}"])
+        except Exception:  # noqa: BLE001 - never mask the original failure
+            pass
+        raise

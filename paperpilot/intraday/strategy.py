@@ -110,21 +110,37 @@ class Signal:
     or_low: float
 
 
+def signal_state(bar: MinuteBar, or_high: float, d: date, rule: RuleConfig) -> str:
+    """Classify one *completed* minute bar for the entry rule (shared by backtest and live worker).
+
+    "range": still inside the opening range (not eligible); "late": at or after the
+    entry deadline, no more entries today; "signal": closed above the OR high and
+    the next minute (the fill minute) is before the time exit; "none": otherwise.
+    """
+    if bar.ts < rule.or_end(d):
+        return "range"
+    if bar.ts >= rule.entry_deadline(d):
+        return "late"
+    if bar.close > or_high:
+        return "signal" if bar.ts + timedelta(minutes=1) < rule.exit_time(d) else "late"
+    return "none"
+
+
 def find_entry(symbol: str, bars: list[MinuteBar], d: date, rule: RuleConfig) -> Signal | None:
     rng = opening_range(bars, d, rule)
     if rng is None:
         return None
-    or_end, deadline, exit_at = rule.or_end(d), rule.entry_deadline(d), rule.exit_time(d)
+    exit_at = rule.exit_time(d)
     for i, b in enumerate(bars):
-        if b.ts < or_end:
+        state = signal_state(b, rng.high, d, rule)
+        if state == "range" or state == "none":
             continue
-        if b.ts >= deadline:
+        if state == "late":
             return None
-        if b.close > rng.high:
-            j = i + 1
-            if j >= len(bars) or bars[j].ts >= exit_at:
-                return None
-            return Signal(symbol, d, b.ts, b.close, j, rng.high, rng.low)
+        j = i + 1
+        if j >= len(bars) or bars[j].ts >= exit_at:
+            return None
+        return Signal(symbol, d, b.ts, b.close, j, rng.high, rng.low)
     return None
 
 
@@ -160,6 +176,25 @@ def _history(data: SymbolData, d: date, lookback: int, rule: RuleConfig) -> tupl
     return or_vols, dollar_vols, prev_close
 
 
+def evaluate_candidate(symbol: str, rng: OpeningRange, last_price: float, or_vols: list[float],
+                       dollar_vols: list[float], prev_close: float | None, scan: ScanConfig) -> Candidate | None:
+    """Scanner filters and score for one symbol (shared by backtest and live worker)."""
+    if len(or_vols) < scan.min_history or prev_close is None or not dollar_vols:
+        return None
+    avg_or = sum(or_vols) / len(or_vols)
+    rel = rng.volume / avg_or if avg_or > 0 else 0.0
+    gap = rng.first_open / prev_close - 1.0
+    dv = sum(dollar_vols) / len(dollar_vols)
+    if (last_price >= scan.min_price and dv >= scan.min_dollar_volume
+            and rel >= scan.min_rel_volume and gap >= scan.min_gap):
+        return Candidate(symbol, rel, gap, last_price, dv)
+    return None
+
+
+def rank(found: list[Candidate]) -> list[Candidate]:
+    return sorted(found, key=lambda c: (-c.rel_volume, c.symbol))
+
+
 def candidates(universe: dict[str, SymbolData], d: date, rule: RuleConfig, scan: ScanConfig) -> list[Candidate]:
     out = []
     end = rule.or_end(d)
@@ -173,18 +208,10 @@ def candidates(universe: dict[str, SymbolData], d: date, rule: RuleConfig, scan:
         if rng is None:
             continue
         or_vols, dollar_vols, prev_close = _history(data, d, scan.lookback, rule)
-        if len(or_vols) < scan.min_history or prev_close is None or not dollar_vols:
-            continue
-        avg_or = sum(or_vols) / len(or_vols)
-        rel = rng.volume / avg_or if avg_or > 0 else 0.0
-        gap = rng.first_open / prev_close - 1.0
-        price = visible[-1].close
-        dv = sum(dollar_vols) / len(dollar_vols)
-        if (price >= scan.min_price and dv >= scan.min_dollar_volume
-                and rel >= scan.min_rel_volume and gap >= scan.min_gap):
-            out.append(Candidate(sym, rel, gap, price, dv))
-    out.sort(key=lambda c: (-c.rel_volume, c.symbol))
-    return out
+        c = evaluate_candidate(sym, rng, visible[-1].close, or_vols, dollar_vols, prev_close, scan)
+        if c is not None:
+            out.append(c)
+    return rank(out)
 
 
 def pick(universe: dict[str, SymbolData], d: date, rule: RuleConfig, scan: ScanConfig) -> Candidate | None:

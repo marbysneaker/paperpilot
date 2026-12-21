@@ -343,3 +343,8 @@ logs.
 
 Remove everything with `npx cdk destroy`. The DynamoDB table and the secret are
 kept (delete them in the console if you want them gone).
+
+
+## Live intraday paper worker (PP-5)
+
+The `paperpilot-intraday-paper` Lambda runs the intraday breakout on Alpaca **paper** when the PP-6 schedules invoke it, with a $500 budget and a $25 daily loss limit. Its kill switch starts on. See [docs/pp5-intraday-worker.md](docs/pp5-intraday-worker.md) for the event contract, the entry rule (identical to the backtest), failure handling and deploy steps. Nothing is deployed or enabled by merging it.

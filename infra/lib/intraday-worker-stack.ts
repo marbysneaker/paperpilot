@@ -1,0 +1,153 @@
+import * as cdk from "aws-cdk-lib";
+import * as cloudwatch from "aws-cdk-lib/aws-cloudwatch";
+import * as cwActions from "aws-cdk-lib/aws-cloudwatch-actions";
+import * as dynamodb from "aws-cdk-lib/aws-dynamodb";
+import * as iam from "aws-cdk-lib/aws-iam";
+import * as lambda from "aws-cdk-lib/aws-lambda";
+import * as destinations from "aws-cdk-lib/aws-lambda-destinations";
+import * as logs from "aws-cdk-lib/aws-logs";
+import * as secretsmanager from "aws-cdk-lib/aws-secretsmanager";
+import * as sns from "aws-cdk-lib/aws-sns";
+import * as subs from "aws-cdk-lib/aws-sns-subscriptions";
+import * as ssm from "aws-cdk-lib/aws-ssm";
+import { Construct } from "constructs";
+import { lambdaCode, PAPER_BASE_URL, SECRET_NAME } from "./paperpilot-stack";
+
+/** Matches PP-6's PaperWorkerName pattern (paperpilot-intraday-paper, optional suffix). */
+export const WORKER_NAME = "paperpilot-intraday-paper";
+export const INTRADAY_KILL_SWITCH_PARAM = "/paperpilot/intraday/kill-switch";
+export const METRIC_NAMESPACE = "PaperPilotIntraday";
+
+export interface IntradayWorkerStackProps extends cdk.StackProps {
+  readonly notifyEmail?: string;
+  /** Dollars the strategy may use. Default 500. */
+  readonly budget?: number;
+  /** Planned loss per day (stop-out after costs). Default 25. */
+  readonly lossLimit?: number;
+  /** Secrets Manager secret with the paper keys. Default: the daily stack's paperpilot/alpaca-paper. */
+  readonly secretName?: string;
+  /** Required: the $500 Alpaca paper account number (PA...). Every run refuses any other account. */
+  readonly expectedAccount: string;
+  /** Low-limit new accounts only: no reserved concurrency (the DynamoDB session lock still serialises runs). */
+  readonly skipReservedConcurrency?: boolean;
+}
+
+export class IntradayWorkerStack extends cdk.Stack {
+  public readonly fn: lambda.Function;
+
+  constructor(scope: Construct, id: string, props: IntradayWorkerStackProps) {
+    super(scope, id, props);
+    if (typeof props.expectedAccount !== "string" || !/^PA[A-Z0-9]+$/.test(props.expectedAccount)) {
+      throw new Error("expectedAccount is required: the PaperPilot Alpaca paper account number (PA...), " +
+        "e.g. cdk deploy -c expectedAccount=PA...");
+    }
+    const budget = props.budget ?? 500;
+    const lossLimit = props.lossLimit ?? 25;
+    for (const [name, v] of [["budget", budget], ["lossLimit", lossLimit]] as const) {
+      if (!Number.isFinite(v) || v <= 0) throw new Error(`${name} must be a positive finite number, got ${v}`);
+    }
+    if (lossLimit > budget) throw new Error("lossLimit cannot exceed budget");
+
+    const secret = secretsmanager.Secret.fromSecretNameV2(this, "AlpacaPaperKeys", props.secretName ?? SECRET_NAME);
+    // Blocks new entries unless exactly "off". Starts "on": nothing is bought until you switch it off.
+    const killSwitch = new ssm.StringParameter(this, "KillSwitch", {
+      parameterName: INTRADAY_KILL_SWITCH_PARAM,
+      stringValue: "on",
+      description: "PaperPilot intraday: 'off' allows new paper entries; any other value blocks them (exits still run)",
+    });
+    const table = new dynamodb.Table(this, "StateTable", {
+      partitionKey: { name: "pk", type: dynamodb.AttributeType.STRING },
+      sortKey: { name: "sk", type: dynamodb.AttributeType.STRING },
+      billingMode: dynamodb.BillingMode.PAY_PER_REQUEST,
+      pointInTimeRecoverySpecification: { pointInTimeRecoveryEnabled: true },
+      removalPolicy: cdk.RemovalPolicy.RETAIN,
+    });
+    const topic = new sns.Topic(this, "Notifications", { displayName: "PaperPilot intraday" });
+    if (props.notifyEmail) topic.addSubscription(new subs.EmailSubscription(props.notifyEmail));
+
+    const asyncOptions = {
+      retryAttempts: 0,                        // never replay a trading minute
+      maxEventAge: cdk.Duration.seconds(60),
+      onFailure: new destinations.SnsDestination(topic),
+    };
+    this.fn = new lambda.Function(this, "Worker", {
+      functionName: WORKER_NAME,
+      runtime: lambda.Runtime.PYTHON_3_13,
+      architecture: lambda.Architecture.ARM_64,
+      handler: "paperpilot.intraday.aws_worker.handler",
+      code: lambdaCode(),
+      timeout: cdk.Duration.seconds(55),
+      memorySize: 512,
+      reservedConcurrentExecutions: props.skipReservedConcurrency ? undefined : 1,
+      ...asyncOptions,
+      currentVersionOptions: { ...asyncOptions, removalPolicy: cdk.RemovalPolicy.RETAIN },
+      description: "PaperPilot intraday opening-range breakout: Alpaca PAPER only, one trade a day, flat by the close",
+      environment: {
+        APCA_API_BASE_URL: PAPER_BASE_URL,
+        SECRET_ID: secret.secretName,
+        KILL_SWITCH_PARAM: INTRADAY_KILL_SWITCH_PARAM,
+        TABLE_NAME: table.tableName,
+        TOPIC_ARN: topic.topicArn,
+        BUDGET: String(budget),
+        LOSS_LIMIT: String(lossLimit),
+        DATA_FEED: "iex",
+        EXPECTED_ACCOUNT: props.expectedAccount,
+      },
+      logGroup: new logs.LogGroup(this, "WorkerLogs", {
+        retention: logs.RetentionDays.THREE_MONTHS,
+        removalPolicy: cdk.RemovalPolicy.DESTROY,
+      }),
+    });
+    if (props.skipReservedConcurrency) {
+      cdk.Annotations.of(this.fn).addWarningV2("paperpilot:no-reserved-concurrency",
+        "Reserved concurrency is OFF; the DynamoDB session lock serialises overlapping minutes.");
+    }
+    // Published version for PP-6's PaperWorkerVersion parameter.
+    const version = this.fn.currentVersion;
+
+    secret.grantRead(this.fn);
+    killSwitch.grantRead(this.fn);
+    table.grantReadWriteData(this.fn);
+    topic.grantPublish(this.fn);
+    this.fn.addToRolePolicy(new iam.PolicyStatement({
+      actions: ["cloudwatch:PutMetricData"],
+      resources: ["*"],
+      conditions: { StringEquals: { "cloudwatch:namespace": METRIC_NAMESPACE } },
+    }));
+
+    this.node.addValidation({
+      validate: () => {
+        const cfn = this.fn.node.defaultChild as lambda.CfnFunction;
+        const env = this.resolve(cfn.environment) ?? {};
+        const vars = env.variables ?? env.Variables ?? {};
+        return vars.APCA_API_BASE_URL === PAPER_BASE_URL
+          ? [] : [`APCA_API_BASE_URL must be ${PAPER_BASE_URL} (paper trading only)`];
+      },
+    });
+
+    const notify = new cwActions.SnsAction(topic);
+    const alarm = (id: string, description: string, metric: cloudwatch.IMetric) => {
+      new cloudwatch.Alarm(this, id, {
+        alarmDescription: description, metric, threshold: 1, evaluationPeriods: 1,
+        comparisonOperator: cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
+        treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
+      }).addAlarmAction(notify);
+    };
+    const minute = cdk.Duration.minutes(1);
+    const m = (name: string) => new cloudwatch.Metric({
+      namespace: METRIC_NAMESPACE, metricName: name, statistic: "Sum", period: minute,
+    });
+    alarm("WorkerErrorsAlarm", "PaperPilot intraday worker raised an error", this.fn.metricErrors({ period: minute, statistic: "Sum" }));
+    alarm("WorkerThrottlesAlarm", "PaperPilot intraday worker was throttled (a minute may have been skipped)", this.fn.metricThrottles({ period: minute, statistic: "Sum" }));
+    alarm("WorkerProblemAlarm", "PaperPilot intraday run needs attention", m("WorkerProblem"));
+    alarm("ScanMissingAlarm", "PaperPilot intraday: no 09:45 scan recorded", m("ScanMissing"));
+    alarm("FlatCheckExposureAlarm", "PaperPilot intraday: strategy exposure left after the close", m("FlatCheckExposure"));
+    alarm("EventRejectedAlarm", "PaperPilot intraday: an event was rejected (stale, wrong time or wrong schema)", m("EventRejected"));
+
+    new cdk.CfnOutput(this, "PaperWorkerName", { value: this.fn.functionName });
+    new cdk.CfnOutput(this, "PaperWorkerVersion", { value: version.version });
+    new cdk.CfnOutput(this, "KillSwitchParameter", { value: killSwitch.parameterName });
+    new cdk.CfnOutput(this, "TopicArn", { value: topic.topicArn });
+    new cdk.CfnOutput(this, "TableName", { value: table.tableName });
+  }
+}
