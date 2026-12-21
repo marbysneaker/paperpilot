@@ -7,7 +7,16 @@ holiday-shortened week such as the one ending Thu 2026-12-24), and the next
 session's 09:30 open must not have passed. Other weekdays are quiet no-ops
 that still emit a heartbeat metric.
 
-Inside the window it refreshes SPY data, then runs the same
+Scheduled invocations (see infra/):
+- ``{"mode": "trade"}`` weekdays 17:15 and Sat/Sun 10:15 New York. Weekend
+  runs are retries: like any run they skip if this week's signal run is
+  already done (a WEEKDONE record exists), so Friday's success is not repeated.
+- ``{"mode": "check"}`` weekdays 08:00 New York: if we are before the open that
+  this week's signal targets and no WEEKDONE record exists, it emits
+  ``SignalRunMissing`` and emails an alert (no trading).
+
+Inside the window a trade run refreshes SPY data from Yahoo only (no silent
+fallback to another source), then runs the same
 ``paperpilot.paper.execute`` core as the CLI with the typed "yes" replaced by
 automatic approval. Every other safety check is unchanged: paper URL and
 paper account only, $500 pilot budget cap, deterministic client order ID and
@@ -42,6 +51,9 @@ from paperpilot.alpaca import (
 from paperpilot.data import DataError, load_csv
 
 METRIC_NAMESPACE = "PaperPilot"
+DATA_SOURCE = "yahoo"  # the only source the automatic run trusts (same as the backtest)
+# Weekly outcomes that count as "this week's signal run is done" (no retry needed).
+DONE_STATUSES = {"submitted", "no_order", "blocked"}
 PLACEHOLDER = "REPLACE_ME"
 KILL_OFF_VALUE = "off"
 
@@ -88,9 +100,13 @@ def _clean(value: Any) -> Any:
 class DynamoLog:
     """Audit log in DynamoDB (pk/sk table). Items are only ever put, never updated.
 
-    - ``AUDIT#<run date>`` / ``<ts>#<seq>#<event>``: every event of every run
-    - ``SIGNAL`` / ``<signal date>``: each weekly signal
+    - ``AUDIT#<run date>`` / ``<ts>#<run id>#<seq>#<event>``: every event of every run
+    - ``SIGNAL`` / ``<signal date>#<run id>``: each weekly signal, per run
     - ``ORDER`` / ``<client order id>``: each submitted order
+    - ``WEEKDONE`` / ``<signal date>``: the week's signal run finished (see DONE_STATUSES)
+
+    The run ID is in every key, and puts are conditional on the key being new,
+    so concurrent runs can never overwrite each other's records.
     """
 
     def __init__(self, table, run_id: str, clock: Callable[[], datetime]):
@@ -103,11 +119,27 @@ class DynamoLog:
         ts = self.clock().astimezone(timezone.utc).isoformat(timespec="seconds")
         record = {"event": event, "ts": ts, "run_id": self.run_id, **_clean(data)}
         self.events.append(record)
-        self.table.put_item(Item={"pk": f"AUDIT#{ts[:10]}", "sk": f"{ts}#{self.seq:03d}#{event}", **record})
+        self._put(f"AUDIT#{ts[:10]}", f"{ts}#{self.run_id}#{self.seq:03d}#{event}", record)
         if event == "signal":
-            self.table.put_item(Item={"pk": "SIGNAL", "sk": str(data["signal_date"]), **record})
+            self._put("SIGNAL", f"{data['signal_date']}#{self.run_id}", record)
         elif event == "order_submitted":
-            self.table.put_item(Item={"pk": "ORDER", "sk": data["client_order_id"], **record})
+            self._put("ORDER", data["client_order_id"], record)
+
+    def _put(self, pk: str, sk: str, record: dict) -> None:
+        self.table.put_item(Item={"pk": pk, "sk": sk, **record},
+                            ConditionExpression="attribute_not_exists(pk)")
+
+    def mark_week_done(self, signal_date: date, status: str) -> None:
+        try:
+            self._put("WEEKDONE", str(signal_date), {"status": status, "run_id": self.run_id,
+                                                     "ts": self.clock().astimezone(timezone.utc).isoformat()})
+        except Exception as exc:  # noqa: BLE001
+            if "ConditionalCheckFailed" not in type(exc).__name__ + str(exc):
+                raise  # an earlier run already marked it: fine
+
+
+def week_done(table, signal_date: date) -> dict | None:
+    return table.get_item(Key={"pk": "WEEKDONE", "sk": str(signal_date)}).get("Item")
 
 
 def read_credentials(secrets, secret_id: str, base_url: str | None):
@@ -198,6 +230,10 @@ def run_weekly(deps: Deps) -> dict:
     if not inside:
         _metric(deps, "RunCompleted")
         return {"status": "not_signal_window", "latest_session": str(last), "next_session": str(nxt)}
+    if (done := week_done(deps.table, last)) is not None:
+        # A retry (weekend, or async retry) after this week's run already finished.
+        _metric(deps, "RunCompleted")
+        return {"status": "already_done", "signal_date": str(last), "previous": done.get("status")}
 
     log.write("start", mode="scheduled", base_url=env.get(BASE_URL_VAR))
     try:
@@ -209,7 +245,7 @@ def run_weekly(deps: Deps) -> dict:
         outcome = paper.Outcome(paper.EXIT_CONFIG, "config", str(exc))
     else:
         csv_path = str(Path(tempfile.gettempdir()) / "spy_daily.csv")
-        fetch = deps.fetch_data or paper._refresh_data
+        fetch = deps.fetch_data or (lambda path: paper._refresh_data(path, source=DATA_SOURCE))
         data = None
         if fetch(csv_path) != 0:
             log.write("stale", reason="data refresh failed")
@@ -218,7 +254,10 @@ def run_weekly(deps: Deps) -> dict:
         else:
             try:
                 data = load_csv(csv_path)
+                if not (data.has_dividend_column and any("yahoo" in c.lower() for c in data.comments)):
+                    raise DataError("downloaded data is not from Yahoo (the only source the automatic run uses)")
             except (OSError, DataError) as exc:
+                data = None
                 log.write("stale", reason=str(exc))
                 say(f"not trading: {exc}")
                 outcome = paper.Outcome(paper.EXIT_STALE, "stale", str(exc))
@@ -231,6 +270,8 @@ def run_weekly(deps: Deps) -> dict:
             )
 
     ok = outcome.status in {"submitted", "no_order"}
+    if outcome.status in DONE_STATUSES:
+        log.mark_week_done(last, outcome.status)
     _metric(deps, "RunCompleted")
     _metric(deps, "SignalRunCompleted")
     if not ok:
@@ -254,9 +295,33 @@ def run_weekly(deps: Deps) -> dict:
     }
 
 
+def check_weekly(deps: Deps) -> dict:
+    """Pre-open check: alert if this week's signal run has not finished."""
+    require_real_new_york_tz()
+    now = deps.clock()
+    inside, last, nxt = in_signal_window(now)
+    if not inside:
+        return {"status": "not_signal_window", "latest_session": str(last), "next_session": str(nxt)}
+    if week_done(deps.table, last) is not None:
+        return {"status": "ok", "signal_date": str(last)}
+    _metric(deps, "SignalRunMissing")
+    _notify(deps, f"PaperPilot MISSED weekly run for week ending {last}", [
+        f"No completed signal run is recorded for the session of {last}.",
+        f"The order it would place targets the {nxt} 09:30 New York open.",
+        "Check the earlier emails and the function's logs. To run it now, invoke the",
+        "function with no payload before that open (reruns cannot duplicate an order).",
+    ])
+    return {"status": "missing", "signal_date": str(last), "next_session": str(nxt)}
+
+
 def handler(event, context, deps: Deps | None = None):  # Lambda entry point
     deps = deps or build_deps()
+    mode = (event or {}).get("mode", "trade") if isinstance(event, dict) else "trade"
     try:
+        if mode == "check":
+            return check_weekly(deps)
+        if mode != "trade":
+            raise ConfigError(f"unknown mode {mode!r}")
         return run_weekly(deps)
     except Exception as exc:
         # Unexpected failure: email it, count it, and re-raise so the Lambda

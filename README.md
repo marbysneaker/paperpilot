@@ -121,8 +121,18 @@ python -m paperpilot.paper --dry-run    # show the proposal only
   **last NYSE session of its week** (normally Friday; Thursday when Friday is a
   holiday, e.g. Thu 2026-12-24) and the next open hasn't passed. Other weekdays
   are quiet no-ops that only record a heartbeat.
-- When it acts, it downloads fresh SPY data, computes the locked signal, and runs
-  the **same planner and safety checks as the CLI**. The typed `yes` is replaced
+- **Weekend retries:** Saturday and Sunday at 10:15 New York, the same Lambda
+  tries again, but only if this week's signal run hasn't finished. A finished
+  run is recorded as `WEEKDONE` in DynamoDB. If Friday's run failed, the order
+  still goes in before Monday's open, and reruns cannot duplicate it.
+- **Pre-open check:** weekdays at 08:00 New York, a check confirms this week's
+  signal run finished before the open it targets. If not, it emails a
+  **MISSED weekly run** alert and fires an alarm. That way a skipped Friday (or
+  holiday Thursday) can't be hidden by the next weekday's heartbeat.
+- When it acts, it downloads fresh SPY data from **Yahoo only**, the same source
+  as the backtest. There is no fallback to Stooq: if Yahoo fails, no order is
+  placed and you get an alert. It then computes the locked signal and runs the
+  **same planner and safety checks as the CLI**. The typed `yes` is replaced
   by automatic approval in the Lambda only; the local CLI still asks.
 - **Paper only**, in code and in CDK: the Lambda's base URL is Alpaca's paper
   endpoint, synth fails for any other URL, the code refuses non-paper URLs and
@@ -139,12 +149,15 @@ python -m paperpilot.paper --dry-run    # show the proposal only
 - **Keys** live in Secrets Manager (`paperpilot/alpaca-paper`). They are deployed
   as placeholders and read at runtime. The Lambda refuses to trade until you
   replace them.
-- **Records:** DynamoDB holds the audit log (every event), weekly signals and
-  submitted orders. No S3 is needed: data is downloaded fresh each run.
+- **Records:** DynamoDB holds the audit log (every event), weekly signals,
+  submitted orders and which weeks are done. Every key includes the run ID,
+  and writes never overwrite, so concurrent runs can't clobber each other. No
+  S3 is needed: data is downloaded fresh each run.
 - **Notifications:** an SNS topic emails each weekly result (signal, order or
   no order) and every failure. CloudWatch alarms email you when:
   - the Lambda errors
-  - a weekly run doesn't finish cleanly (stale data, refusal, kill switch)
+  - a weekly run doesn't finish cleanly (stale data, Yahoo down, refusal, kill switch)
+  - this week's signal run hasn't finished by the 08:00 pre-open check
   - no run has completed in 4 days
 
 ### Deploy
@@ -189,11 +202,12 @@ npx cdk deploy -c notifyEmail=you@example.com           # optional: -c budget=50
 
 From then on it runs by itself after each week's last session. Each order is a
 fractional SPY market order that targets the next session's open. If a weekly
-run reports stale data (e.g. the price source was late), invoke the function
-again any time before Monday 09:30 New York. Reruns cannot duplicate an order.
+run fails, the weekend retries try again automatically. You can also invoke
+the function yourself any time before Monday 09:30 New York; reruns cannot
+duplicate an order.
 
 To see what happened, check the emails, or the DynamoDB table (`TableName`
-output; items `AUDIT#<date>`, `SIGNAL`, `ORDER`) and the function's CloudWatch
+output; items `AUDIT#<date>`, `SIGNAL`, `ORDER`, `WEEKDONE`) and the function's CloudWatch
 logs.
 
 Remove everything with `npx cdk destroy`. The DynamoDB table and the secret are

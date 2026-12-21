@@ -380,11 +380,12 @@ def execute(
                 signal=signal, order=plan.order)
 
 
-def _refresh_data(csv_path: str) -> int:
+def _refresh_data(csv_path: str, source: str = "auto") -> int:
+    """Download SPY data to ``csv_path``; ``source`` is auto (Yahoo, then Stooq), yahoo or stooq."""
     spec = importlib.util.spec_from_file_location("download_spy", ROOT / "scripts" / "download_spy.py")
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)  # type: ignore[union-attr]
-    return mod.main([csv_path])
+    return mod.main([csv_path, "--source", source])
 
 
 def positive_budget(text: str) -> float:

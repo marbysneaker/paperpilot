@@ -21,6 +21,10 @@ export const SECRET_NAME = "paperpilot/alpaca-paper";
 export const KILL_SWITCH_PARAM = "/paperpilot/kill-switch";
 /** Every weekday at 17:15 New York time; the Lambda acts only after the week's last session. */
 export const SCHEDULE = "cron(15 17 ? * MON-FRI *)";
+/** Weekend retries: act only if this week's signal run hasn't finished and the next open hasn't passed. */
+export const RETRY_SCHEDULE = "cron(15 10 ? * SAT,SUN *)";
+/** Pre-open check: alert if this week's signal run hasn't finished before the open it targets. */
+export const CHECK_SCHEDULE = "cron(0 8 ? * MON-FRI *)";
 export const SCHEDULE_TZ = "America/New_York";
 
 // Repo root holding the Python package: infra/lib (ts-node) or infra/dist/lib (compiled).
@@ -138,7 +142,7 @@ export class PaperPilotStack extends cdk.Stack {
     });
     secret.grantRead(this.fn);
     killSwitch.grantRead(this.fn);
-    table.grantWriteData(this.fn);
+    table.grantReadWriteData(this.fn); // reads WEEKDONE to skip finished weeks
     topic.grantPublish(this.fn);
     this.fn.addToRolePolicy(new iam.PolicyStatement({
       actions: ["cloudwatch:PutMetricData"],
@@ -164,18 +168,29 @@ export class PaperPilotStack extends cdk.Stack {
       assumedBy: new iam.ServicePrincipal("scheduler.amazonaws.com"),
     });
     this.fn.grantInvoke(schedulerRole);
-    new scheduler.CfnSchedule(this, "WeeklySchedule", {
-      description: "Weekdays 17:15 New York; the Lambda acts only after the week's last NYSE session",
-      scheduleExpression: SCHEDULE,
-      scheduleExpressionTimezone: SCHEDULE_TZ,
-      flexibleTimeWindow: { mode: "OFF" },
-      state: "ENABLED",
-      target: {
-        arn: this.fn.functionArn,
-        roleArn: schedulerRole.roleArn,
-        retryPolicy: { maximumRetryAttempts: 2, maximumEventAgeInSeconds: 3600 },
-      },
-    });
+    const schedules: Array<[string, string, string, string]> = [
+      ["WeeklySchedule", SCHEDULE, "trade",
+        "Weekdays 17:15 New York; the Lambda acts only after the week's last NYSE session"],
+      ["WeekendRetrySchedule", RETRY_SCHEDULE, "trade",
+        "Sat/Sun 10:15 New York retry; skipped if the week's signal run already finished"],
+      ["PreOpenCheckSchedule", CHECK_SCHEDULE, "check",
+        "Weekdays 08:00 New York; alerts if the week's signal run has not finished before the open"],
+    ];
+    for (const [id, expression, mode, description] of schedules) {
+      new scheduler.CfnSchedule(this, id, {
+        description,
+        scheduleExpression: expression,
+        scheduleExpressionTimezone: SCHEDULE_TZ,
+        flexibleTimeWindow: { mode: "OFF" },
+        state: "ENABLED",
+        target: {
+          arn: this.fn.functionArn,
+          roleArn: schedulerRole.roleArn,
+          input: JSON.stringify({ mode }),
+          retryPolicy: { maximumRetryAttempts: 2, maximumEventAgeInSeconds: 3600 },
+        },
+      });
+    }
 
     const notify = new cwActions.SnsAction(topic);
     const errors = new cloudwatch.Alarm(this, "RunFailedAlarm", {
@@ -209,7 +224,20 @@ export class PaperPilotStack extends cdk.Stack {
       comparisonOperator: cloudwatch.ComparisonOperator.LESS_THAN_THRESHOLD,
       treatMissingData: cloudwatch.TreatMissingData.BREACHING,
     });
-    for (const alarm of [errors, problem, missed]) {
+    // Explicit weekly check: the pre-open check found no finished signal run for
+    // the week (covers a skipped Friday/holiday-Thursday run that weekday
+    // heartbeats would otherwise hide).
+    const weekMissing = new cloudwatch.Alarm(this, "WeeklySignalMissingAlarm", {
+      alarmDescription: "PaperPilot: this week's signal run has not finished and the targeted open is near",
+      metric: new cloudwatch.Metric({
+        namespace: "PaperPilot", metricName: "SignalRunMissing", statistic: "Sum", period: cdk.Duration.hours(1),
+      }),
+      threshold: 1,
+      evaluationPeriods: 1,
+      comparisonOperator: cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
+      treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
+    });
+    for (const alarm of [errors, problem, missed, weekMissing]) {
       alarm.addAlarmAction(notify);
     }
 

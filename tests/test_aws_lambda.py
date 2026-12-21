@@ -38,15 +38,32 @@ class FakeSecrets:
         return {"SecretString": self.raw}
 
 
+class ConditionalCheckFailedException(Exception):
+    pass
+
+
 class FakeTable:
+    """In-memory pk/sk table honouring attribute_not_exists conditions."""
+
     def __init__(self, fail=False):
         self.items: list[dict] = []
         self.fail = fail
 
-    def put_item(self, Item):
+    def put_item(self, Item, ConditionExpression=None):
         if self.fail:
             raise RuntimeError("DynamoDB unavailable")
-        self.items.append(Item)
+        key = (Item["pk"], Item["sk"])
+        if ConditionExpression == "attribute_not_exists(pk)" and any((i["pk"], i["sk"]) == key for i in self.items):
+            raise ConditionalCheckFailedException("The conditional request failed")
+        self.items = [i for i in self.items if (i["pk"], i["sk"]) != key] + [Item]
+
+    def get_item(self, Key):
+        if self.fail:
+            raise RuntimeError("DynamoDB unavailable")
+        for i in self.items:
+            if (i["pk"], i["sk"]) == (Key["pk"], Key["sk"]):
+                return {"Item": i}
+        return {}
 
     def events(self):
         return [i["event"] for i in self.items if i["pk"].startswith("AUDIT#")]
@@ -87,7 +104,8 @@ def make(tmp_path, now, *, rising=True, data_end=None, alpaca=None, ssm=None, se
     def fetch(path):
         if not fetch_ok:
             return 1
-        write_csv(Path(path), rising, end=end)
+        p = write_csv(Path(path), rising, end=end)
+        p.write_text("# REAL SPY daily history. Source: Yahoo Finance chart API (test fixture)\n" + p.read_text())
         return 0
 
     deps = lam.Deps(
@@ -134,8 +152,9 @@ def test_holiday_week_buys_automatically_with_budget_cap(tmp_path):
     assert events == ["start", "signal", "plan", "approval", "order_submitted"]
     approval = next(i for i in deps.table.items if i.get("event") == "approval")
     assert approval["mode"] == "auto" and approval["approved"] is True
-    assert {(i["pk"], i["sk"]) for i in deps.table.items if i["pk"] in ("SIGNAL", "ORDER")} == {
-        ("SIGNAL", "2026-12-24"), ("ORDER", "paperpilot-SPY-2026-12-24-buy")}
+    assert {(i["pk"], i["sk"]) for i in deps.table.items if i["pk"] in ("SIGNAL", "ORDER", "WEEKDONE")} == {
+        ("SIGNAL", f"2026-12-24#{out['run_id']}"), ("ORDER", "paperpilot-SPY-2026-12-24-buy"),
+        ("WEEKDONE", "2026-12-24")}
     [msg] = deps.sns.messages
     assert "submitted" in msg["subject"] and "targets the 2026-12-28 open" in msg["message"]
     assert deps.cloudwatch.metrics == ["RunCompleted", "SignalRunCompleted"]
@@ -267,3 +286,151 @@ def test_cdk_stack_matches_python_side():
     assert "://api.alpaca.markets" not in ts
     # weekday 17:15 New York schedule; the handler itself decides the signal window
     assert 'SCHEDULE = "cron(15 17 ? * MON-FRI *)"' in ts and 'SCHEDULE_TZ = "America/New_York"' in ts
+
+
+
+# --------------------------------------------------------------------------- review fixes (PR #3)
+
+def run_at(tmp_path, now, table, alpaca=None, **kw):
+    deps, alpaca = make(tmp_path, now, table=table, alpaca=alpaca, **kw)
+    return lam.handler({"mode": "trade"}, None, deps), deps, alpaca
+
+
+def check_at(tmp_path, now, table):
+    deps, _ = make(tmp_path, now, table=table)
+    return lam.handler({"mode": "check"}, None, deps), deps
+
+
+MON_8AM = datetime(2026, 12, 21, 8, 0, tzinfo=NY)       # before the open Friday's signal targets
+MON_XMAS_8AM = datetime(2026, 12, 28, 8, 0, tzinfo=NY)  # holiday week: Thursday 12-24 signal
+
+
+def test_check_alerts_when_friday_signal_run_missing(tmp_path):
+    table = FakeTable()  # Friday's invocation never happened: no records at all
+    out, deps = check_at(tmp_path, MON_8AM, table)
+    assert out == {"status": "missing", "signal_date": "2026-12-18", "next_session": "2026-12-21"}
+    assert deps.cloudwatch.metrics == ["SignalRunMissing"]
+    assert "MISSED" in deps.sns.messages[0]["subject"]
+
+
+def test_check_alerts_in_holiday_shortened_week(tmp_path):
+    table = FakeTable()
+    # Monday 12-21..Wednesday 12-23 heartbeats ran, but no Thursday 12-24 signal run
+    for day in (21, 22, 23):
+        run_at(tmp_path, datetime(2026, 12, day, 17, 15, tzinfo=NY), table)
+    out, deps = check_at(tmp_path, MON_XMAS_8AM, table)
+    assert out["status"] == "missing" and out["signal_date"] == "2026-12-24"
+    assert out["next_session"] == "2026-12-28"
+
+
+def test_check_is_quiet_when_signal_run_done(tmp_path):
+    table = FakeTable()
+    assert run_at(tmp_path, THU_XMAS_EVE, table)[0]["status"] == "submitted"
+    out, deps = check_at(tmp_path, MON_XMAS_8AM, table)
+    assert out["status"] == "ok" and deps.sns.messages == [] and deps.cloudwatch.metrics == []
+
+
+def test_check_outside_window_does_nothing(tmp_path):
+    out, deps = check_at(tmp_path, datetime(2026, 12, 22, 8, 0, tzinfo=NY), FakeTable())  # Tuesday
+    assert out["status"] == "not_signal_window" and deps.sns.messages == []
+
+
+def test_weekend_retry_runs_when_friday_failed(tmp_path):
+    table = FakeTable()
+    out, _, alpaca = run_at(tmp_path, FRI, table, fetch_ok=False)  # Friday: Yahoo down
+    assert out["status"] == "stale" and alpaca.submitted == []
+    sat = datetime(2026, 12, 19, 10, 15, tzinfo=NY)
+    out, _, alpaca = run_at(tmp_path, sat, table, data_end=date(2026, 12, 18))
+    assert out["status"] == "submitted" and len(alpaca.submitted) == 1
+    sun = datetime(2026, 12, 20, 10, 15, tzinfo=NY)
+    out, deps, alpaca2 = run_at(tmp_path, sun, table, data_end=date(2026, 12, 18))
+    assert out["status"] == "already_done" and alpaca2.creds is None and deps.sns.messages == []
+    assert check_at(tmp_path, MON_8AM, table)[0]["status"] == "ok"
+
+
+def test_weekend_retry_skips_when_friday_succeeded(tmp_path):
+    table = FakeTable()
+    assert run_at(tmp_path, FRI, table)[0]["status"] == "submitted"
+    for day in (19, 20):
+        out, deps, alpaca = run_at(tmp_path, datetime(2026, 12, day, 10, 15, tzinfo=NY), table,
+                                   data_end=date(2026, 12, 18))
+        assert out["status"] == "already_done" and alpaca.creds is None
+
+
+def test_retry_after_open_does_nothing(tmp_path):
+    table = FakeTable()
+    out, _, alpaca = run_at(tmp_path, datetime(2026, 12, 21, 9, 31, tzinfo=NY), table)
+    assert out["status"] == "not_signal_window" and alpaca.creds is None
+
+
+def test_blocked_counts_as_done_but_stale_does_not(tmp_path):
+    table = FakeTable()
+    out, _, _ = run_at(tmp_path, FRI, table, ssm=FakeSSM("on"))
+    assert out["status"] == "blocked"
+    assert lam.week_done(table, date(2026, 12, 18))["status"] == "blocked"
+    table2 = FakeTable()
+    run_at(tmp_path, FRI, table2, data_end=date(2026, 12, 17))
+    assert lam.week_done(table2, date(2026, 12, 18)) is None
+
+
+def test_non_yahoo_data_refused(tmp_path):
+    deps, alpaca = make(tmp_path, FRI)
+
+    def stooq_like(path):  # what an auto fallback to Stooq would have written
+        p = write_csv(Path(path), True, end=date(2026, 12, 18))
+        lines = p.read_text().splitlines()
+        body = [",".join(l.split(",")[:3]) for l in lines[2:]]
+        p.write_text("# REAL SPY daily history. Source: Stooq CSV export\nDate,Open,Close\n" + "\n".join(body[1:]) + "\n")
+        return 0
+
+    deps.fetch_data = stooq_like
+    out = lam.handler({}, None, deps)
+    assert out["status"] == "stale" and alpaca.creds is None
+    assert "not from Yahoo" in deps.sns.messages[0]["message"]
+    assert "RunProblem" in deps.cloudwatch.metrics
+
+
+def test_default_fetch_uses_yahoo_only(tmp_path, monkeypatch):
+    calls = []
+    monkeypatch.setattr(lam.paper, "_refresh_data", lambda path, source="auto": calls.append(source) or 1)
+    deps, alpaca = make(tmp_path, FRI)
+    deps.fetch_data = None
+    out = lam.handler({}, None, deps)
+    assert calls == ["yahoo"] and out["status"] == "stale" and alpaca.creds is None
+    assert "data refresh failed" in deps.sns.messages[0]["message"]
+
+
+def test_download_script_honours_yahoo_only(tmp_path, monkeypatch):
+    import test_download as td
+    tried = []
+    monkeypatch.setattr(td.dl, "from_yahoo", lambda start: tried.append("yahoo") or (_ for _ in ()).throw(OSError("down")))
+    monkeypatch.setattr(td.dl, "from_stooq", lambda start: tried.append("stooq") or ([], "x"))
+    assert td.dl.main([str(tmp_path / "x.csv"), "--source", "yahoo"]) == 1
+    assert tried == ["yahoo"]
+
+
+def test_audit_keys_include_run_id_so_concurrent_runs_cannot_collide():
+    table = FakeTable()
+    same_second = lambda: FRI
+    a, b = lam.DynamoLog(table, "runaaaa", same_second), lam.DynamoLog(table, "runbbbb", same_second)
+    for log in (a, b):
+        log.write("start")
+        log.write("signal", signal_date=date(2026, 12, 18))
+    keys = [(i["pk"], i["sk"]) for i in table.items]
+    assert len(keys) == len(set(keys)) == 6  # 4 audit + 2 signal, all distinct
+    assert all(("runaaaa" in sk) or ("runbbbb" in sk) for _, sk in keys)
+
+
+def test_audit_put_never_overwrites():
+    table = FakeTable()
+    log = lam.DynamoLog(table, "run1", lambda: FRI)
+    log.write("start")
+    log.seq = 0  # force the same key again
+    with pytest.raises(ConditionalCheckFailedException):
+        log.write("start")
+
+
+def test_unknown_mode_rejected(tmp_path):
+    deps, _ = make(tmp_path, FRI)
+    with pytest.raises(lam.ConfigError):
+        lam.handler({"mode": "live"}, None, deps)

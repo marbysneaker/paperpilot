@@ -4,7 +4,8 @@ import * as cdk from "aws-cdk-lib";
 import { Match, Template } from "aws-cdk-lib/assertions";
 import * as lambda from "aws-cdk-lib/aws-lambda";
 import {
-  KILL_SWITCH_PARAM, PAPER_BASE_URL, PaperPilotStack, SCHEDULE, SCHEDULE_TZ, SECRET_NAME,
+  CHECK_SCHEDULE, KILL_SWITCH_PARAM, PAPER_BASE_URL, PaperPilotStack, RETRY_SCHEDULE, SCHEDULE, SCHEDULE_TZ,
+  SECRET_NAME,
 } from "../lib/paperpilot-stack";
 
 function synth(props = {}) {
@@ -45,14 +46,19 @@ test("synth refuses a non-paper base URL", () => {
   assert.throws(() => app.synth(), /paper trading only/);
 });
 
-test("weekday schedule in New York time invokes the lambda", () => {
+test("weekday trade, weekend retry and pre-open check schedules in New York time", () => {
   const { template } = synth();
-  template.hasResourceProperties("AWS::Scheduler::Schedule", {
-    ScheduleExpression: SCHEDULE,
-    ScheduleExpressionTimezone: SCHEDULE_TZ,
-    State: "ENABLED",
-    FlexibleTimeWindow: { Mode: "OFF" },
-  });
+  template.resourceCountIs("AWS::Scheduler::Schedule", 3);
+  for (const [expr, mode] of [[SCHEDULE, "trade"], [RETRY_SCHEDULE, "trade"], [CHECK_SCHEDULE, "check"]]) {
+    template.hasResourceProperties("AWS::Scheduler::Schedule", {
+      ScheduleExpression: expr,
+      ScheduleExpressionTimezone: SCHEDULE_TZ,
+      State: "ENABLED",
+      FlexibleTimeWindow: { Mode: "OFF" },
+      Target: Match.objectLike({ Input: JSON.stringify({ mode }) }),
+    });
+  }
+  assert.equal(RETRY_SCHEDULE, "cron(15 10 ? * SAT,SUN *)");
 });
 
 test("keys in Secrets Manager start as placeholders; kill switch starts on", () => {
@@ -71,7 +77,10 @@ test("audit table, topic, email and alarms", () => {
     PointInTimeRecoverySpecification: { PointInTimeRecoveryEnabled: true },
   });
   template.hasResourceProperties("AWS::SNS::Subscription", { Protocol: "email", Endpoint: "owner@example.com" });
-  template.resourceCountIs("AWS::CloudWatch::Alarm", 3);
+  template.resourceCountIs("AWS::CloudWatch::Alarm", 4);
+  template.hasResourceProperties("AWS::CloudWatch::Alarm", {
+    MetricName: "SignalRunMissing", Threshold: 1, AlarmActions: Match.anyValue(),
+  });
   template.hasResourceProperties("AWS::CloudWatch::Alarm", {
     MetricName: "RunCompleted", EvaluationPeriods: 4, TreatMissingData: "breaching",
   });
@@ -92,4 +101,10 @@ test("function uses ARM and a single concurrent run", () => {
   const { stack } = synth();
   const cfn = stack.fn.node.defaultChild as lambda.CfnFunction;
   assert.deepEqual(cfn.architectures, ["arm64"]);
+});
+
+test("lambda can read the table (to skip weeks already done)", () => {
+  const { template } = synth();
+  const json = JSON.stringify(template.findResources("AWS::IAM::Policy"));
+  assert.ok(json.includes("dynamodb:GetItem") && json.includes("dynamodb:PutItem"));
 });

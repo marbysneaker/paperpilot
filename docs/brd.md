@@ -92,3 +92,7 @@ The owner asked for PaperPilot to run automatically. Deployed by the owner with 
 | A6 | DynamoDB audit log (all events), signals and orders; put-only. |
 | A7 | SNS email of each weekly result and every failure; CloudWatch alarms for Lambda errors, unclean weekly runs and 4 days without a completed run. |
 | A8 | One run at a time (reserved concurrency 1). Reruns are safe through the fixed client order ID. |
+| A9 | Missed weekly run is detected: a weekday 08:00 New York pre-open check alerts (email and alarm) if no finished signal run (`WEEKDONE`) exists for the week before the open it targets, including holiday-shortened weeks. |
+| A10 | The automatic run uses Yahoo only (the backtest's source). If Yahoo fails or the data isn't from Yahoo, no order and an alert; no silent fallback to Stooq. |
+| A11 | Audit keys include the run ID and puts are conditional, so concurrent runs cannot overwrite records. |
+| A12 | Weekend retries on Saturday and Sunday at 10:15 New York act only if this week's signal run hasn't finished and the next open hasn't passed; duplicate-order protection applies. Finished means submitted, no order needed, or blocked by the kill switch. |
