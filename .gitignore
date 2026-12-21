@@ -11,6 +11,3 @@ data/spy_daily.csv
 # Local append-only trading log and kill-switch file.
 logs/
 KILL_SWITCH
-
-# Local historical market data
-/data/minute/
