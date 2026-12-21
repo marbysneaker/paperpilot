@@ -82,7 +82,7 @@ export function findPython(
 }
 
 /** Copies only the Python package + downloader, and vendors tzdata (no .env, data or tests). */
-function lambdaCode(): lambda.Code {
+export function lambdaCode(): lambda.Code {
   const copyFiles = (out: string) => {
     fs.cpSync(path.join(SOURCE_ROOT, "paperpilot"), path.join(out, "paperpilot"), {
       recursive: true,

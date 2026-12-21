@@ -148,3 +148,18 @@ class AlpacaPaperClient:
 
     def submit_order(self, order: dict) -> dict:
         return self._request("POST", "/v2/orders", body=order)
+
+    def get_order(self, order_id: str) -> dict | None:
+        return self._request("GET", f"/v2/orders/{urllib.parse.quote(order_id)}", allow_404=True)
+
+    def cancel_order(self, order_id: str) -> None:
+        self._request("DELETE", f"/v2/orders/{urllib.parse.quote(order_id)}", allow_404=True)
+
+    def get_position(self, symbol: str) -> dict | None:
+        return self._request("GET", f"/v2/positions/{urllib.parse.quote(symbol)}", allow_404=True)
+
+    def get_asset(self, symbol: str) -> dict | None:
+        return self._request("GET", f"/v2/assets/{urllib.parse.quote(symbol)}", allow_404=True)
+
+    def get_calendar(self, start: str, end: str) -> list[dict]:
+        return self._request("GET", "/v2/calendar", query={"start": start, "end": end})
