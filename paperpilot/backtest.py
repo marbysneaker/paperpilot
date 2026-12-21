@@ -1,9 +1,10 @@
-"""Daily account simulation for the weekly rule and for buy-and-hold.
+"""Daily account simulation for the 200-day rule (weekly or daily cadence) and buy-and-hold.
 
 Timeline for every session ``i`` in a period, identical for both accounts:
 
 1. Open: the account trades toward its target position at ``bars[i].open``.
-   For the weekly rule the target comes from the most recent week-end signal
+   For the rule the target comes from the most recent signal (week-end
+   sessions for the weekly cadence, every session for the daily cadence)
    computed on a close *strictly before* session ``i``; so a signal is never
    filled on the close that produced it. By default the account trades only
    when its target changes (or on entry); dividend cash then stays in cash.
@@ -26,7 +27,7 @@ from dataclasses import dataclass, field
 from datetime import date
 
 from paperpilot.data import Bar, PriceData, validate_bars
-from paperpilot.strategy import weekly_signals
+from paperpilot.strategy import CADENCES, rule_signals, weekly_signals
 
 MIN_REINVEST = 1.0  # dollars; smaller idle cash balances are left in cash
 
@@ -200,15 +201,19 @@ def simulate(
     )
 
 
+def rule_name(cadence: str) -> str:
+    return f"{cadence} 200d rule"
+
+
 def strategy_targets(
-    bars: list[Bar], start: int, end: int, window: int
+    bars: list[Bar], start: int, end: int, window: int, cadence: str = "weekly"
 ) -> tuple[list[bool], list[int | None]]:
-    """Target at each open in [start, end] from the latest week-end signal *before* it.
+    """Target at each open in [start, end] from the latest signal *before* it.
 
     Only bars[0..end] are examined, so nothing after the period can leak in.
     """
     visible = bars[: end + 1]
-    signals = weekly_signals(visible, window)
+    signals = rule_signals(visible, window, cadence)
     targets: list[bool] = []
     sources: list[int | None] = []
     latest: int | None = None
@@ -232,7 +237,12 @@ class Period:
 
 
 def first_tradable_index(bars: list[Bar], window: int) -> int:
-    """First session that follows a week-end with a valid 200-day signal."""
+    """First session that follows a week-end with a valid 200-day signal.
+
+    The weekly cadence is used for every cadence, so the in-sample and held-out
+    periods are identical whichever cadence is simulated (a daily signal is
+    available no later than the first weekly one).
+    """
     signals = weekly_signals(bars, window)
     if not signals:
         raise ValueError(f"not enough data: need more than {window} sessions plus a week-end")
@@ -290,28 +300,32 @@ def run_period(
     dividends: bool,
     window: int,
     reinvest_dividends: bool = False,
+    cadences: tuple[str, ...] = ("weekly",),
 ) -> PeriodReport:
     # Truncate so the simulation cannot see any session after the period end.
     visible = data.slice(period.end).bars
     # Week-end detection assumes complete sessions; refuse data with calendar gaps.
     validate_bars(visible, data.extra_closures)
-    targets, sources = strategy_targets(visible, period.start, period.end, window)
+    if not cadences or any(c not in CADENCES for c in cadences):
+        raise ValueError(f"cadences must be a non-empty subset of {CADENCES}")
+    plans = {c: strategy_targets(visible, period.start, period.end, window, c) for c in cadences}
     n = period.end - period.start + 1
     scenarios = {"base": costs, f"{stress_factor:g}x costs": costs.scaled(stress_factor)}
     results: dict[str, dict[str, Result]] = {}
     for label, cm in scenarios.items():
         results[label] = {
-            "weekly 200d rule": simulate(
+            rule_name(c): simulate(
                 visible, period.start, period.end, targets, sources,
-                name="weekly 200d rule", capital=capital, costs=cm, dividends=dividends,
+                name=rule_name(c), capital=capital, costs=cm, dividends=dividends,
                 reinvest_dividends=reinvest_dividends,
-            ),
-            "buy and hold": simulate(
+            )
+            for c, (targets, sources) in plans.items()
+        }
+        results[label]["buy and hold"] = simulate(
                 visible, period.start, period.end, [True] * n, [None] * n,
                 name="buy and hold", capital=capital, costs=cm, dividends=dividends,
                 reinvest_dividends=reinvest_dividends,
-            ),
-        }
+            )
     return PeriodReport(
         period=period, start=visible[period.start].date, end=visible[period.end].date, results=results
     )

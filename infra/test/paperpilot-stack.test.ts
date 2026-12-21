@@ -4,7 +4,7 @@ import * as cdk from "aws-cdk-lib";
 import { Annotations, Match, Template } from "aws-cdk-lib/assertions";
 import * as lambda from "aws-cdk-lib/aws-lambda";
 import {
-  CHECK_SCHEDULE, findPython, KILL_SWITCH_PARAM, PAPER_BASE_URL, PaperPilotStack, RETRY_SCHEDULE, SCHEDULE, SCHEDULE_TZ,
+  CADENCES, CHECK_SCHEDULE, DEFAULT_CADENCE, findPython, KILL_SWITCH_PARAM, PAPER_BASE_URL, PaperPilotStack, RETRY_SCHEDULE, SCHEDULE, SCHEDULE_TZ,
   PYTHON_CANDIDATES, SECRET_NAME,
 } from "../lib/paperpilot-stack";
 
@@ -25,6 +25,7 @@ test("lambda is paper-only with the expected wiring", () => {
       Variables: Match.objectLike({
         APCA_API_BASE_URL: PAPER_BASE_URL,
         BUDGET: "500",
+        CADENCE: "daily",
         KILL_SWITCH_PARAM: KILL_SWITCH_PARAM,
         SECRET_ID: SECRET_NAME,
       }),
@@ -46,7 +47,7 @@ test("synth refuses a non-paper base URL", () => {
   assert.throws(() => app.synth(), /paper trading only/);
 });
 
-test("weekday trade, weekend retry and pre-open check schedules in New York time", () => {
+test("after-close trade, pre-open retry and pre-open check schedules in New York time", () => {
   const { template } = synth();
   template.resourceCountIs("AWS::Scheduler::Schedule", 3);
   for (const [expr, mode] of [[SCHEDULE, "trade"], [RETRY_SCHEDULE, "trade"], [CHECK_SCHEDULE, "check"]]) {
@@ -58,7 +59,20 @@ test("weekday trade, weekend retry and pre-open check schedules in New York time
       Target: Match.objectLike({ Input: JSON.stringify({ mode }) }),
     });
   }
-  assert.equal(RETRY_SCHEDULE, "cron(15 10 ? * SAT,SUN *)");
+  assert.equal(SCHEDULE, "cron(15 17 ? * MON-FRI *)"); // after every close, early closes included
+  assert.equal(RETRY_SCHEDULE, "cron(15 7 ? * * *)"); // every day, before the 09:30 open
+  assert.equal(CHECK_SCHEDULE, "cron(0 8 ? * MON-FRI *)"); // every trading day, after the retry
+});
+
+test("cadence defaults to daily; weekly is an option; anything else is refused", () => {
+  assert.equal(DEFAULT_CADENCE, "daily");
+  assert.deepEqual(CADENCES, ["daily", "weekly"]);
+  const { template } = synth({ cadence: "weekly" });
+  template.hasResourceProperties("AWS::Lambda::Function", {
+    Environment: { Variables: Match.objectLike({ CADENCE: "weekly", APCA_API_BASE_URL: PAPER_BASE_URL }) },
+  });
+  const app = new cdk.App({ context: { "aws:cdk:bundling-stacks": [] } });
+  assert.throws(() => new PaperPilotStack(app, "BadCadence", { cadence: "hourly" }), /cadence/);
 });
 
 test("keys in Secrets Manager start as placeholders; kill switch starts on", () => {
@@ -82,7 +96,7 @@ test("audit table, topic, email and alarms", () => {
     MetricName: "SignalRunMissing", Threshold: 1, AlarmActions: Match.anyValue(),
   });
   template.hasResourceProperties("AWS::CloudWatch::Alarm", {
-    MetricName: "RunCompleted", EvaluationPeriods: 4, TreatMissingData: "breaching",
+    MetricName: "RunCompleted", EvaluationPeriods: 2, TreatMissingData: "breaching",
   });
 });
 

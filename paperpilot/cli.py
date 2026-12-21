@@ -8,7 +8,8 @@ import sys
 from datetime import date
 from pathlib import Path
 
-from paperpilot.backtest import CostModel, PeriodReport, run_period, split_periods
+from paperpilot.backtest import CostModel, PeriodReport, rule_name, run_period, split_periods
+from paperpilot.strategy import CADENCES
 from paperpilot.data import DataError, load_csv
 
 DEFAULT_CSV = Path(__file__).resolve().parent.parent / "data" / "synthetic_spy_daily.csv"
@@ -25,9 +26,10 @@ def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="paperpilot",
         description=(
-            "Backtest the weekly 200-day-average rule (hold SPY if the week's last close "
-            "is above its 200-day average, else cash; fill at the next session's open) "
-            "against buy-and-hold. Simulation only: no broker, no orders."
+            "Backtest the 200-day-average rule (hold SPY if the signal close is above its "
+            "200-day average, else cash; fill at the next session's open) against "
+            "buy-and-hold, with the signal taken on the week's last close (weekly), on every "
+            "close (daily), or both. Simulation only: no broker, no orders."
         ),
     )
     p.add_argument("csv", nargs="?", default=str(DEFAULT_CSV),
@@ -38,6 +40,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--commission", type=float, default=0.0, help="flat dollars per trade (default 0)")
     p.add_argument("--stress-factor", type=float, default=2.0,
                    help="multiplier for the cost stress test (default 2 = doubled costs)")
+    p.add_argument("--cadence", choices=[*CADENCES, "both"], default="both",
+                   help="signal on the week's last close (weekly), on every close (daily), or "
+                        "simulate both side by side (default)")
     p.add_argument("--window", type=int, default=200, help="moving-average length in sessions (default 200)")
     p.add_argument("--test-start", type=date.fromisoformat, default=None,
                    help="first date of the held-out test period (YYYY-MM-DD)")
@@ -76,12 +81,16 @@ def render_text(reports: list[PeriodReport], header: list[str]) -> str:
                     f"{-r.max_drawdown * 100:>8.2f}% ${r.final_value:>10.2f} "
                     f"{r.switches:>8} {len(r.trades):>6} ${r.total_costs:>8.2f} ${r.dividends:>7.2f}"
                 )
-            s, b = accounts["weekly 200d rule"], accounts["buy and hold"]
-            dd_gap = (b.max_drawdown - s.max_drawdown) * 100
-            dd_word = "shallower" if dd_gap >= 0 else "deeper"
-            lines.append(f"{'':<12} {'rule minus B&H':<18} "
-                         f"{(s.net_return - b.net_return) * 100:>+10.2f}pp "
-                         f"(rule max DD {abs(dd_gap):.2f}pp {dd_word})")
+            b = accounts["buy and hold"]
+            for name, s in accounts.items():
+                if name == "buy and hold":
+                    continue
+                dd_gap = (b.max_drawdown - s.max_drawdown) * 100
+                dd_word = "shallower" if dd_gap >= 0 else "deeper"
+                label = name.split()[0] + " minus B&H"
+                lines.append(f"{'':<12} {label:<18} "
+                             f"{(s.net_return - b.net_return) * 100:>+10.2f}pp "
+                             f"(rule max DD {abs(dd_gap):.2f}pp {dd_word})")
     lines.append("")
     lines.append("Periods are simulated independently from the same starting capital; "
                  "held-out results are never combined with in-sample results.")
@@ -140,9 +149,11 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     costs = CostModel(bps=args.cost_bps, commission=args.commission)
+    cadences = CADENCES if args.cadence == "both" else (args.cadence,)
     reports = [
         run_period(data, per, capital=args.capital, costs=costs, stress_factor=args.stress_factor,
-                   dividends=use_divs, window=args.window, reinvest_dividends=args.reinvest_dividends)
+                   dividends=use_divs, window=args.window, reinvest_dividends=args.reinvest_dividends,
+                   cadences=cadences)
         for per in (in_sample, test)
     ]
 
@@ -161,6 +172,8 @@ def main(argv: list[str] | None = None) -> int:
         "costs": {"bps": args.cost_bps, "commission": args.commission},
         "stress_factor": args.stress_factor,
         "window": args.window,
+        "cadences": list(cadences),
+        "accounts": [rule_name(c) for c in cadences] + ["buy and hold"],
         "dividends": div_note,
     }
     if args.json:
@@ -172,8 +185,9 @@ def main(argv: list[str] | None = None) -> int:
         header.append(SYNTHETIC_BANNER)
     header += [
         f"data: {args.csv}" + ("  [SYNTHETIC]" if data.synthetic else ""),
-        f"capital: ${args.capital:,.2f} per period | rule: week's last close vs {args.window}-day SMA, "
-        "fill at next open",
+        f"capital: ${args.capital:,.2f} per period | rule: signal close vs {args.window}-day SMA, "
+        "fill at next open | " + "; ".join(
+            {"weekly": "weekly = week's last close", "daily": "daily = every close"}[c] for c in cadences),
         f"costs: base {args.cost_bps:g} bps + ${args.commission:g}/trade; stress = {args.stress_factor:g}x "
         "| exit cost charged at period end if holding",
         f"dividends: {div_note}",

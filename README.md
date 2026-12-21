@@ -1,19 +1,24 @@
 # paperpilot
 
-Local, simulation-only backtester for a weekly SPY trend rule:
+Backtester and Alpaca **paper** trader for a SPY trend rule:
 
-> On the last trading close of each week, hold SPY if the close is above its
-> 200-day average, otherwise hold cash. Fill any change at the next session's open.
+> On each signal close, hold SPY if the close is above its 200-day average,
+> otherwise hold cash. Fill any change at the next session's open.
 
-It compares the rule with buy-and-hold from $500, after trading costs, with a
+The signal close is every trading session's close (**daily** cadence, what the
+paper trader uses by default) or the last trading close of each week
+(**weekly** cadence, still available with `--cadence weekly`).
+
+The backtest compares the rule with buy-and-hold from $500, after trading costs, with a
 doubled-cost stress test, consistent dividend treatment, and a separate held-out
-test period. No credentials, no broker calls, no deployment. See [docs/brd.md](docs/brd.md).
+test period. The backtest itself uses no credentials and makes no broker
+calls. See [docs/brd.md](docs/brd.md).
 
 ## Quick start
 
 ```bash
 pip install -e ".[test]"             # installs tzdata (time zone data, needed on Windows) and pytest
-python -m paperpilot                 # runs on the bundled SYNTHETIC demo CSV
+python -m paperpilot                 # runs on the bundled SYNTHETIC demo CSV (daily and weekly side by side)
 python -m pytest
 ```
 
@@ -32,6 +37,7 @@ it exits with a clear message if the network blocks them.
 
 | flag | default | meaning |
 |---|---|---|
+| `--cadence` | both | `daily` (signal on every close), `weekly` (week's last close), or `both` side by side |
 | `--capital` | 500 | starting dollars, per period |
 | `--cost-bps` | 5 | spread + slippage per fill, bps of notional |
 | `--commission` | 0 | flat dollars per fill |
@@ -48,16 +54,36 @@ it exits with a clear message if the network blocks them.
 
 - `paperpilot/data.py` — CSV loading and validation
 - `paperpilot/exchange_calendar.py` — NYSE trading calendar used to validate dates
-- `paperpilot/strategy.py` — SMA, week-end detection, weekly signals
+- `paperpilot/strategy.py` — SMA, week-end detection, daily and weekly signals
 - `paperpilot/backtest.py` — account simulation, costs, dividends, period split
 - `paperpilot/cli.py` — command line and report
 - `scripts/` — synthetic data generator, real-data downloader
 - `tests/` — pytest suite
 
-## Weekly paper trading (Alpaca Paper)
+## Real SPY results: daily vs weekly vs buy-and-hold
 
-`python -m paperpilot.paper` (or `paperpilot-paper`) computes this week's signal
-with the same locked rule and, **only if the position should change**, proposes
+Yahoo data 1993-01-29 to 2026-12-18, $500 per period, 5 bps per fill (base) and
+10 bps (2x), cash dividends credited and not reinvested (both accounts). The
+held-out test period is 2017-01-11 to 2026-12-18 (the default last 30%), the
+same split for every account.
+
+| period | costs | daily rule | weekly rule | buy and hold |
+|---|---|---|---|---|
+| held-out | base | +139.78%, max DD −22.62%, 62 switches | +157.90%, −20.78%, 34 | +248.47%, −32.21%, 1 |
+| held-out | 2x | +132.48%, −23.39%, 62 | +153.56%, −21.25%, 34 | +248.13%, −32.21%, 1 |
+| in-sample | base | +392.86%, −29.30%, 165 | +322.48%, −30.79%, 85 | +497.48%, −47.24%, 1 |
+| in-sample | 2x | +353.68%, −30.70%, 165 | +304.76%, −31.41%, 85 | +496.94%, −47.24%, 1 |
+
+On the held-out period the daily rule trades about twice as often as the weekly
+rule and did worse on both return and drawdown. In-sample it did better. Both
+rules trail buy-and-hold on return and have shallower drawdowns. Reproduce with
+`python -m paperpilot data/spy_daily.csv`.
+
+## Paper trading (Alpaca Paper)
+
+`python -m paperpilot.paper` (or `paperpilot-paper`) computes the latest signal
+with the same locked rule (daily cadence by default; `--cadence weekly` for the
+weekly rule) and, **only if the position should change**, proposes
 one order and waits for you to type `yes` before sending it to **Alpaca Paper**.
 It is paper-only by construction: the only accepted endpoint is
 `https://paper-api.alpaca.markets`, the account number must be a paper account
@@ -76,17 +102,21 @@ It is paper-only by construction: the only accepted endpoint is
    git-ignored; never commit it or paste keys into chats or issues.
    Environment variables `APCA_API_KEY_ID` / `APCA_API_SECRET_KEY` work too.
 
-### Every week, after Friday's close
+### Every trading day, after the close
 
-Run it once between the week's final close (after 16:15 New York time) and the
-next session's open, e.g. Friday evening or the weekend:
+Run it once between a session's close (after 16:15 New York time, which also
+covers 13:00 early closes) and the next session's open, e.g. each evening:
 
 ```bash
-python -m paperpilot.paper --refresh    # downloads fresh SPY data, then proposes
-python -m paperpilot.paper --dry-run    # show the proposal only
+python -m paperpilot.paper --refresh                    # downloads fresh SPY data, then proposes
+python -m paperpilot.paper --dry-run                    # show the proposal only
+python -m paperpilot.paper --refresh --cadence weekly   # the weekly rule: run after the week's last close
 ```
 
-- If the week ended early (e.g. Good Friday), the signal uses that week's last session.
+- Holidays: the next order targets the next real session's open (e.g.
+  Wednesday's signal before Thanksgiving targets Friday's open). With
+  `--cadence weekly`, a week that ends early (e.g. Good Friday) signals on that
+  week's last session.
 - Orders are fractional SPY market orders with `time_in_force=day` that
   **target the next session's open**, like the backtest's next-open fill (the
   actual paper fill price is whatever Alpaca gives at or after that open).
@@ -102,33 +132,36 @@ python -m paperpilot.paper --dry-run    # show the proposal only
   `PAPERPILOT_KILL_SWITCH=1`) and no order is submitted. It is re-checked right
   before submission. Remove the file to resume.
 - **Refusals** (nothing is sent): data not ending at the latest completed
-  session, a mid-week run, a run after the next open, synthetic data, open
+  session, a run after the next open, a mid-week run with `--cadence weekly`, synthetic data, open
   orders, other positions, a short position, too little cash, a non-paper URL
   or account.
-- **No duplicates:** each signal has a fixed client order ID
-  (`paperpilot-SPY-<signal date>-<buy|sell>`). A rerun finds it and does not
-  resubmit.
+- **No duplicates:** each signal day has a fixed client order ID
+  (`paperpilot-SPY-<signal date>-<buy|sell>`). A rerun for the same day finds
+  it and does not resubmit.
 - **Log:** every run appends signals, proposals, approvals and orders to
   `logs/paperpilot_log.jsonl` (git-ignored, append-only, never contains keys).
 
-## Automatic weekly run on AWS (Alpaca Paper)
+## Automatic daily run on AWS (Alpaca Paper)
 
-`infra/` is an AWS CDK (TypeScript) app that runs the weekly paper trade with
-**no human step**:
+`infra/` is an AWS CDK (TypeScript) app that runs the paper trade with
+**no human step**, on the **daily** cadence by default (`-c cadence=weekly`
+deploys the weekly rule instead):
 
-- **EventBridge Scheduler** invokes a Python **Lambda** every weekday at 17:15
-  New York time. The Lambda acts only when the latest completed session is the
-  **last NYSE session of its week** (normally Friday; Thursday when Friday is a
-  holiday, e.g. Thu 2026-12-24) and the next open hasn't passed. Other weekdays
-  are quiet no-ops that only record a heartbeat.
-- **Weekend retries:** Saturday and Sunday at 10:15 New York, the same Lambda
-  tries again, but only if this week's signal run hasn't finished. A finished
-  run is recorded as `WEEKDONE` in DynamoDB. If Friday's run failed, the order
-  still goes in before Monday's open, and reruns cannot duplicate it.
-- **Pre-open check:** weekdays at 08:00 New York, a check confirms this week's
-  signal run finished before the open it targets. If not, it emails a
-  **MISSED weekly run** alert and fires an alarm. That way a skipped Friday (or
-  holiday Thursday) can't be hidden by the next weekday's heartbeat.
+- **After every close:** EventBridge Scheduler invokes a Python **Lambda**
+  every weekday at 17:15 New York time, after the 16:00 close and after any
+  13:00 early close. The Lambda acts on the latest completed session if the
+  next open hasn't passed. On an exchange holiday (e.g. Thanksgiving) the
+  latest completed session is the day before, whose run is already done, so
+  the run does nothing. (Weekly cadence: it acts only after the week's last
+  session.)
+- **Retry before the next open:** every day at 07:15 New York the same Lambda
+  tries again, but only if the latest signal's run hasn't finished. A finished
+  run is recorded as `DAYDONE` (`WEEKDONE` for weekly) in DynamoDB. If an
+  evening run failed (e.g. Yahoo was late), the order still goes in before the
+  next open, and reruns cannot duplicate it.
+- **Pre-open check every trading day:** weekdays at 08:00 New York, a check
+  confirms the latest signal run finished before the open it targets. If not,
+  it emails a **MISSED daily run** alert and fires an alarm.
 - When it acts, it downloads fresh SPY data from **Yahoo only**, the same source
   as the backtest. There is no fallback to Stooq: if Yahoo fails, no order is
   placed and you get an alert. It then computes the locked signal and runs the
@@ -146,38 +179,40 @@ python -m paperpilot.paper --dry-run    # show the proposal only
   orders; any other value, or a read error, blocks them. It is checked before
   approval, after revalidation and immediately before submission. **It is
   deployed as `on`**, so nothing trades until you switch it off. A deliberate
-  stop (a value other than `off` was read) ends the week quietly. A failed read
-  also blocks the order, but alerts you and leaves the week open, so a later
-  retry can proceed once a fresh read says `off`.
-- **Failed weekly order:** if this week's order (same client order ID) was
+  stop (a value other than `off` was read) ends that signal's run quietly. A
+  failed read also blocks the order, but alerts you and leaves the run open, so
+  the pre-open retry can proceed once a fresh read says `off`.
+- **Failed order:** if the signal day's order (same client order ID) was
   rejected, canceled or expired, the run alerts you and never places a
-  replacement automatically. The CLI refuses the same way.
+  replacement for that day automatically. The CLI refuses the same way. The
+  next session's signal has its own order ID and is evaluated afresh.
 - **Keys** live in Secrets Manager (`paperpilot/alpaca-paper`). They are deployed
   as placeholders and read at runtime. The Lambda refuses to trade until you
   replace them.
-- **Records:** DynamoDB holds the audit log (every event), weekly signals,
-  submitted orders and which weeks are done. Every key includes the run ID,
+- **Records:** DynamoDB holds the audit log (every event), signals,
+  submitted orders and which signal days are done. Every key includes the run ID,
   and writes never overwrite, so concurrent runs can't clobber each other. No
   S3 is needed: data is downloaded fresh each run.
-- **Notifications:** an SNS topic emails each weekly result (signal, order or
-  no order) and every failure. CloudWatch alarms email you when:
+- **Notifications:** an SNS topic emails each signal's result (signal, order or
+  no order; about one email per trading day on the daily cadence) and every
+  failure. CloudWatch alarms email you when:
   - the Lambda errors
-  - a weekly run doesn't finish cleanly (stale data, Yahoo down, refusal, kill switch)
-  - this week's signal run hasn't finished by the 08:00 pre-open check
-  - no run has completed in 4 days
+  - a run doesn't finish cleanly (stale data, Yahoo down, refusal, kill switch)
+  - the latest signal run hasn't finished by the 08:00 pre-open check
+  - no run has completed in 2 days
 
 ### Deploy
 
 Prerequisites: an AWS account, the AWS CLI configured for it (`aws configure`),
 Node.js 22+, Python 3 with pip (or Docker), and your Alpaca **paper** keys
-(see "Weekly paper trading" above). Local bundling tries `python3`, then
+(see "Paper trading" above). Local bundling tries `python3`, then
 `python`, then `py -3`, so a standard Windows Python install works without Docker.
 
 ```bash
 cd infra
 npm ci
 npx cdk bootstrap                                       # once per AWS account/region
-npx cdk deploy -c notifyEmail=you@example.com           # optional: -c budget=500
+npx cdk deploy -c notifyEmail=you@example.com           # optional: -c budget=500 -c cadence=weekly
 ```
 
 **New AWS account?** Brand-new accounts may be limited to 10 concurrent Lambda
@@ -203,10 +238,13 @@ without the flag once the limit is raised.
    Or paste them in the AWS console: Secrets Manager → `paperpilot/alpaca-paper`
    → Retrieve secret value → Edit. Keep the two key names.
 3. **Check it:** `aws lambda invoke --function-name <FunctionName output> out.json && cat out.json`.
-   - Outside the weekly window this returns `not_signal_window`.
-   - Inside it (Friday evening through Monday 09:30 New York), it reads your
-     account and either reports no order or proposes one and stops with
-     `blocked`, because the kill switch is still `on`. Both confirm the keys work.
+   - Between a session's 09:30 open and 16:15 New York this returns
+     `not_signal_window`.
+   - Otherwise (after the close until the next open), it reads your account
+     and either reports no order or proposes one and stops with `blocked`,
+     because the kill switch is still `on`. Both confirm the keys work.
+     `blocked` marks that signal day done, so switching the kill switch off
+     afterwards takes effect from the next session's signal.
 4. **Switch it on** (allow paper orders):
 
    ```bash
@@ -215,14 +253,29 @@ without the flag once the limit is raised.
 
    **To stop all orders at any time**, run the same command with `--value on`.
 
-From then on it runs by itself after each week's last session. Each order is a
-fractional SPY market order that targets the next session's open. If a weekly
-run fails, the weekend retries try again automatically. You can also invoke
-the function yourself any time before Monday 09:30 New York; reruns cannot
-duplicate an order.
+From then on it runs by itself after every trading session's close. Each order
+is a fractional SPY market order that targets the next session's open. If an
+evening run fails, the 07:15 retry tries again automatically. You can also
+invoke the function yourself any time before the next 09:30 New York open;
+reruns cannot duplicate an order.
+
+### Switching an existing weekly deployment to daily
+
+```bash
+aws ssm put-parameter --name /paperpilot/kill-switch --value on --overwrite   # pause orders first
+git pull                                                                       # this version
+cd infra && npm ci
+npx cdk diff                                   # expect: CADENCE=daily, schedules renamed/changed, alarms updated
+npx cdk deploy -c notifyEmail=you@example.com  # add -c skipReservedConcurrency=true if you still need it
+aws lambda invoke --function-name <FunctionName output> out.json && cat out.json
+aws ssm put-parameter --name /paperpilot/kill-switch --value off --overwrite  # resume
+```
+
+The secret, kill switch value and DynamoDB table are kept. Old `WEEKDONE`
+records stay in the table and are ignored by the daily cadence.
 
 To see what happened, check the emails, or the DynamoDB table (`TableName`
-output; items `AUDIT#<date>`, `SIGNAL`, `ORDER`, `WEEKDONE`) and the function's CloudWatch
+output; items `AUDIT#<date>`, `SIGNAL`, `ORDER`, `DAYDONE` or `WEEKDONE`) and the function's CloudWatch
 logs.
 
 Remove everything with `npx cdk destroy`. The DynamoDB table and the secret are

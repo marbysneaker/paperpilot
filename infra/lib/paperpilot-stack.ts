@@ -19,11 +19,19 @@ import { Construct } from "constructs";
 export const PAPER_BASE_URL = "https://paper-api.alpaca.markets";
 export const SECRET_NAME = "paperpilot/alpaca-paper";
 export const KILL_SWITCH_PARAM = "/paperpilot/kill-switch";
-/** Every weekday at 17:15 New York time; the Lambda acts only after the week's last session. */
+/** Signal cadences the Lambda understands (CADENCE env var). */
+export const CADENCES = ["daily", "weekly"];
+export const DEFAULT_CADENCE = "daily";
+/**
+ * After every session's close: weekdays 17:15 New York (after the 16:00 close and
+ * any 13:00 early close). On an exchange holiday the Lambda finds the previous
+ * session's run already done and does nothing. With the weekly cadence it acts
+ * only after the week's last session.
+ */
 export const SCHEDULE = "cron(15 17 ? * MON-FRI *)";
-/** Weekend retries: act only if this week's signal run hasn't finished and the next open hasn't passed. */
-export const RETRY_SCHEDULE = "cron(15 10 ? * SAT,SUN *)";
-/** Pre-open check: alert if this week's signal run hasn't finished before the open it targets. */
+/** Retry before the next open, every day 07:15 New York: skipped if the latest signal's run is done. */
+export const RETRY_SCHEDULE = "cron(15 7 ? * * *)";
+/** Pre-open check every trading day: alert if the latest signal's run hasn't finished before the open. */
 export const CHECK_SCHEDULE = "cron(0 8 ? * MON-FRI *)";
 export const SCHEDULE_TZ = "America/New_York";
 
@@ -44,6 +52,8 @@ export interface PaperPilotStackProps extends cdk.StackProps {
    * refuses any reservation. Redeploy without it once the limit is raised.
    */
   readonly skipReservedConcurrency?: boolean;
+  /** "daily" (default): signal on every session's close. "weekly": only on the week's last session. */
+  readonly cadence?: string;
 }
 
 /**
@@ -118,6 +128,10 @@ export class PaperPilotStack extends cdk.Stack {
     if (!Number.isFinite(budget) || budget <= 0) {
       throw new Error(`budget must be a positive finite number, got ${budget}`);
     }
+    const cadence = props.cadence ?? DEFAULT_CADENCE;
+    if (!CADENCES.includes(cadence)) {
+      throw new Error(`cadence must be one of ${CADENCES.join(", ")}, got ${cadence}`);
+    }
 
     // Alpaca PAPER keys. Deployed with placeholders; the Lambda refuses to trade
     // until you put your real paper keys in (see README). Never commit keys.
@@ -162,7 +176,7 @@ export class PaperPilotStack extends cdk.Stack {
       // Never two runs at once (unless skipped for a low-limit new account).
       reservedConcurrentExecutions: props.skipReservedConcurrency ? undefined : 1,
       retryAttempts: 2,
-      description: "PaperPilot weekly 200-day rule -> at most one Alpaca PAPER order",
+      description: `PaperPilot ${cadence} 200-day rule -> at most one Alpaca PAPER order per signal`,
       environment: {
         APCA_API_BASE_URL: PAPER_BASE_URL,
         SECRET_ID: SECRET_NAME,
@@ -170,6 +184,7 @@ export class PaperPilotStack extends cdk.Stack {
         TABLE_NAME: table.tableName,
         TOPIC_ARN: topic.topicArn,
         BUDGET: String(budget),
+        CADENCE: cadence,
       },
       logGroup: new logs.LogGroup(this, "WeeklyPaperTradeLogs", {
         retention: logs.RetentionDays.THREE_MONTHS,
@@ -183,7 +198,7 @@ export class PaperPilotStack extends cdk.Stack {
     }
     secret.grantRead(this.fn);
     killSwitch.grantRead(this.fn);
-    table.grantReadWriteData(this.fn); // reads WEEKDONE to skip finished weeks
+    table.grantReadWriteData(this.fn); // reads DAYDONE/WEEKDONE to skip finished signals
     topic.grantPublish(this.fn);
     this.fn.addToRolePolicy(new iam.PolicyStatement({
       actions: ["cloudwatch:PutMetricData"],
@@ -210,12 +225,12 @@ export class PaperPilotStack extends cdk.Stack {
     });
     this.fn.grantInvoke(schedulerRole);
     const schedules: Array<[string, string, string, string]> = [
-      ["WeeklySchedule", SCHEDULE, "trade",
-        "Weekdays 17:15 New York; the Lambda acts only after the week's last NYSE session"],
-      ["WeekendRetrySchedule", RETRY_SCHEDULE, "trade",
-        "Sat/Sun 10:15 New York retry; skipped if the week's signal run already finished"],
+      ["AfterCloseSchedule", SCHEDULE, "trade",
+        `Weekdays 17:15 New York, after every close; ${cadence} signal (holidays are no-ops)`],
+      ["PreOpenRetrySchedule", RETRY_SCHEDULE, "trade",
+        "Daily 07:15 New York retry before the next open; skipped if the signal run already finished"],
       ["PreOpenCheckSchedule", CHECK_SCHEDULE, "check",
-        "Weekdays 08:00 New York; alerts if the week's signal run has not finished before the open"],
+        "Weekdays 08:00 New York; alerts if the latest signal run has not finished before the open"],
     ];
     for (const [id, expression, mode, description] of schedules) {
       new scheduler.CfnSchedule(this, id, {
@@ -243,7 +258,7 @@ export class PaperPilotStack extends cdk.Stack {
       treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
     });
     const problem = new cloudwatch.Alarm(this, "RunProblemAlarm", {
-      alarmDescription: "PaperPilot weekly run did not finish cleanly (stale data, refusal, kill switch, error)",
+      alarmDescription: "PaperPilot signal run did not finish cleanly (stale data, refusal, kill switch, error)",
       metric: new cloudwatch.Metric({
         namespace: "PaperPilot", metricName: "RunProblem", statistic: "Sum", period: cdk.Duration.hours(1),
       }),
@@ -252,24 +267,23 @@ export class PaperPilotStack extends cdk.Stack {
       comparisonOperator: cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
       treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
     });
-    // The Lambda emits RunCompleted on every weekday run; four UTC days without
-    // one (longer than any weekend) means runs are being missed.
+    // The Lambda emits RunCompleted on every run, and the 07:15 retry runs every
+    // day (weekends included); two UTC days without one means runs are being missed.
     const missed = new cloudwatch.Alarm(this, "MissedRunAlarm", {
-      alarmDescription: "PaperPilot has not completed a scheduled run in 4 days",
+      alarmDescription: "PaperPilot has not completed a scheduled run in 2 days",
       metric: new cloudwatch.Metric({
         namespace: "PaperPilot", metricName: "RunCompleted", statistic: "Sum", period: cdk.Duration.days(1),
       }),
       threshold: 1,
-      evaluationPeriods: 4,
-      datapointsToAlarm: 4,
+      evaluationPeriods: 2,
+      datapointsToAlarm: 2,
       comparisonOperator: cloudwatch.ComparisonOperator.LESS_THAN_THRESHOLD,
       treatMissingData: cloudwatch.TreatMissingData.BREACHING,
     });
-    // Explicit weekly check: the pre-open check found no finished signal run for
-    // the week (covers a skipped Friday/holiday-Thursday run that weekday
-    // heartbeats would otherwise hide).
-    const weekMissing = new cloudwatch.Alarm(this, "WeeklySignalMissingAlarm", {
-      alarmDescription: "PaperPilot: this week's signal run has not finished and the targeted open is near",
+    // Explicit per-signal check: the pre-open check found no finished run for the
+    // latest signal (covers a skipped run that heartbeats would otherwise hide).
+    const signalMissing = new cloudwatch.Alarm(this, "SignalMissingAlarm", {
+      alarmDescription: "PaperPilot: the latest signal run has not finished and the targeted open is near",
       metric: new cloudwatch.Metric({
         namespace: "PaperPilot", metricName: "SignalRunMissing", statistic: "Sum", period: cdk.Duration.hours(1),
       }),
@@ -278,7 +292,7 @@ export class PaperPilotStack extends cdk.Stack {
       comparisonOperator: cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
       treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
     });
-    for (const alarm of [errors, problem, missed, weekMissing]) {
+    for (const alarm of [errors, problem, missed, signalMissing]) {
       alarm.addAlarmAction(notify);
     }
 
