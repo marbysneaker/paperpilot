@@ -1,0 +1,222 @@
+import * as cdk from "aws-cdk-lib";
+import * as cloudwatch from "aws-cdk-lib/aws-cloudwatch";
+import * as cwActions from "aws-cdk-lib/aws-cloudwatch-actions";
+import * as dynamodb from "aws-cdk-lib/aws-dynamodb";
+import * as iam from "aws-cdk-lib/aws-iam";
+import * as lambda from "aws-cdk-lib/aws-lambda";
+import * as logs from "aws-cdk-lib/aws-logs";
+import * as scheduler from "aws-cdk-lib/aws-scheduler";
+import * as secretsmanager from "aws-cdk-lib/aws-secretsmanager";
+import * as sns from "aws-cdk-lib/aws-sns";
+import * as subs from "aws-cdk-lib/aws-sns-subscriptions";
+import * as ssm from "aws-cdk-lib/aws-ssm";
+import { execSync } from "node:child_process";
+import * as fs from "node:fs";
+import * as path from "node:path";
+import { Construct } from "constructs";
+
+/** The ONLY Alpaca endpoint this project may use. There is no live endpoint anywhere. */
+export const PAPER_BASE_URL = "https://paper-api.alpaca.markets";
+export const SECRET_NAME = "paperpilot/alpaca-paper";
+export const KILL_SWITCH_PARAM = "/paperpilot/kill-switch";
+/** Every weekday at 17:15 New York time; the Lambda acts only after the week's last session. */
+export const SCHEDULE = "cron(15 17 ? * MON-FRI *)";
+export const SCHEDULE_TZ = "America/New_York";
+
+// Repo root holding the Python package: infra/lib (ts-node) or infra/dist/lib (compiled).
+const SOURCE_ROOT = [path.resolve(__dirname, "..", ".."), path.resolve(__dirname, "..", "..", "..")].find(
+  (dir) => fs.existsSync(path.join(dir, "paperpilot", "aws_lambda.py"))
+    && fs.existsSync(path.join(dir, "scripts", "download_spy.py")),
+) ?? (() => { throw new Error("cannot find the paperpilot Python package next to infra/"); })();
+
+export interface PaperPilotStackProps extends cdk.StackProps {
+  /** Email address to subscribe to run results and alarms (confirm the email AWS sends). */
+  readonly notifyEmail?: string;
+  /** Maximum dollars any buy may spend. Default 500. */
+  readonly budget?: number;
+}
+
+/** Copies only the Python package + downloader, and vendors tzdata (no .env, data or tests). */
+function lambdaCode(): lambda.Code {
+  const copyFiles = (out: string) => {
+    fs.cpSync(path.join(SOURCE_ROOT, "paperpilot"), path.join(out, "paperpilot"), {
+      recursive: true,
+      filter: (src) => !src.includes("__pycache__"),
+    });
+    fs.mkdirSync(path.join(out, "scripts"), { recursive: true });
+    fs.copyFileSync(path.join(SOURCE_ROOT, "scripts", "download_spy.py"), path.join(out, "scripts", "download_spy.py"));
+  };
+  return lambda.Code.fromAsset(SOURCE_ROOT, {
+    assetHashType: cdk.AssetHashType.OUTPUT,
+    bundling: {
+      image: lambda.Runtime.PYTHON_3_13.bundlingImage,
+      command: [
+        "bash", "-c",
+        "pip install --quiet --target /asset-output tzdata && cp -r paperpilot /asset-output/ && " +
+          "mkdir -p /asset-output/scripts && cp scripts/download_spy.py /asset-output/scripts/",
+      ],
+      local: {
+        tryBundle(outputDir: string): boolean {
+          try {
+            execSync(`python3 -m pip install --quiet --target "${outputDir}" tzdata`, { stdio: "inherit" });
+          } catch {
+            return false; // fall back to Docker bundling
+          }
+          copyFiles(outputDir);
+          return true;
+        },
+      },
+    },
+  });
+}
+
+export class PaperPilotStack extends cdk.Stack {
+  public readonly fn: lambda.Function;
+
+  constructor(scope: Construct, id: string, props: PaperPilotStackProps = {}) {
+    super(scope, id, props);
+    const budget = props.budget ?? 500;
+    if (!Number.isFinite(budget) || budget <= 0) {
+      throw new Error(`budget must be a positive finite number, got ${budget}`);
+    }
+
+    // Alpaca PAPER keys. Deployed with placeholders; the Lambda refuses to trade
+    // until you put your real paper keys in (see README). Never commit keys.
+    const secret = new secretsmanager.Secret(this, "AlpacaPaperKeys", {
+      secretName: SECRET_NAME,
+      description: "Alpaca PAPER trading API keys for PaperPilot (paper account only)",
+      secretObjectValue: {
+        APCA_API_KEY_ID: cdk.SecretValue.unsafePlainText("REPLACE_ME"),
+        APCA_API_SECRET_KEY: cdk.SecretValue.unsafePlainText("REPLACE_ME"),
+      },
+      removalPolicy: cdk.RemovalPolicy.RETAIN,
+    });
+
+    // Kill switch: anything but "off" blocks every order. Starts "on" (blocked)
+    // so nothing trades until you have checked the setup and switched it off.
+    const killSwitch = new ssm.StringParameter(this, "KillSwitch", {
+      parameterName: KILL_SWITCH_PARAM,
+      stringValue: "on",
+      description: "PaperPilot kill switch: 'off' allows paper orders; any other value blocks them",
+    });
+
+    const table = new dynamodb.Table(this, "AuditTable", {
+      partitionKey: { name: "pk", type: dynamodb.AttributeType.STRING },
+      sortKey: { name: "sk", type: dynamodb.AttributeType.STRING },
+      billingMode: dynamodb.BillingMode.PAY_PER_REQUEST,
+      pointInTimeRecoverySpecification: { pointInTimeRecoveryEnabled: true },
+      removalPolicy: cdk.RemovalPolicy.RETAIN,
+    });
+
+    const topic = new sns.Topic(this, "Notifications", { displayName: "PaperPilot" });
+    if (props.notifyEmail) {
+      topic.addSubscription(new subs.EmailSubscription(props.notifyEmail));
+    }
+
+    this.fn = new lambda.Function(this, "WeeklyPaperTrade", {
+      runtime: lambda.Runtime.PYTHON_3_13,
+      architecture: lambda.Architecture.ARM_64,
+      handler: "paperpilot.aws_lambda.handler",
+      code: lambdaCode(),
+      timeout: cdk.Duration.minutes(3),
+      memorySize: 512,
+      reservedConcurrentExecutions: 1, // never two runs at once
+      retryAttempts: 2,
+      description: "PaperPilot weekly 200-day rule -> at most one Alpaca PAPER order",
+      environment: {
+        APCA_API_BASE_URL: PAPER_BASE_URL,
+        SECRET_ID: SECRET_NAME,
+        KILL_SWITCH_PARAM: KILL_SWITCH_PARAM,
+        TABLE_NAME: table.tableName,
+        TOPIC_ARN: topic.topicArn,
+        BUDGET: String(budget),
+      },
+      logGroup: new logs.LogGroup(this, "WeeklyPaperTradeLogs", {
+        retention: logs.RetentionDays.THREE_MONTHS,
+        removalPolicy: cdk.RemovalPolicy.DESTROY,
+      }),
+    });
+    secret.grantRead(this.fn);
+    killSwitch.grantRead(this.fn);
+    table.grantWriteData(this.fn);
+    topic.grantPublish(this.fn);
+    this.fn.addToRolePolicy(new iam.PolicyStatement({
+      actions: ["cloudwatch:PutMetricData"],
+      resources: ["*"],
+      conditions: { StringEquals: { "cloudwatch:namespace": "PaperPilot" } },
+    }));
+
+    // Paper-only guard at synth time: refuse to produce a template whose
+    // function points anywhere but Alpaca's paper endpoint.
+    this.node.addValidation({
+      validate: () => {
+        const cfn = this.fn.node.defaultChild as lambda.CfnFunction;
+        const env = this.resolve(cfn.environment) ?? {};
+        const vars = env.variables ?? env.Variables ?? {};
+        const url = vars.APCA_API_BASE_URL;
+        return url === PAPER_BASE_URL
+          ? []
+          : [`APCA_API_BASE_URL must be ${PAPER_BASE_URL} (paper trading only)`];
+      },
+    });
+
+    const schedulerRole = new iam.Role(this, "SchedulerRole", {
+      assumedBy: new iam.ServicePrincipal("scheduler.amazonaws.com"),
+    });
+    this.fn.grantInvoke(schedulerRole);
+    new scheduler.CfnSchedule(this, "WeeklySchedule", {
+      description: "Weekdays 17:15 New York; the Lambda acts only after the week's last NYSE session",
+      scheduleExpression: SCHEDULE,
+      scheduleExpressionTimezone: SCHEDULE_TZ,
+      flexibleTimeWindow: { mode: "OFF" },
+      state: "ENABLED",
+      target: {
+        arn: this.fn.functionArn,
+        roleArn: schedulerRole.roleArn,
+        retryPolicy: { maximumRetryAttempts: 2, maximumEventAgeInSeconds: 3600 },
+      },
+    });
+
+    const notify = new cwActions.SnsAction(topic);
+    const errors = new cloudwatch.Alarm(this, "RunFailedAlarm", {
+      alarmDescription: "PaperPilot Lambda raised an error",
+      metric: this.fn.metricErrors({ period: cdk.Duration.hours(1), statistic: "Sum" }),
+      threshold: 1,
+      evaluationPeriods: 1,
+      comparisonOperator: cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
+      treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
+    });
+    const problem = new cloudwatch.Alarm(this, "RunProblemAlarm", {
+      alarmDescription: "PaperPilot weekly run did not finish cleanly (stale data, refusal, kill switch, error)",
+      metric: new cloudwatch.Metric({
+        namespace: "PaperPilot", metricName: "RunProblem", statistic: "Sum", period: cdk.Duration.hours(1),
+      }),
+      threshold: 1,
+      evaluationPeriods: 1,
+      comparisonOperator: cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
+      treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
+    });
+    // The Lambda emits RunCompleted on every weekday run; four UTC days without
+    // one (longer than any weekend) means runs are being missed.
+    const missed = new cloudwatch.Alarm(this, "MissedRunAlarm", {
+      alarmDescription: "PaperPilot has not completed a scheduled run in 4 days",
+      metric: new cloudwatch.Metric({
+        namespace: "PaperPilot", metricName: "RunCompleted", statistic: "Sum", period: cdk.Duration.days(1),
+      }),
+      threshold: 1,
+      evaluationPeriods: 4,
+      datapointsToAlarm: 4,
+      comparisonOperator: cloudwatch.ComparisonOperator.LESS_THAN_THRESHOLD,
+      treatMissingData: cloudwatch.TreatMissingData.BREACHING,
+    });
+    for (const alarm of [errors, problem, missed]) {
+      alarm.addAlarmAction(notify);
+    }
+
+    new cdk.CfnOutput(this, "FunctionName", { value: this.fn.functionName });
+    new cdk.CfnOutput(this, "SecretName", { value: secret.secretName });
+    new cdk.CfnOutput(this, "KillSwitchParameter", { value: killSwitch.parameterName });
+    new cdk.CfnOutput(this, "TopicArn", { value: topic.topicArn });
+    new cdk.CfnOutput(this, "TableName", { value: table.tableName });
+  }
+}
