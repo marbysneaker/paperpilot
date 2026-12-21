@@ -110,3 +110,111 @@ python -m paperpilot.paper --dry-run    # show the proposal only
   resubmit.
 - **Log:** every run appends signals, proposals, approvals and orders to
   `logs/paperpilot_log.jsonl` (git-ignored, append-only, never contains keys).
+
+## Automatic weekly run on AWS (Alpaca Paper)
+
+`infra/` is an AWS CDK (TypeScript) app that runs the weekly paper trade with
+**no human step**:
+
+- **EventBridge Scheduler** invokes a Python **Lambda** every weekday at 17:15
+  New York time. The Lambda acts only when the latest completed session is the
+  **last NYSE session of its week** (normally Friday; Thursday when Friday is a
+  holiday, e.g. Thu 2026-12-24) and the next open hasn't passed. Other weekdays
+  are quiet no-ops that only record a heartbeat.
+- **Weekend retries:** Saturday and Sunday at 10:15 New York, the same Lambda
+  tries again, but only if this week's signal run hasn't finished. A finished
+  run is recorded as `WEEKDONE` in DynamoDB. If Friday's run failed, the order
+  still goes in before Monday's open, and reruns cannot duplicate it.
+- **Pre-open check:** weekdays at 08:00 New York, a check confirms this week's
+  signal run finished before the open it targets. If not, it emails a
+  **MISSED weekly run** alert and fires an alarm. That way a skipped Friday (or
+  holiday Thursday) can't be hidden by the next weekday's heartbeat.
+- When it acts, it downloads fresh SPY data from **Yahoo only**, the same source
+  as the backtest. There is no fallback to Stooq: if Yahoo fails, no order is
+  placed and you get an alert. It then computes the locked signal and runs the
+  **same planner and safety checks as the CLI**. The typed `yes` is replaced
+  by automatic approval in the Lambda only; the local CLI still asks.
+- **Paper only**, in code and in CDK: the Lambda's base URL is Alpaca's paper
+  endpoint, synth fails for any other URL, the code refuses non-paper URLs and
+  accounts not starting with `PA`, and there is no live endpoint anywhere.
+- Safety, as in the CLI:
+  - $500 budget cap (`-c budget=...`)
+  - one order per signal, with a fixed client order ID and duplicate checks
+  - stale-data and next-open checks, and revalidation before submitting
+  - only one run at a time (reserved concurrency 1)
+- **Kill switch:** the SSM parameter `/paperpilot/kill-switch`. Only `off` allows
+  orders; any other value, or a read error, blocks them. It is checked before
+  approval, after revalidation and immediately before submission. **It is
+  deployed as `on`**, so nothing trades until you switch it off. A deliberate
+  stop (a value other than `off` was read) ends the week quietly. A failed read
+  also blocks the order, but alerts you and leaves the week open, so a later
+  retry can proceed once a fresh read says `off`.
+- **Failed weekly order:** if this week's order (same client order ID) was
+  rejected, canceled or expired, the run alerts you and never places a
+  replacement automatically. The CLI refuses the same way.
+- **Keys** live in Secrets Manager (`paperpilot/alpaca-paper`). They are deployed
+  as placeholders and read at runtime. The Lambda refuses to trade until you
+  replace them.
+- **Records:** DynamoDB holds the audit log (every event), weekly signals,
+  submitted orders and which weeks are done. Every key includes the run ID,
+  and writes never overwrite, so concurrent runs can't clobber each other. No
+  S3 is needed: data is downloaded fresh each run.
+- **Notifications:** an SNS topic emails each weekly result (signal, order or
+  no order) and every failure. CloudWatch alarms email you when:
+  - the Lambda errors
+  - a weekly run doesn't finish cleanly (stale data, Yahoo down, refusal, kill switch)
+  - this week's signal run hasn't finished by the 08:00 pre-open check
+  - no run has completed in 4 days
+
+### Deploy
+
+Prerequisites: an AWS account, the AWS CLI configured for it (`aws configure`),
+Node.js 22+, Python 3 with pip (or Docker), and your Alpaca **paper** keys
+(see "Weekly paper trading" above).
+
+```bash
+cd infra
+npm ci
+npx cdk bootstrap                                       # once per AWS account/region
+npx cdk deploy -c notifyEmail=you@example.com           # optional: -c budget=500
+```
+
+1. **Confirm the email:** AWS sends a "Subscription Confirmation" email to that
+   address. Click the link, or you won't get results or alarms.
+2. **Put your paper keys in Secrets Manager.** This avoids writing them to a
+   file or your shell history:
+
+   ```bash
+   read -rsp "Alpaca PAPER key ID: " K; echo; read -rsp "Alpaca PAPER secret: " S; echo
+   aws secretsmanager put-secret-value --secret-id paperpilot/alpaca-paper \
+     --secret-string "$(printf '{"APCA_API_KEY_ID":"%s","APCA_API_SECRET_KEY":"%s"}' "$K" "$S")"
+   unset K S
+   ```
+
+   Or paste them in the AWS console: Secrets Manager → `paperpilot/alpaca-paper`
+   → Retrieve secret value → Edit. Keep the two key names.
+3. **Check it:** `aws lambda invoke --function-name <FunctionName output> out.json && cat out.json`.
+   - Outside the weekly window this returns `not_signal_window`.
+   - Inside it (Friday evening through Monday 09:30 New York), it reads your
+     account and either reports no order or proposes one and stops with
+     `blocked`, because the kill switch is still `on`. Both confirm the keys work.
+4. **Switch it on** (allow paper orders):
+
+   ```bash
+   aws ssm put-parameter --name /paperpilot/kill-switch --value off --overwrite
+   ```
+
+   **To stop all orders at any time**, run the same command with `--value on`.
+
+From then on it runs by itself after each week's last session. Each order is a
+fractional SPY market order that targets the next session's open. If a weekly
+run fails, the weekend retries try again automatically. You can also invoke
+the function yourself any time before Monday 09:30 New York; reruns cannot
+duplicate an order.
+
+To see what happened, check the emails, or the DynamoDB table (`TableName`
+output; items `AUDIT#<date>`, `SIGNAL`, `ORDER`, `WEEKDONE`) and the function's CloudWatch
+logs.
+
+Remove everything with `npx cdk destroy`. The DynamoDB table and the secret are
+kept (delete them in the console if you want them gone).

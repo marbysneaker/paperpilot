@@ -77,3 +77,23 @@ owner chose to proceed to paper trading.
 | P9 | Fractional SPY, long-only, one position; buys capped at the pilot budget (default $500) and at account cash less 0.5%; sells close the whole position; market orders, `time_in_force=day`, targeting the next open. |
 | P11 | After approval, re-check that the targeted open has not passed and re-read account, cash, positions and open orders; refuse if the open passed, and show and re-ask if the order changed. |
 | P10 | Tests use a mocked Alpaca client; no real credentials or network calls. |
+
+## Phase 3: automatic weekly run on AWS (v0.3)
+
+The owner asked for PaperPilot to run automatically. Deployed by the owner with AWS CDK; nothing is deployed by this change itself.
+
+| # | Requirement |
+|---|-------------|
+| A1 | EventBridge Scheduler invokes a Python Lambda weekdays at 17:15 America/New_York. The Lambda acts only when the latest completed session is the last NYSE session of its ISO week (holiday-shortened weeks included) and the next open has not passed; otherwise it is a no-op with a heartbeat. |
+| A2 | The Lambda refreshes data, computes the locked signal and runs the same planner and safety checks as the CLI (P3, P5, P7, P9, P11), with automatic approval instead of a typed yes. The interactive CLI keeps the typed yes. |
+| A3 | Paper only in code and CDK: the Lambda's base URL is the paper endpoint (synth-time validation), PA account check, no live endpoint or setting anywhere. |
+| A4 | Keys in Secrets Manager (deployed as placeholders; the Lambda refuses until replaced), read at runtime. Never logged or emailed. |
+| A5 | Kill switch: the SSM parameter `/paperpilot/kill-switch`, deployed `on`. Only `off` allows orders; read errors fail closed. Checked before approval, after revalidation and immediately before submission. |
+| A6 | DynamoDB audit log (all events), signals and orders; put-only. |
+| A7 | SNS email of each weekly result and every failure; CloudWatch alarms for Lambda errors, unclean weekly runs and 4 days without a completed run. |
+| A8 | One run at a time (reserved concurrency 1). Reruns are safe through the fixed client order ID. |
+| A9 | Missed weekly run is detected: a weekday 08:00 New York pre-open check alerts (email and alarm) if no finished signal run (`WEEKDONE`) exists for the week before the open it targets, including holiday-shortened weeks. |
+| A10 | The automatic run uses Yahoo only (the backtest's source). If Yahoo fails or the data isn't from Yahoo, no order and an alert; no silent fallback to Stooq. |
+| A11 | Audit keys include the run ID and puts are conditional, so concurrent runs cannot overwrite records. |
+| A12 | Weekend retries on Saturday and Sunday at 10:15 New York act only if this week's signal run hasn't finished and the next open hasn't passed; duplicate-order protection applies. Finished means submitted, no order needed, or a kill-switch value other than `off` was actually read. An unreadable kill switch still blocks the order, but is alerted and leaves the week open for a retry that needs a fresh read of `off`. |
+| A13 | If this week's order (same client order ID) was rejected, canceled or expired, the run reports it as needing attention (alert, week not finished) and never places a replacement automatically; the CLI refuses the same way. |
