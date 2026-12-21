@@ -16,6 +16,7 @@ test = ["pytest>=7"]
 
 [project.scripts]
 paperpilot = "paperpilot.cli:main"
+paperpilot-paper = "paperpilot.paper:main"
 
 [tool.setuptools]
 packages = ["paperpilot"]
