@@ -549,7 +549,8 @@ def test_lost_entry_ack_is_closed_by_exit_even_without_monitor_runs():
     assert run(deps, clock, "flat_check", DAY, 16, 10)["status"] == "flat"
 
 
-def test_invisible_entry_with_position_is_closed_by_flat_check_not_called_flat():
+def test_invisible_entry_with_position_is_alerted_not_sold_and_not_called_flat():
+    # The fill can't be tied to the strategy, so the shares are never sold blind.
     deps, clock, broker, *_ , store, alerts, metrics = make(bars_after=breakout(at_minute=0))
     run(deps, clock, "scan", DAY, 9, 45)
     broker.raise_after_submit = True
@@ -557,22 +558,28 @@ def test_invisible_entry_with_position_is_closed_by_flat_check_not_called_flat()
     broker.raise_after_submit = False
     broker.hidden.add(ENTRY)          # lookups keep failing to see it
     held = broker.positions["SPY"]
+    assert run(deps, clock, "monitor", DAY, 9, 47)["status"] == "entry_unknown"
+    assert run(deps, clock, "exit", DAY, 15, 55)["status"] == "entry_unknown"
     res = run(deps, clock, "flat_check", DAY, 16, 10)
-    assert res["status"] == "exposure" and res["qty"] == pytest.approx(held)
-    assert float(broker.orders[FLAT]["qty"]) == pytest.approx(held)
-    assert "FlatCheckExposure" in metrics and "not visible" in "\n".join(alerts[-1][1])
+    assert res["status"] == "unknown_exposure"
+    assert store.states[DAY]["outcome"] == "entry_unknown_position"
+    assert broker.positions["SPY"] == pytest.approx(held)
+    assert [o["client_order_id"] for o in broker.submitted] == [ENTRY]   # no sell, no duplicate
+    assert "FlatCheckExposure" in metrics and "can't be proven" in "\n".join(alerts[-1][1])
 
 
-def test_invisible_entry_with_position_during_monitor_is_closed_not_left_unprotected():
-    deps, clock, broker, *_ , store, alerts, _ = make(bars_after=breakout(at_minute=0))
+def test_buy_that_never_reached_alpaca_never_sells_shares_from_elsewhere():
+    deps, clock, broker, *_ , store, alerts, metrics = make(bars_after=breakout(at_minute=0))
     run(deps, clock, "scan", DAY, 9, 45)
-    broker.raise_after_submit = True
-    run(deps, clock, "monitor", DAY, 9, 46)
-    broker.raise_after_submit = False
-    broker.hidden.add(ENTRY)
-    assert run(deps, clock, "monitor", DAY, 9, 47)["status"] == "exited"
-    assert broker.positions["SPY"] == 0
-    assert [o["client_order_id"] for o in broker.submitted].count(ENTRY) == 1
+    broker.raise_before_submit = True
+    assert run(deps, clock, "monitor", DAY, 9, 46)["status"] == "entry_unknown"
+    broker.raise_before_submit = False
+    broker.positions["SPY"] = 5.0     # other activity (e.g. the daily bot) buys SPY later
+    assert run(deps, clock, "monitor", DAY, 10, 0)["status"] == "entry_unknown"
+    assert "NEEDS ATTENTION" in alerts[-1][0] and "NOT sold" in "\n".join(alerts[-1][1])
+    assert run(deps, clock, "exit", DAY, 15, 55)["status"] == "entry_unknown"
+    assert run(deps, clock, "flat_check", DAY, 16, 10)["status"] == "unknown_exposure"
+    assert broker.submitted == [] and broker.cancelled == [] and broker.positions["SPY"] == 5.0
 
 
 def test_entry_that_never_reached_alpaca_stays_unknown_until_flat_check():
@@ -588,9 +595,28 @@ def test_entry_that_never_reached_alpaca_stays_unknown_until_flat_check():
     assert run(deps, clock, "exit", DAY, 15, 55)["status"] == "entry_unknown"
     assert store.states[DAY]["phase"] == "entry_submitted"   # never recorded as flat
     res = run(deps, clock, "flat_check", DAY, 16, 10)
-    assert res["entry"] == "not_placed" and store.states[DAY]["outcome"] == "entry_not_placed"
+    assert res["entry"] == "not_visible" and store.states[DAY]["outcome"] == "entry_not_placed"
     assert broker.submitted == []
     assert "NEEDS ATTENTION" in alerts[-1][0]
+
+
+def test_invisible_stop_is_treated_as_working_no_sell_no_resubmit():
+    deps, clock, broker, *_ , store, alerts, metrics = make(bars_after=breakout(at_minute=0))
+    run(deps, clock, "scan", DAY, 9, 45)
+    run(deps, clock, "monitor", DAY, 9, 46)
+    broker.hidden.add(STOP)                       # saved stop, lookup can't find it
+    assert run(deps, clock, "monitor", DAY, 10, 0)["status"] == "stop_unknown"
+    assert run(deps, clock, "exit", DAY, 15, 55)["status"] == "cancel_pending"
+    assert run(deps, clock, "flat_check", DAY, 16, 10)["status"] == "cancel_pending"
+    assert [o["client_order_id"] for o in broker.submitted] == [ENTRY, STOP]   # no sell, no 2nd stop
+    assert broker.orders[STOP]["status"] == "new"   # never assumed cancelled
+    body = "\n".join(alerts[-1][1])
+    assert "NEEDS ATTENTION" in alerts[-1][0] and "not visible" in body
+    assert "FlatCheckExposure" in metrics
+    # once it is visible again (and cancellable), the flat check closes the position
+    broker.hidden.discard(STOP)
+    assert run(deps, clock, "flat_check", DAY, 16, 10, sec=30)["status"] == "exposure"
+    assert broker.positions["SPY"] == 0
 
 
 def test_exit_does_not_sell_while_stop_cancel_is_unconfirmed():

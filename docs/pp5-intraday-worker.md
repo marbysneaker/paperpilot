@@ -45,11 +45,12 @@ duplicate or overlapping runs can't double an order.
 
 - **Entry intent first.** The entry's state, its client ID and planned size are saved *before* the order is submitted.
   If the submit call errors or times out, later runs look the ID up. A visible order is handled normally: protected if filled.
-  If it is invisible and there is no position, it stays "unknown": one alert, no other entry, and it is never recorded as flat
-  until the flat check confirms nothing is held. If it is invisible but a position exists, the position is closed, up to the planned size,
-  rather than left without a stop.
+  An **invisible** entry stays "unknown": no other entry, never recorded as flat, and **its shares are never sold**, because
+  any shares in the symbol could come from other activity. The worker alerts instead, with the held quantity, and the
+  flat check records `entry_unknown_position` (alert plus `FlatCheckExposure`) or `entry_not_placed`.
 - **Confirmed cancels only.** Exits and the flat check send a sell only after the entry and stop orders are re-read in
-  a terminal state (cancelled, filled, expired, rejected). A cancel acknowledgement isn't enough. If cancellation can't be
+  a terminal state (cancelled, filled, expired, rejected). A cancel acknowledgement isn't enough, and a recorded order
+  that Alpaca doesn't show counts as **possibly still working**: it is never assumed cancelled or resubmitted. If cancellation can't be
   confirmed, the run sells nothing, alerts, and records `exit_pending`; the next monitor, exit or flat check retries.
   The stop after a partial fill is likewise sized only once the entry is terminal.
 
