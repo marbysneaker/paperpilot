@@ -184,11 +184,12 @@ def test_rerun_does_not_duplicate(tmp_path):
 
 # --------------------------------------------------------------------------- kill switch
 
-@pytest.mark.parametrize("ssm", [FakeSSM("on"), FakeSSM("ON "), FakeSSM(""), FakeSSM(fail=True)])
-def test_kill_switch_blocks_and_fails_closed(tmp_path, ssm):
+@pytest.mark.parametrize("ssm, status", [(FakeSSM("on"), "blocked"), (FakeSSM("ON "), "blocked"),
+                                         (FakeSSM(""), "blocked"), (FakeSSM(fail=True), "kill_switch_unreadable")])
+def test_kill_switch_blocks_and_fails_closed(tmp_path, ssm, status):
     deps, alpaca = make(tmp_path, FRI, ssm=ssm)
     out = lam.handler({}, None, deps)
-    assert out["status"] == "blocked" and alpaca.submitted == []
+    assert out["status"] == status and alpaca.submitted == []
     assert "needs attention" in deps.sns.messages[0]["message"]
     assert "RunProblem" in deps.cloudwatch.metrics
 
@@ -434,3 +435,79 @@ def test_unknown_mode_rejected(tmp_path):
     deps, _ = make(tmp_path, FRI)
     with pytest.raises(lam.ConfigError):
         lam.handler({"mode": "live"}, None, deps)
+
+
+
+# --------------------------------------------------------------------------- review fixes 2 (PR #3)
+
+def test_unreadable_kill_switch_alerts_and_does_not_finish_week(tmp_path):
+    table = FakeTable()
+    out, deps, alpaca = run_at(tmp_path, FRI, table, ssm=FakeSSM(fail=True))
+    assert out["status"] == "kill_switch_unreadable" and alpaca.submitted == []
+    assert lam.week_done(table, date(2026, 12, 18)) is None
+    assert "RunProblem" in deps.cloudwatch.metrics
+    assert "needs attention" in deps.sns.messages[0]["message"]
+    assert "kill_switch_unreadable" in table.events()
+    # pre-open check still flags the week
+    assert check_at(tmp_path, MON_8AM, table)[0]["status"] == "missing"
+
+
+def test_weekend_retry_after_unreadable_kill_switch_needs_fresh_off(tmp_path):
+    table = FakeTable()
+    run_at(tmp_path, FRI, table, ssm=FakeSSM(fail=True))
+    sat = datetime(2026, 12, 19, 10, 15, tzinfo=NY)
+    # still unreadable on Saturday: still no order, still not done
+    out, _, alpaca = run_at(tmp_path, sat, table, ssm=FakeSSM(fail=True), data_end=date(2026, 12, 18))
+    assert out["status"] == "kill_switch_unreadable" and alpaca.submitted == []
+    # Sunday: a fresh read says "off" and every other check passes -> order once
+    sun = datetime(2026, 12, 20, 10, 15, tzinfo=NY)
+    out, _, alpaca = run_at(tmp_path, sun, table, ssm=FakeSSM("off"), data_end=date(2026, 12, 18))
+    assert out["status"] == "submitted" and len(alpaca.submitted) == 1
+    assert lam.week_done(table, date(2026, 12, 18))["status"] == "submitted"
+
+
+def test_kill_switch_confirmed_on_still_finishes_week(tmp_path):
+    table = FakeTable()
+    out, deps, _ = run_at(tmp_path, FRI, table, ssm=FakeSSM("on"))
+    assert out["status"] == "blocked"
+    assert lam.week_done(table, date(2026, 12, 18))["status"] == "blocked"
+
+
+def test_read_fails_then_value_read_on_is_deliberate_block(tmp_path):
+    class Flaky(FakeSSM):
+        def get_parameter(self, Name):
+            self.reads += 1
+            if self.reads == 1:
+                raise RuntimeError("throttled")
+            return {"Parameter": {"Name": Name, "Value": "on"}}
+
+    ks = lam.SsmKillSwitch(Flaky(), "/k")
+    assert ks() and ks.last_read_failed
+    assert ks() and not ks.last_read_failed
+
+
+@pytest.mark.parametrize("status", ["rejected", "canceled", "expired"])
+def test_failed_weekly_order_needs_attention_and_is_not_replaced(tmp_path, status):
+    cid = "paperpilot-SPY-2026-12-18-buy"
+    alpaca = FakeAlpaca(cash=100_000.0, existing={cid: {"id": "o1", "status": status}})
+    table = FakeTable()
+    out, deps, _ = run_at(tmp_path, FRI, table, alpaca=alpaca)
+    assert out["status"] == "refused" and alpaca.submitted == []
+    assert lam.week_done(table, date(2026, 12, 18)) is None
+    assert f"was {status}" in deps.sns.messages[0]["message"]
+    assert "needs attention" in deps.sns.messages[0]["message"]
+    assert "RunProblem" in deps.cloudwatch.metrics
+    # a weekend retry still does not place a replacement
+    out, _, _ = run_at(tmp_path, datetime(2026, 12, 19, 10, 15, tzinfo=NY), table, alpaca=alpaca,
+                       data_end=date(2026, 12, 18))
+    assert out["status"] == "refused" and alpaca.submitted == []
+
+
+@pytest.mark.parametrize("status", ["new", "accepted", "filled", "partially_filled"])
+def test_live_or_filled_weekly_order_is_done(tmp_path, status):
+    cid = "paperpilot-SPY-2026-12-18-buy"
+    alpaca = FakeAlpaca(cash=100_000.0, existing={cid: {"id": "o1", "status": status}})
+    table = FakeTable()
+    out, _, _ = run_at(tmp_path, FRI, table, alpaca=alpaca)
+    assert out["status"] == "no_order" and alpaca.submitted == []
+    assert lam.week_done(table, date(2026, 12, 18))["status"] == "no_order"

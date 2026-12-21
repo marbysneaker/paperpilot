@@ -524,3 +524,12 @@ def test_submits_when_nothing_changes_during_final_read(tmp_path):
 
     code, _ = _run_with(tmp_path, fake, ask, lambda: SAT_NOON)
     assert code == 0 and len(fake.submitted) == 1
+
+
+
+@pytest.mark.parametrize("status", ["rejected", "canceled", "expired"])
+def test_cli_refuses_to_replace_failed_weekly_order(tmp_path, status):
+    fake = FakeAlpaca(existing={"paperpilot-SPY-2026-12-18-buy": {"status": status}})
+    code, out, asked = run(tmp_path, fake)
+    assert code == paper.EXIT_REFUSED and asked == [] and fake.submitted == []
+    assert f"was {status}" in out and "not placing a replacement" in out

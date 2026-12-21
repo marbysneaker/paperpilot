@@ -53,6 +53,8 @@ from paperpilot.data import DataError, load_csv
 METRIC_NAMESPACE = "PaperPilot"
 DATA_SOURCE = "yahoo"  # the only source the automatic run trusts (same as the backtest)
 # Weekly outcomes that count as "this week's signal run is done" (no retry needed).
+# "blocked" means a kill switch value of something other than "off" was actually
+# read; an unreadable kill switch becomes "kill_switch_unreadable" (not done).
 DONE_STATUSES = {"submitted", "no_order", "blocked"}
 PLACEHOLDER = "REPLACE_ME"
 KILL_OFF_VALUE = "off"
@@ -69,16 +71,21 @@ class SsmKillSwitch:
 
     Only the exact value ``off`` lets orders through. Any other value, a
     missing parameter or a read error blocks submission (fails closed).
+    ``last_read_failed`` tells a deliberate stop (a value was read) apart from
+    a failed read, which is a problem to alert on and retry later.
     """
 
     def __init__(self, ssm, name: str):
         self.ssm, self.name = ssm, name
+        self.last_read_failed = False
 
     def __call__(self) -> str | None:
         try:
             value = self.ssm.get_parameter(Name=self.name)["Parameter"]["Value"]
         except Exception as exc:  # noqa: BLE001 - any failure must block
+            self.last_read_failed = True
             return f"kill switch {self.name} unreadable ({type(exc).__name__}); failing closed"
+        self.last_read_failed = False
         if value.strip().lower() == KILL_OFF_VALUE:
             return None
         return f"kill switch {self.name} is {value.strip()!r} (set it to 'off' to allow orders)"
@@ -224,6 +231,7 @@ def run_weekly(deps: Deps) -> dict:
     log = DynamoLog(deps.table, run_id, deps.clock)
     lines: list[str] = []
     say = lines.append
+    kill: SsmKillSwitch | None = None
 
     require_real_new_york_tz()
     inside, last, nxt = in_signal_window(now)
@@ -269,6 +277,11 @@ def run_weekly(deps: Deps) -> dict:
                 approval_mode="auto",
             )
 
+    if outcome.status == "blocked" and kill is not None and kill.last_read_failed:
+        # Failed closed on an unreadable kill switch: alert, and let a later
+        # retry proceed if a fresh read (and every other check) passes.
+        log.write("kill_switch_unreadable", reason=outcome.message)
+        outcome.status = "kill_switch_unreadable"
     ok = outcome.status in {"submitted", "no_order"}
     if outcome.status in DONE_STATUSES:
         log.mark_week_done(last, outcome.status)

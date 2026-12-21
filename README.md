@@ -145,7 +145,13 @@ python -m paperpilot.paper --dry-run    # show the proposal only
 - **Kill switch:** the SSM parameter `/paperpilot/kill-switch`. Only `off` allows
   orders; any other value, or a read error, blocks them. It is checked before
   approval, after revalidation and immediately before submission. **It is
-  deployed as `on`**, so nothing trades until you switch it off.
+  deployed as `on`**, so nothing trades until you switch it off. A deliberate
+  stop (a value other than `off` was read) ends the week quietly. A failed read
+  also blocks the order, but alerts you and leaves the week open, so a later
+  retry can proceed once a fresh read says `off`.
+- **Failed weekly order:** if this week's order (same client order ID) was
+  rejected, canceled or expired, the run alerts you and never places a
+  replacement automatically. The CLI refuses the same way.
 - **Keys** live in Secrets Manager (`paperpilot/alpaca-paper`). They are deployed
   as placeholders and read at runtime. The Lambda refuses to trade until you
   replace them.

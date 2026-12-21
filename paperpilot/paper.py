@@ -64,6 +64,8 @@ CASH_BUFFER = 0.005  # keep 0.5% of cash unspent so a market buy is not rejected
 MIN_NOTIONAL = 1.00  # Alpaca's minimum notional for fractional orders
 DEFAULT_BUDGET = 500.00  # pilot budget: the most any buy may spend
 MAX_APPROVAL_ROUNDS = 3
+# Alpaca order states meaning the week's order will not (fully) execute.
+FAILED_ORDER_STATUSES = {"rejected", "canceled", "cancelled", "expired", "suspended", "stopped"}
 KILL_ENV = "PAPERPILOT_KILL_SWITCH"
 
 EXIT_OK, EXIT_CONFIG, EXIT_STALE, EXIT_BLOCKED, EXIT_REFUSED = 0, 2, 3, 4, 5
@@ -168,7 +170,15 @@ def plan_order(signal: WeeklySignal, account: dict, positions: list[dict],
     check_paper_account(account)
     cid = client_order_id(signal)
     if existing is not None:
-        return OrderPlan("none", f"order {cid} already exists (status {existing.get('status')}); not resubmitting")
+        status = str(existing.get("status", "")).lower()
+        if status in FAILED_ORDER_STATUSES:
+            # This week's order did not go through. Never place a replacement
+            # automatically: a person has to look at why.
+            raise RefusedError(
+                f"this week's order {cid} was {status}; not placing a replacement automatically "
+                "(check the Alpaca paper dashboard)"
+            )
+        return OrderPlan("none", f"order {cid} already exists (status {status}); not resubmitting")
     if open_orders:
         syms = sorted({o.get("symbol", "?") for o in open_orders})
         raise RefusedError(f"open orders exist for {', '.join(syms)}; resolve them before a new order")
