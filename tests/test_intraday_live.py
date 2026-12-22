@@ -942,3 +942,68 @@ def test_lost_exit_not_resent_unchanged_when_position_was_partly_closed():
     assert res["status"] == "stale_exit" and res["qty"] == pytest.approx(held / 2)
     assert EXIT not in broker.orders and FLAT not in broker.orders
     assert "NOT resending a stale sale" in "\n".join(alerts[-1][1]) and "FlatCheckExposure" in metrics
+
+
+# --------------------------------------------------------------------------- 35e6353 review: stop by ID, unconfirmed ownership
+
+def _missed_exit_day():
+    deps, clock, broker, *_ , store, alerts, metrics = make(bars_after=breakout(at_minute=0))
+    run(deps, clock, "scan", DAY, 9, 45)
+    run(deps, clock, "monitor", DAY, 9, 46)      # in position, stop working; the 15:55 exit never runs
+    return deps, clock, broker, store, alerts, metrics
+
+
+def test_working_stop_missing_from_open_orders_is_cancelled_by_id_before_flatten():
+    deps, clock, broker, store, alerts, metrics = _missed_exit_day()
+    broker.unlisted.add(STOP)                    # visible by ID, missing from the list
+    res = run(deps, clock, "flat_check", DAY, 16, 10)
+    assert res["status"] == "exposure"
+    assert broker.orders[STOP]["status"] == "canceled" and STOP in broker.cancelled
+    ids = [o["client_order_id"] for o in broker.submitted]
+    assert ids == [ENTRY, STOP, FLAT]            # the sale went out only after the stop was cancelled
+    assert STOP in "\n".join(alerts[-1][1])
+
+
+def test_working_stop_missing_from_list_with_unconfirmed_cancel_blocks_any_sale():
+    deps, clock, broker, store, alerts, metrics = _missed_exit_day()
+    broker.unlisted.add(STOP)
+    broker.sticky_cancel.add(STOP)
+    res = run(deps, clock, "flat_check", DAY, 16, 10)
+    assert res["status"] == "cancel_pending" and FLAT not in broker.orders
+    assert "pending_cancel" in "\n".join(alerts[-1][1]) and "FlatCheckExposure" in metrics
+
+
+def _hide_entry_inside_strategy_qty(monkeypatch, broker):
+    original = live.Run.strategy_qty
+
+    def flaky(self):
+        broker.hidden.add(ENTRY)                 # the later lookup comes back missing
+        try:
+            return original(self)
+        finally:
+            broker.hidden.discard(ENTRY)
+    monkeypatch.setattr(live.Run, "strategy_qty", flaky)
+
+
+def test_lost_exit_not_resent_when_ownership_lookup_fails(monkeypatch):
+    deps, clock, broker, store, alerts, metrics, held = _exit_send_never_arrives()
+    _hide_entry_inside_strategy_qty(monkeypatch, broker)
+    res = run(deps, clock, "flat_check", DAY, 16, 10)
+    assert res["status"] == "unconfirmed_ownership"
+    assert EXIT not in broker.orders and FLAT not in broker.orders and broker.duplicates == []
+    assert "can't be confirmed" in "\n".join(alerts[-1][1]) and "FlatCheckExposure" in metrics
+
+
+def test_flatten_not_sent_when_ownership_lookup_fails(monkeypatch):
+    deps, clock, broker, store, alerts, metrics = _missed_exit_day()
+    _hide_entry_inside_strategy_qty(monkeypatch, broker)
+    res = run(deps, clock, "flat_check", DAY, 16, 10)
+    assert res["status"] == "unconfirmed_ownership" and FLAT not in broker.orders
+
+
+def test_exit_does_not_sell_when_ownership_lookup_fails(monkeypatch):
+    deps, clock, broker, store, alerts, metrics = _missed_exit_day()
+    _hide_entry_inside_strategy_qty(monkeypatch, broker)
+    res = run(deps, clock, "exit", DAY, 15, 55)
+    assert res["status"] == "unconfirmed_ownership" and EXIT not in broker.orders
+    assert store.states[DAY]["exit_pending"]

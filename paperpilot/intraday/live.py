@@ -566,6 +566,11 @@ def _exit_now(run: Run, why: str) -> dict:
         return {"status": "cancel_pending"}
     _record_fill(run, entry)
     qty, certain = run.strategy_qty()
+    if not certain:
+        run.save(exit_pending=why)
+        run.problem(f"the strategy's own {sym} shares can't be confirmed (entry lookup failed); NOT selling. "
+                    "The next monitor/exit run and the flat check retry.")
+        return {"status": "unconfirmed_ownership"}
     if qty <= 0:
         if stop is not None and _status(stop) == "filled":
             return _finish_stopped(run, stop)
@@ -789,14 +794,27 @@ def do_flat_check(run: Run) -> dict:
         cid = str(o.get("client_order_id") or "")
         # Cancel working strategy orders (stop, entry), never the strategy's own sale (exit, flatten).
         if cid.startswith(prefix) and not cid.endswith(("-flatten", "-exit")) and _status(o) in OPEN_STATUSES:
-            ok, _ = run.cancel_confirmed(cid)
-            (cancelled if ok else unconfirmed).append(cid)
+            ok, latest = run.cancel_confirmed(cid)
+            if ok:
+                cancelled.append(cid)
+            else:
+                unconfirmed.append(f"{cid} ({'not visible' if latest is None else _status(latest)})")
+    # The open-orders list can omit a working order: look the saved stop and entry up
+    # by their IDs too, cancel them if still working, and confirm. A recorded order
+    # Alpaca doesn't show may still be working: never sell over it.
+    if not unconfirmed:
+        for leg in ("stop", "entry"):
+            cid = s.get(f"{leg}_cid")
+            if not cid or cid in cancelled or any(u.startswith(cid) for u in unconfirmed):
+                continue
+            before = run.order_by_cid(cid)
+            ok, o = run.cancel_confirmed(cid)
+            if not ok:
+                unconfirmed.append(f"{cid} ({'not visible' if o is None else _status(o)})")
+            elif before is not None and _status(before) in OPEN_STATUSES:
+                cancelled.append(cid)   # working but missing from the open-orders list
     if cancelled:
         run.problem(f"flat check cancelled {len(cancelled)} open strategy order(s): {', '.join(cancelled)}")
-    # A recorded stop that Alpaca doesn't show may still be working: never sell over it.
-    stop_cid = s.get("stop_cid")
-    if stop_cid and s.get("phase") in ("in_position", "entry_submitted") and run.order_by_cid(stop_cid) is None:
-        unconfirmed.append(f"{stop_cid} (not visible)")
     if unconfirmed:
         run.deps.metric("FlatCheckExposure")
         run.problem(f"could not confirm that {', '.join(unconfirmed)} is no longer working; NOT sending a sale "
@@ -810,7 +828,13 @@ def do_flat_check(run: Run) -> dict:
         if exit_order is None and s.get("phase") == "exiting":
             # Lost 15:55 send (the stop is already cancelled). Recheck what the strategy
             # still holds before resending the identical order by its saved ID.
-            remaining, _ = run.strategy_qty()
+            remaining, certain = run.strategy_qty()
+            if not certain:
+                run.deps.metric("FlatCheckExposure")
+                run.problem(f"exit {exit_cid} is not visible and the strategy's own {sym} shares can't be confirmed "
+                            "(entry lookup failed); NOT resending or sending any sale. A later flat-check delivery "
+                            "retries; check the Alpaca paper dashboard.")
+                return {"status": "unconfirmed_ownership"}
             saved_qty = float((s.get("exit_order") or {}).get("qty") or 0)
             if remaining <= 0:
                 run.save(phase="done", outcome="flat")
@@ -854,7 +878,12 @@ def do_flat_check(run: Run) -> dict:
         return {"status": "flatten_submitted", "order_status": res.get("status")}
     if s.get("entry_cid"):
         _record_fill(run, run.order_by_cid(s["entry_cid"]))
-    exposure, _certain = run.strategy_qty()
+    exposure, certain = run.strategy_qty()
+    if not certain:
+        run.deps.metric("FlatCheckExposure")
+        run.problem(f"the strategy's own {sym} shares can't be confirmed (entry lookup failed); NOT sending any "
+                    "sale. A later flat-check delivery retries; check the Alpaca paper dashboard.")
+        return {"status": "unconfirmed_ownership"}
     if exposure > 0:
         cid = client_id(run.day, sym, "flatten")
         res = run.submit_recorded("flatten", {"symbol": sym, "side": "sell", "type": "market",

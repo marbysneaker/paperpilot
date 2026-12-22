@@ -62,6 +62,11 @@ duplicate or overlapping runs can't double an order.
     send another, and it alerts. Otherwise it resends the identical order by its saved ID, which Alpaca rejects if it's a duplicate, so it can't double up.
   - **If the resend can't be confirmed,** the run sells nothing and alerts, and a later flat-check delivery retries.
   - **A queued after-hours sale *may* fill at the next open.** A repeated flat check after `left_overnight` does nothing.
+- **Before any sale at the flat check,** the saved stop and entry are also looked up **by their IDs**, because the
+  open-orders list can omit a working order. If either is still working, it is cancelled and the cancel is confirmed. If its state can't be
+  confirmed, the run alerts and sells nothing.
+- **Ownership must be confirmed before any sale.** If the strategy's own shares can't be confirmed, for example because the entry lookup
+  fails, the exit, the flat-check resend and the flatten all send nothing and alert (`unconfirmed_ownership`). A later run retries.
 - **Invisible entry at the flat check:** sells nothing and cancels nothing, so a recorded stop is left in place. It alerts
   with the held quantity.
 - **Confirmed cancels only.** Exits and the flat check send a sell only after the entry and stop orders are re-read in
