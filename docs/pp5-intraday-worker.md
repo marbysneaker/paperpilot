@@ -113,3 +113,8 @@ The worker and the backtest share the signal function, but not the data feed or 
   at Alpaca, the worker can't tell those shares from shares bought elsewhere. It places no stop, sells nothing, and
   the shares are held overnight with alerts (`WorkerProblem`, `FlatCheckExposure`) until closed by hand in the
   Alpaca paper dashboard. The worker never sells shares it can't prove it bought.
+
+The worker rechecks the entry kill switch and the scheduled entry minute immediately
+before a new buy submission. A delayed invocation skips the buy rather than chasing
+the signal. This check does not block protective orders or cancel a buy already
+accepted by Alpaca.

@@ -789,3 +789,40 @@ def test_flat_check_with_invisible_entry_leaves_the_stop_in_place():
     assert broker.cancelled == [] and broker.orders[STOP]["status"] == "new"   # stop untouched
     assert broker.positions["SPY"] == pytest.approx(held) and FLAT not in broker.orders
     assert "FlatCheckExposure" in metrics and "left in place" in "\n".join(alerts[-1][1])
+
+
+@pytest.mark.parametrize("guard_change", ["switch", "elapsed", "switch_read_elapsed"])
+def test_entry_permission_is_rechecked_after_the_last_broker_read(monkeypatch, guard_change):
+    from dataclasses import replace
+
+    deps, clock, broker, _, store, _, _ = make(bars_after=breakout(at_minute=0))
+    original_lookup = broker.get_order_by_client_id
+    late_lookup = False
+
+    def lookup(cid):
+        nonlocal late_lookup
+        result = original_lookup(cid)
+        if cid.endswith("-entry") and not late_lookup:
+            late_lookup = True
+            if guard_change == "elapsed":
+                clock.sleep(58)
+        return result
+
+    def switch():
+        if late_lookup and guard_change == "switch":
+            return "operator turned the switch on"
+        if late_lookup and guard_change == "switch_read_elapsed":
+            clock.sleep(58)
+        return None
+
+    deps = replace(deps, kill_switch=switch)
+    monkeypatch.setattr(broker, "get_order_by_client_id", lookup)
+    run(deps, clock, "scan", DAY, 9, 45)
+    result = run(deps, clock, "monitor", DAY, 9, 46)
+    assert late_lookup
+    assert not broker.submitted
+    assert result["status"] == "blocked_before_submit"
+    assert store.states[DAY]["phase"] == "done"
+    assert store.states[DAY]["entry_cid"] is None
+    assert run(deps, clock, "flat_check", DAY, 16, 10)["status"] == "flat"
+    assert not broker.submitted
