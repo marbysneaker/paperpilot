@@ -53,6 +53,26 @@ duplicate or overlapping runs can't double an order.
   yet, they resend the identical order, which is safe because Alpaca rejects a second order with the same client ID. While it's still
   unknown it counts as possibly working, so nothing is sold over it. A repeated flat check reconciles its recorded sale
   and never adds another.
+- **Lost exit send:** if the 15:55 exit sale never reached Alpaca, the stop has already been cancelled. At the flat check:
+  - **The exit is looked up by its ID**, not just in the open-orders list, which can omit it. If it's working, it **is** the
+    overnight sale, so no other sale is sent and the run records `left_overnight` with an alert. The flat check never cancels
+    the strategy's own exit or flatten.
+  - **If the exit isn't visible, the worker rechecks what the strategy still holds first.** If nothing is held, for example because it was closed by hand,
+    it sends nothing and records the day as flat. If fewer shares are held than the saved order sells, it does **not** resend the stale order or
+    send another, and it alerts. Otherwise it resends the identical order by its saved ID, which Alpaca rejects if it's a duplicate, so it can't double up.
+  - **If the resend can't be confirmed,** the run sells nothing and alerts, and a later flat-check delivery retries.
+  - **A queued after-hours sale *may* fill at the next open.** A repeated flat check after `left_overnight` does nothing.
+- **Before any sale at the flat check,** the saved stop and entry are also looked up **by their IDs**, because the
+  open-orders list can omit a working order. If either is still working, it is cancelled and the cancel is confirmed. If its state can't be
+  confirmed, the run alerts and sells nothing.
+- **Ownership is confirmed before anything is cancelled.** The exit and the flat check first confirm the strategy's own
+  shares (`ownership_snapshot`). If they can't be confirmed, nothing is cancelled, so a working stop keeps protecting the position,
+  nothing is sold, and the run alerts (`unconfirmed_ownership`). Once confirmed, the cancels run. If a later lookup in the same run
+  fails, the confirmed snapshot is used, less any stop fill seen while cancelling, so a confirmed position is never left with
+  neither a stop nor a sale.
+- **Every sale retry rechecks first.** Before a recorded exit or flatten that Alpaca doesn't show is resent, the strategy's remaining
+  shares are worked out again. If nothing is left, it sends nothing and records flat. If fewer are left than the saved order, it sends nothing and alerts.
+  Alerts about a queued sale say to cancel it and confirm the cancel before closing the position by hand.
 - **Invisible entry at the flat check:** sells nothing and cancels nothing, so a recorded stop is left in place. It alerts
   with the held quantity.
 - **Confirmed cancels only.** Exits and the flat check send a sell only after the entry and stop orders are re-read in

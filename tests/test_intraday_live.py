@@ -103,6 +103,9 @@ class FakeBroker:
         self.hidden: set[str] = set()        # client IDs whose lookups 404 (not visible)
         self.sticky_cancel: set[str] = set() # cancel acknowledged, status never turns terminal
         self.lose_reply: set[str] = set()    # accept these client IDs, then the call errors
+        self.drop_send: set[str] = set()     # these client IDs never reach the broker (call errors)
+        self.market_closed = False           # market orders queue ("accepted") instead of filling
+        self.unlisted: set[str] = set()      # visible by ID but missing from the open-orders list
         self.duplicates: list[str] = []
 
     # account / assets / calendar
@@ -134,13 +137,14 @@ class FakeBroker:
         return dict(o) if o else None
 
     def list_open_orders(self):
-        return [dict(o) for o in self.orders.values() if o["status"] in live.OPEN_STATUSES]
+        return [dict(o) for o in self.orders.values()
+                if o["status"] in live.OPEN_STATUSES and o["client_order_id"] not in self.unlisted]
 
     def submit_order(self, order):
         if order["client_order_id"] in self.orders:   # like Alpaca: client IDs are unique (HTTP 422)
             self.duplicates.append(order["client_order_id"])
             raise AlpacaError("POST /v2/orders failed: HTTP 422 (client_order_id must be unique)")
-        if self.raise_before_submit:
+        if self.raise_before_submit or order["client_order_id"] in self.drop_send:
             raise AlpacaError("POST /v2/orders failed: timed out")
         self.submitted.append(order)
         o = dict(order, id=f"id-{len(self.orders)}", status="new", filled_qty="0", filled_avg_price=None)
@@ -153,7 +157,10 @@ class FakeBroker:
             elif fill:
                 self._fill(o, fill, float(order["limit_price"]))
         elif order["type"] == "market":
-            self._fill(o, qty, self.data.minute[sym][-1].close)
+            if self.market_closed:
+                o["status"] = "accepted"
+            else:
+                self._fill(o, qty, self.data.minute[sym][-1].close)
         elif order["type"] == "stop":
             o["status"] = self.stop_status
         if self.raise_after_submit or order["client_order_id"] in self.lose_reply:
@@ -758,9 +765,23 @@ def test_invisible_exit_blocks_the_flat_check_sale():
     run(deps, clock, "monitor", DAY, 9, 46)
     broker.lose_reply.add(EXIT)
     run(deps, clock, "exit", DAY, 15, 55)
+    broker.hidden.add(EXIT)          # it filled, but lookups can't see it
+    res = run(deps, clock, "flat_check", DAY, 16, 10)
+    assert res["status"] == "flat" and broker.positions["SPY"] == 0
+    assert FLAT not in broker.orders and broker.duplicates == []
+
+
+def test_invisible_working_exit_blocks_any_other_sale():
+    deps, clock, broker, *_ , store, alerts, metrics = make(bars_after=breakout(at_minute=0))
+    run(deps, clock, "scan", DAY, 9, 45)
+    run(deps, clock, "monitor", DAY, 9, 46)
+    broker.market_closed = True      # the exit stays working (accepted)
+    broker.lose_reply.add(EXIT)
+    run(deps, clock, "exit", DAY, 15, 55)
     broker.hidden.add(EXIT)
     res = run(deps, clock, "flat_check", DAY, 16, 10)
     assert res["status"] == "cancel_pending" and FLAT not in broker.orders
+    assert broker.duplicates == [EXIT]   # the resend was refused by Alpaca, never doubled
     assert "not visible" in "\n".join(alerts[-1][1])
 
 
@@ -826,3 +847,247 @@ def test_entry_permission_is_rechecked_after_the_last_broker_read(monkeypatch, g
     assert store.states[DAY]["entry_cid"] is None
     assert run(deps, clock, "flat_check", DAY, 16, 10)["status"] == "flat"
     assert not broker.submitted
+
+
+# --------------------------------------------------------------------------- exit send lost after the stop was cancelled
+
+def _exit_send_never_arrives():
+    deps, clock, broker, *_ , store, alerts, metrics = make(bars_after=breakout(at_minute=0))
+    run(deps, clock, "scan", DAY, 9, 45)
+    run(deps, clock, "monitor", DAY, 9, 46)
+    held = broker.positions["SPY"]
+    broker.drop_send.add(EXIT)
+    assert run(deps, clock, "exit", DAY, 15, 55)["status"] == "exiting"
+    assert broker.orders[STOP]["status"] == "canceled" and EXIT not in broker.orders
+    assert store.states[DAY]["phase"] == "exiting" and store.states[DAY]["exit_cid"] == EXIT
+    broker.drop_send.clear()
+    return deps, clock, broker, store, alerts, metrics, held
+
+
+def test_flat_check_resends_a_lost_exit_by_its_id_after_hours():
+    deps, clock, broker, store, alerts, metrics, held = _exit_send_never_arrives()
+    broker.market_closed = True                 # 16:10: the resent sale queues for the next open
+    res = run(deps, clock, "flat_check", DAY, 16, 10)
+    assert res["status"] == "exit_resent" and res["qty"] == pytest.approx(held)
+    assert broker.orders[EXIT]["status"] == "accepted" and float(broker.orders[EXIT]["qty"]) == pytest.approx(held)
+    assert FLAT not in broker.orders            # never a second sale on top of the exit
+    assert store.states[DAY]["outcome"] == "left_overnight"
+    assert "FlatCheckExposure" in metrics and "never reached Alpaca" in "\n".join(alerts[-1][1])
+    # a duplicate delivery of the flat check adds nothing
+    n = len(broker.submitted)
+    run(deps, clock, "flat_check", DAY, 16, 10, sec=40)
+    assert len(broker.submitted) == n and broker.duplicates == []
+
+
+def test_flat_check_resent_exit_that_fills_leaves_the_day_flat():
+    deps, clock, broker, store, alerts, metrics, held = _exit_send_never_arrives()
+    res = run(deps, clock, "flat_check", DAY, 16, 10)
+    assert res["status"] == "flat" and broker.positions["SPY"] == 0
+    assert [o["client_order_id"] for o in broker.submitted].count(EXIT) == 1 and FLAT not in broker.orders
+
+
+def test_flat_check_alerts_if_the_lost_exit_still_cannot_be_sent():
+    deps, clock, broker, store, alerts, metrics, held = _exit_send_never_arrives()
+    broker.drop_send.add(EXIT)
+    res = run(deps, clock, "flat_check", DAY, 16, 10)
+    assert res["status"] == "cancel_pending" and FLAT not in broker.orders
+    assert "resend not confirmed" in "\n".join(alerts[-1][1]) and "FlatCheckExposure" in metrics
+
+
+
+# --------------------------------------------------------------------------- d7b0d73 review: no second sale, no stale resend
+
+def test_resent_exit_with_lost_reply_blocks_a_second_sale_even_if_unlisted():
+    deps, clock, broker, store, alerts, metrics, held = _exit_send_never_arrives()
+    broker.market_closed = True
+    broker.lose_reply.add(EXIT)          # 16:10: Alpaca accepts the resend, reply lost
+    assert run(deps, clock, "flat_check", DAY, 16, 10)["status"] == "cancel_pending"
+    assert store.states[DAY]["phase"] == "exiting" and broker.orders[EXIT]["status"] == "accepted"
+    broker.lose_reply.clear()
+    broker.unlisted.add(EXIT)            # open by ID, but missing from the open-orders list
+    res = run(deps, clock, "flat_check", DAY, 16, 10, sec=40)
+    assert res["status"] == "exit_queued"
+    assert FLAT not in broker.orders and broker.orders[EXIT]["status"] == "accepted"
+    assert [o["client_order_id"] for o in broker.submitted].count(EXIT) == 1
+
+
+def test_resent_exit_reply_lost_on_first_check_then_found_open_by_id():
+    # The first 16:10 run sees the resend error (state stays "exiting"); the next finds it open by ID.
+    deps, clock, broker, store, alerts, metrics, held = _exit_send_never_arrives()
+    broker.market_closed = True
+    broker.drop_send.add(EXIT)
+    assert run(deps, clock, "flat_check", DAY, 16, 10)["status"] == "cancel_pending"
+    broker.drop_send.clear()
+    # Alpaca took a resend from somewhere (e.g. a retry); it is open but unlisted
+    broker.submit_order(dict(store.states[DAY]["exit_order"]))
+    broker.unlisted.add(EXIT)
+    res = run(deps, clock, "flat_check", DAY, 16, 10, sec=40)
+    assert res["status"] == "exit_queued" and FLAT not in broker.orders
+    assert store.states[DAY]["outcome"] == "left_overnight"
+    assert "may fill at the next open" in "\n".join(alerts[-1][1])
+
+
+def test_lost_exit_not_resent_when_position_was_closed_by_hand():
+    deps, clock, broker, store, alerts, metrics, held = _exit_send_never_arrives()
+    broker.positions["SPY"] = 0.0        # closed manually before 16:10
+    res = run(deps, clock, "flat_check", DAY, 16, 10)
+    assert res["status"] == "flat" and EXIT not in broker.orders and FLAT not in broker.orders
+    assert store.states[DAY]["outcome"] == "flat"
+
+
+def test_lost_exit_not_resent_unchanged_when_position_was_partly_closed():
+    deps, clock, broker, store, alerts, metrics, held = _exit_send_never_arrives()
+    broker.positions["SPY"] = round(held / 2, 6)
+    res = run(deps, clock, "flat_check", DAY, 16, 10)
+    assert res["status"] == "stale_exit" and res["qty"] == pytest.approx(held / 2)
+    assert EXIT not in broker.orders and FLAT not in broker.orders
+    assert "NOT resending a stale sale" in "\n".join(alerts[-1][1]) and "FlatCheckExposure" in metrics
+
+
+# --------------------------------------------------------------------------- 35e6353 review: stop by ID, unconfirmed ownership
+
+def _missed_exit_day():
+    deps, clock, broker, *_ , store, alerts, metrics = make(bars_after=breakout(at_minute=0))
+    run(deps, clock, "scan", DAY, 9, 45)
+    run(deps, clock, "monitor", DAY, 9, 46)      # in position, stop working; the 15:55 exit never runs
+    return deps, clock, broker, store, alerts, metrics
+
+
+def test_working_stop_missing_from_open_orders_is_cancelled_by_id_before_flatten():
+    deps, clock, broker, store, alerts, metrics = _missed_exit_day()
+    broker.unlisted.add(STOP)                    # visible by ID, missing from the list
+    res = run(deps, clock, "flat_check", DAY, 16, 10)
+    assert res["status"] == "exposure"
+    assert broker.orders[STOP]["status"] == "canceled" and STOP in broker.cancelled
+    ids = [o["client_order_id"] for o in broker.submitted]
+    assert ids == [ENTRY, STOP, FLAT]            # the sale went out only after the stop was cancelled
+    assert STOP in "\n".join(alerts[-1][1])
+
+
+def test_working_stop_missing_from_list_with_unconfirmed_cancel_blocks_any_sale():
+    deps, clock, broker, store, alerts, metrics = _missed_exit_day()
+    broker.unlisted.add(STOP)
+    broker.sticky_cancel.add(STOP)
+    res = run(deps, clock, "flat_check", DAY, 16, 10)
+    assert res["status"] == "cancel_pending" and FLAT not in broker.orders
+    assert "pending_cancel" in "\n".join(alerts[-1][1]) and "FlatCheckExposure" in metrics
+
+
+def _hide_entry_inside_strategy_qty(monkeypatch, broker):
+    original = live.Run.strategy_qty
+
+    def flaky(self):
+        broker.hidden.add(ENTRY)                 # the later lookup comes back missing
+        try:
+            return original(self)
+        finally:
+            broker.hidden.discard(ENTRY)
+    monkeypatch.setattr(live.Run, "strategy_qty", flaky)
+
+
+def test_lost_exit_not_resent_when_ownership_lookup_fails(monkeypatch):
+    deps, clock, broker, store, alerts, metrics, held = _exit_send_never_arrives()
+    _hide_entry_inside_strategy_qty(monkeypatch, broker)
+    res = run(deps, clock, "flat_check", DAY, 16, 10)
+    assert res["status"] == "unconfirmed_ownership"
+    assert EXIT not in broker.orders and FLAT not in broker.orders and broker.duplicates == []
+    assert "can't be confirmed" in "\n".join(alerts[-1][1]) and "FlatCheckExposure" in metrics
+
+
+def test_flatten_not_sent_when_ownership_lookup_fails(monkeypatch):
+    deps, clock, broker, store, alerts, metrics = _missed_exit_day()
+    _hide_entry_inside_strategy_qty(monkeypatch, broker)
+    res = run(deps, clock, "flat_check", DAY, 16, 10)
+    assert res["status"] == "unconfirmed_ownership" and FLAT not in broker.orders
+
+
+def test_exit_does_not_sell_when_ownership_lookup_fails(monkeypatch):
+    deps, clock, broker, store, alerts, metrics = _missed_exit_day()
+    _hide_entry_inside_strategy_qty(monkeypatch, broker)
+    res = run(deps, clock, "exit", DAY, 15, 55)
+    assert res["status"] == "unconfirmed_ownership" and EXIT not in broker.orders
+    assert store.states[DAY]["exit_pending"]
+
+
+# --------------------------------------------------------------------------- 2bc366f review: flatten retry, stop kept until ownership confirmed
+
+def test_flatten_retry_after_hand_close_sends_nothing():
+    deps, clock, broker, store, alerts, metrics = _missed_exit_day()
+    broker.drop_send.add(FLAT)                   # 16:10 flatten never reaches Alpaca
+    assert run(deps, clock, "flat_check", DAY, 16, 10)["status"] == "flatten_unknown"
+    assert "confirm it shows as cancelled" in "\n".join(alerts[-1][1])
+    broker.drop_send.clear()
+    broker.positions["SPY"] = 0.0                # closed by hand
+    res = run(deps, clock, "flat_check", DAY, 16, 10, sec=40)   # the event is delivered again
+    assert res["status"] == "flat" and FLAT not in broker.orders
+    assert store.states[DAY]["outcome"] == "flat"
+
+
+def test_flatten_retry_after_partial_hand_close_does_not_resend_stale_quantity():
+    deps, clock, broker, store, alerts, metrics = _missed_exit_day()
+    held = broker.positions["SPY"]
+    broker.drop_send.add(FLAT)
+    run(deps, clock, "flat_check", DAY, 16, 10)
+    broker.drop_send.clear()
+    broker.positions["SPY"] = round(held / 2, 6)
+    res = run(deps, clock, "flat_check", DAY, 16, 10, sec=40)
+    assert res["status"] == "stale_flatten" and FLAT not in broker.orders
+
+
+def test_flatten_retry_with_unconfirmed_ownership_sends_nothing(monkeypatch):
+    deps, clock, broker, store, alerts, metrics = _missed_exit_day()
+    broker.drop_send.add(FLAT)
+    run(deps, clock, "flat_check", DAY, 16, 10)
+    broker.drop_send.clear()
+    _hide_entry_inside_strategy_qty(monkeypatch, broker)
+    res = run(deps, clock, "flat_check", DAY, 16, 10, sec=40)
+    assert res["status"] == "unconfirmed_ownership" and FLAT not in broker.orders
+
+
+def test_flat_check_keeps_the_working_stop_when_ownership_is_unconfirmed(monkeypatch):
+    deps, clock, broker, store, alerts, metrics = _missed_exit_day()
+    _hide_entry_inside_strategy_qty(monkeypatch, broker)
+    res = run(deps, clock, "flat_check", DAY, 16, 10)
+    assert res["status"] == "unconfirmed_ownership"
+    assert broker.orders[STOP]["status"] == "new" and broker.cancelled == []   # stop still protects
+    assert FLAT not in broker.orders and "NOT cancelling the stop" in "\n".join(alerts[-1][1])
+
+
+def test_exit_keeps_the_working_stop_when_ownership_is_unconfirmed(monkeypatch):
+    deps, clock, broker, store, alerts, metrics = _missed_exit_day()
+    _hide_entry_inside_strategy_qty(monkeypatch, broker)
+    res = run(deps, clock, "exit", DAY, 15, 55)
+    assert res["status"] == "unconfirmed_ownership"
+    assert broker.orders[STOP]["status"] == "new" and broker.cancelled == [] and EXIT not in broker.orders
+
+
+def _fail_ownership_after_first_check(monkeypatch, broker):
+    original = live.Run.strategy_qty
+    calls = {"n": 0}
+
+    def flaky(self):
+        calls["n"] += 1
+        if calls["n"] > 1:                       # confirmed before the cancel, lookup fails after it
+            broker.hidden.add(ENTRY)
+        try:
+            return original(self)
+        finally:
+            broker.hidden.discard(ENTRY)
+    monkeypatch.setattr(live.Run, "strategy_qty", flaky)
+
+
+def test_flat_check_never_leaves_neither_stop_nor_sale(monkeypatch):
+    deps, clock, broker, store, alerts, metrics = _missed_exit_day()
+    held = broker.positions["SPY"]
+    _fail_ownership_after_first_check(monkeypatch, broker)
+    res = run(deps, clock, "flat_check", DAY, 16, 10)
+    assert broker.orders[STOP]["status"] == "canceled"
+    assert res["status"] == "exposure" and float(broker.orders[FLAT]["qty"]) == pytest.approx(held)
+
+
+def test_exit_never_leaves_neither_stop_nor_sale(monkeypatch):
+    deps, clock, broker, store, alerts, metrics = _missed_exit_day()
+    _fail_ownership_after_first_check(monkeypatch, broker)
+    res = run(deps, clock, "exit", DAY, 15, 55)
+    assert broker.orders[STOP]["status"] == "canceled"
+    assert res["status"] == "exited" and broker.positions["SPY"] == 0
