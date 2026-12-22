@@ -21,6 +21,17 @@ below on 2026-12-22, before looking at any 2021–2023 data. They must not chang
 | **Costs** | Per side, 1 bp of notional plus $0.01 a share, and a second run with both doubled. |
 | **Benchmarks** | **SPY buy-and-hold** over the same sessions: buys with all cash at the first session's 09:30 open, marks at each close, and sells at the last close, with costs. **Cash**: $500, no interest. |
 
+**Reporting gaps, never filled in:**
+
+- **Buy-and-hold endpoints.** Buy-and-hold never uses a different minute in place of a missing one.
+  - If the first session's 09:30 bar or the last session's final close is missing, buy-and-hold is reported as
+    **UNAVAILABLE** with no number.
+  - If closes are missing in between, the end value is still exact, but buy-and-hold is marked **APPROXIMATE**
+    because the drawdown skips those days.
+  - The report shows how many closes are present out of how many sessions, and the first missing date.
+- **No eligible sessions.** If every session on a feed is skipped, the strategy is reported as **NOT EVALUABLE**
+  with no return, rather than +0.00%.
+
 The equity carries from session to session. In a cash account, one trade a session means yesterday's sale has
 settled by the next session's 15:30 entry.
 

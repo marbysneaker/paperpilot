@@ -215,18 +215,36 @@ def run(data: SymbolData, start: date, end: date, *, capital: float = 500.0, los
 
 def buy_and_hold(data: SymbolData, start: date, end: date, *, capital: float = 500.0,
                  costs: Costs = Costs()) -> dict:
-    days = [d for d in sessions_between(start, end) if data.days.get(d)]
-    if not days:
-        return {"end_value": capital, "net_return": 0.0, "max_drawdown": 0.0, "sessions": 0}
-    first = data.days[days[0]][0]
-    entry = first.open + costs.slippage
+    """Buy at the first calendar session's 09:30 bar open, mark at each session's final
+    minute close, sell at the last calendar session's final close. Never substitutes
+    another minute: if the 09:30 bar or the final close is missing, the result is
+    "unavailable" (no number). Missing interior closes leave the end value exact but
+    the drawdown "approximate"; both are counted."""
+    days = sessions_between(start, end)
+    closes = {d: last_close(data, d) for d in days}
+    missing = [d for d in days if closes[d] is None]
+    out = {"sessions": len(days), "closes_present": len(days) - len(missing), "missing_closes": len(missing),
+           "first_missing_close": missing[0].isoformat() if missing else None,
+           "coverage": (len(days) - len(missing)) / len(days) if days else 0.0}
+    first_bar = session_bars(data, days[0]).get(REGULAR_OPEN) if days else None
+    problems = []
+    if first_bar is None:
+        problems.append(f"no 09:30 bar on the first session {days[0] if days else start}")
+    if not days or closes[days[-1]] is None:
+        problems.append(f"no final close on the last session {days[-1] if days else end}")
+    if problems:
+        return {**out, "status": "unavailable", "reason": "; ".join(problems),
+                "end_value": None, "net_return": None, "max_drawdown": None}
+    entry = first_bar.open + costs.slippage
     shares = capital / (entry * (1 + costs.bps / 10_000.0))
     leftover = capital - shares * entry - costs.fee(shares * entry)
-    curve = [capital] + [shares * data.days[d][-1].close + leftover for d in days]
-    exit_px = data.days[days[-1]][-1].close - costs.slippage
+    curve = [capital] + [shares * closes[d] + leftover for d in days if closes[d] is not None]
+    exit_px = closes[days[-1]] - costs.slippage
     curve[-1] = shares * exit_px - costs.fee(shares * exit_px) + leftover
-    return {"end_value": curve[-1], "net_return": curve[-1] / capital - 1.0,
-            "max_drawdown": max_drawdown(curve), "sessions": len(days)}
+    return {**out, "status": "approximate" if missing else "ok",
+            "reason": (f"{len(missing)} session close(s) missing; drawdown skips those sessions"
+                       if missing else ""),
+            "end_value": curve[-1], "net_return": curve[-1] / capital - 1.0, "max_drawdown": max_drawdown(curve)}
 
 
 def read_adjustment(path: Path) -> str | None:
@@ -251,16 +269,23 @@ def report(data: SymbolData, start: date, end: date, *, capital: float, loss_lim
     for name, c in (("normal costs", base), ("double costs", base.scaled(2))):
         r = run(data, start, end, capital=capital, loss_limit=loss_limit, costs=c, label=name)
         bh = buy_and_hold(data, start, end, capital=capital, costs=c)
+        evaluable = r.sessions > 0
+        strat = {"evaluable": evaluable,
+                 "status": "ok" if evaluable else "NOT EVALUABLE: no eligible sessions (all skipped or no data)",
+                 "end_value": round(r.end_value, 2) if evaluable else None,
+                 "net_return": round(r.net_return, 6) if evaluable else None,
+                 "max_drawdown": round(r.max_drawdown, 6) if evaluable else None,
+                 "trades": len(r.trades),
+                 "win_rate": None if r.win_rate is None else round(r.win_rate, 4),
+                 "stop_outs": r.stop_outs,
+                 "worst_trade": round(min((t.pnl for t in r.trades), default=0.0), 2),
+                 "fees": round(sum(t.fees for t in r.trades), 2),
+                 "slippage": round(sum(2 * t.shares * c.slippage for t in r.trades), 2)}
         out["runs"].append({
             "costs": name, "bps_per_side": c.bps, "slippage_per_share": c.slippage,
+            "calendar_sessions": r.sessions + sum(r.skipped.values()),
             "sessions_evaluated": r.sessions, "skipped": dict(r.skipped), "signal_days": r.signal_days,
-            "strategy": {"end_value": round(r.end_value, 2), "net_return": round(r.net_return, 6),
-                         "max_drawdown": round(r.max_drawdown, 6), "trades": len(r.trades),
-                         "win_rate": None if r.win_rate is None else round(r.win_rate, 4),
-                         "stop_outs": r.stop_outs,
-                         "worst_trade": round(min((t.pnl for t in r.trades), default=0.0), 2),
-                         "fees": round(sum(t.fees for t in r.trades), 2),
-                         "slippage": round(sum(2 * t.shares * c.slippage for t in r.trades), 2)},
+            "strategy": strat,
             "spy_buy_and_hold": {k: round(v, 6) if isinstance(v, float) else v for k, v in bh.items()},
             "cash": {"end_value": capital, "net_return": 0.0, "max_drawdown": 0.0, "note": "no interest assumed"},
         })
@@ -268,7 +293,8 @@ def report(data: SymbolData, start: date, end: date, *, capital: float, loss_lim
 
 
 def format_report(rep: dict) -> str:
-    pct = lambda x: f"{x * 100:+.2f}%"
+    pct = lambda x: "n/a" if x is None else f"{x * 100:+.2f}%"
+    usd = lambda x: "n/a" if x is None else f"${x:.2f}"
     lines = []
     if rep["synthetic"]:
         lines.append("*** SYNTHETIC DATA: mechanics only, NOT market results ***")
@@ -277,18 +303,25 @@ def format_report(rep: dict) -> str:
     for run_ in rep["runs"]:
         s, b, sk = run_["strategy"], run_["spy_buy_and_hold"], run_["skipped"]
         lines += [f"== {run_['costs']} ({run_['bps_per_side']:g} bp + ${run_['slippage_per_share']:.2f}/share per side)",
-                  f"Sessions evaluated {run_['sessions_evaluated']}; skipped {sum(sk.values())} "
-                  f"(early close {sk['early_close']}, missing previous close {sk['missing_prev_close']}, "
-                  f"missing bars {sk['missing_bars']}); signal days {run_['signal_days']}",
-                  f"{'':22}{'net return':>11}{'end value':>11}{'max DD':>9}{'trades':>8}{'win %':>7}{'stops':>7}",
-                  f"{'Closing momentum':22}{pct(s['net_return']):>11}{'$' + format(s['end_value'], '.2f'):>11}"
+                  f"Calendar sessions {run_['calendar_sessions']}; evaluated {run_['sessions_evaluated']}; "
+                  f"skipped {sum(sk.values())} (early close {sk['early_close']}, missing previous close "
+                  f"{sk['missing_prev_close']}, missing bars {sk['missing_bars']}); signal days {run_['signal_days']}"]
+        if not s["evaluable"]:
+            lines.append(f"Closing momentum: {s['status']}. No return is reported; this feed can't be judged.")
+        lines += [f"{'':22}{'net return':>11}{'end value':>11}{'max DD':>9}{'trades':>8}{'win %':>7}{'stops':>7}",
+                  f"{'Closing momentum':22}{pct(s['net_return']):>11}{usd(s['end_value']):>11}"
                   f"{pct(s['max_drawdown']):>9}{s['trades']:>8}"
                   f"{'-' if s['win_rate'] is None else format(s['win_rate'] * 100, '.1f'):>7}{s['stop_outs']:>7}",
-                  f"{'SPY buy and hold':22}{pct(b['net_return']):>11}{'$' + format(b['end_value'], '.2f'):>11}"
+                  f"{'SPY buy and hold':22}{pct(b['net_return']):>11}{usd(b['end_value']):>11}"
                   f"{pct(b['max_drawdown']):>9}{'-':>8}{'-':>7}{'-':>7}",
-                  f"{'Cash (no interest)':22}{pct(0.0):>11}{'$' + format(run_['cash']['end_value'], '.2f'):>11}"
+                  f"{'Cash (no interest)':22}{pct(0.0):>11}{usd(run_['cash']['end_value']):>11}"
                   f"{pct(0.0):>9}{'-':>8}{'-':>7}{'-':>7}",
-                  f"Worst trade ${s['worst_trade']:.2f}; strategy fees ${s['fees']:.2f} + slippage ${s['slippage']:.2f}", ""]
+                  f"Buy and hold: {b['status'].upper()}"
+                  + (f" ({b['reason']})" if b['reason'] else "")
+                  + f"; closes present {b['closes_present']}/{b['sessions']} ({b['coverage'] * 100:.1f}%)"
+                  + (f", first missing {b['first_missing_close']}" if b['first_missing_close'] else ""),
+                  f"Worst trade ${s['worst_trade']:.2f}; strategy fees ${s['fees']:.2f} + slippage ${s['slippage']:.2f}",
+                  ""]
     lines.append("Simulation only: no broker, no orders.")
     return "\n".join(lines)
 

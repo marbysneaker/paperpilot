@@ -171,3 +171,52 @@ def test_module_does_not_import_the_live_worker():
     tree = ast.parse(inspect.getsource(cm))
     mods = {n.module for n in ast.walk(tree) if isinstance(n, ast.ImportFrom)}
     assert not any(m and ("live" in m or "aws" in m or "alpaca" in m) for m in mods)
+
+
+# --------------------------------------------------------------------------- 024ed21 review: reporting gaps
+
+def test_buy_and_hold_unavailable_when_first_open_bar_missing():
+    d = SymbolData("SPY", {D0: session(D0, 100.0, drop=("09:30",)), D1: session(D1, 101.0)}, synthetic=True)
+    bh = cm.buy_and_hold(d, D0, D1, costs=NOCOST)
+    assert bh["status"] == "unavailable" and bh["end_value"] is None and bh["net_return"] is None
+    assert "09:30" in bh["reason"]
+
+
+def test_buy_and_hold_unavailable_when_last_close_missing():
+    d = SymbolData("SPY", {D0: session(D0, 100.0), D1: session(D1, 101.0, drop=("15:59",))}, synthetic=True)
+    bh = cm.buy_and_hold(d, D0, D1, costs=NOCOST)
+    assert bh["status"] == "unavailable" and bh["end_value"] is None and "final close" in bh["reason"]
+    assert bh["missing_closes"] == 1 and bh["first_missing_close"] == D1.isoformat()
+
+
+def test_buy_and_hold_never_substitutes_another_minute():
+    # the old code would have used the 15:58 close (200) as the final close
+    d = SymbolData("SPY", {D0: session(D0, 100.0),
+                           D1: session(D1, 100.0, {"15:58": (100, 200, 100, 200)}, drop=("15:59",))},
+                   synthetic=True)
+    assert cm.buy_and_hold(d, D0, D1, costs=NOCOST)["end_value"] is None
+
+
+def test_buy_and_hold_approximate_with_interior_gap_and_coverage():
+    d = SymbolData("SPY", {D0: session(D0, 100.0), D1: session(D1, 120.0, drop=("15:59",)),
+                           D2: session(D2, 110.0)}, synthetic=True)
+    bh = cm.buy_and_hold(d, D0, D2, costs=NOCOST)
+    assert bh["status"] == "approximate" and bh["end_value"] == pytest.approx(550.0)
+    assert (bh["closes_present"], bh["sessions"], bh["missing_closes"]) == (2, 3, 1)
+    assert bh["coverage"] == pytest.approx(2 / 3)
+    rep = cm.report(d, D0, D2, capital=500, loss_limit=25, base=cm.Costs(), feed="synthetic", adjustment="all")
+    text = cm.format_report(rep)
+    assert "Buy and hold: APPROXIMATE" in text and "closes present 2/3" in text
+
+
+def test_zero_eligible_sessions_is_not_evaluable_not_zero_return():
+    d = SymbolData("SPY", {D1: session(D1, 100.0), D2: session(D2, 100.0, drop=("12:00",))}, synthetic=True)
+    # D1 has no previous close in the file, D2 is missing a bar: nothing is eligible
+    rep = cm.report(d, D1, D2, capital=500, loss_limit=25, base=cm.Costs(), feed="iex", adjustment="all")
+    for run_ in rep["runs"]:
+        s = run_["strategy"]
+        assert s["evaluable"] is False and s["net_return"] is None and s["end_value"] is None
+        assert run_["sessions_evaluated"] == 0 and run_["calendar_sessions"] == 2
+    text = cm.format_report(rep)
+    assert "NOT EVALUABLE" in text and "+0.00%" not in text.split("Cash")[0].split("Closing momentum")[-1]
+    assert "can't be judged" in text
