@@ -103,6 +103,10 @@ class EventRejected(ValueError):
     """The event is malformed, for another workflow, stale, or at the wrong time for its mode."""
 
 
+class EntrySubmitBlocked(RuntimeError):
+    """The final safety check declined a buy before sending it to the broker."""
+
+
 @dataclass(frozen=True)
 class WorkerConfig:
     budget: float = 500.0
@@ -246,10 +250,12 @@ class Run:
     def order_by_cid(self, cid: str) -> dict | None:
         return self.deps.broker.get_order_by_client_id(cid)
 
-    def submit_once(self, order: dict) -> dict:
+    def submit_once(self, order: dict, *, before_submit: Callable[[], None] | None = None) -> dict:
         existing = self.order_by_cid(order["client_order_id"])
         if existing is not None:
-            return existing
+            return existing  # Reconcile an existing order without sending another.
+        if before_submit is not None:
+            before_submit()
         result = self.deps.broker.submit_order(order)
         self.log("order_submitted", client_order_id=order["client_order_id"], order=order,
                  order_id=result.get("id"), status=result.get("status"))
@@ -481,8 +487,23 @@ def _enter(run: Run, signal_bar: MinuteBar) -> dict:
     run.note(f"ENTRY {sym}: buy {qty:g} sh, limit {limit:.2f} (signal {signal_bar.ts:%H:%M} close "
              f"{signal_bar.close:.2f} > OR high {s['or_high']:.2f}); stop {s['or_low']:.2f}; "
              f"max planned loss ${cfg.loss_limit:g}")
+    def recheck_entry_gate() -> None:
+        # Run after the broker's client-ID lookup, immediately before sending.
+        reason = run.deps.kill_switch()
+        if reason:
+            raise EntrySubmitBlocked(f"kill switch: {reason}")
+        now = run.deps.clock()
+        if not run.minute <= now < run.minute + timedelta(minutes=1):
+            raise EntrySubmitBlocked(f"entry minute {run.minute:%H:%M} New York already passed or has not started")
+
     try:
-        res = run.submit_once(order)
+        res = run.submit_once(order, before_submit=recheck_entry_gate)
+    except EntrySubmitBlocked as exc:
+        # No POST was attempted, unlike a broker error with unknown outcome.
+        run.save(phase="done", outcome="entry_not_sent", unsent_entry_cid=cid,
+                 entry_cid=None, entry_submitted_at=None, block_reason=str(exc))
+        run.problem(f"entry for {sym} not sent: {exc}")
+        return {"status": "blocked_before_submit", "reason": str(exc)}
     except AlpacaError as exc:
         run.problem(f"entry submit for {sym} failed with an error ({exc}); Alpaca may still have accepted "
                     f"it. Reconciling {cid} every minute; exits and the flat check treat it as possibly filled.")
