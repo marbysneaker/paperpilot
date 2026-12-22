@@ -78,13 +78,13 @@ def iso(t):
     return t.isoformat(timespec="seconds").replace("+00:00", "Z")
 
 
-def download_symbol(creds, symbol, sessions, feed, path, request=get_json, *, strict=False):
-    if not SYMBOL.fullmatch(symbol) or feed not in {"sip", "iex"}:
-        raise DownloadError("invalid symbol or feed")
+def download_symbol(creds, symbol, sessions, feed, path, request=get_json, *, strict=False, adjustment="split"):
+    if not SYMBOL.fullmatch(symbol) or feed not in {"sip", "iex"} or adjustment not in {"split", "all"}:
+        raise DownloadError("invalid symbol, feed or adjustment")
     tz = ZoneInfo("America/New_York")
     start = min(s[0] for s in sessions.values())
     end = max(s[1] for s in sessions.values()) - timedelta(minutes=1)
-    query = {"symbols": symbol, "timeframe": "1Min", "adjustment": "split",
+    query = {"symbols": symbol, "timeframe": "1Min", "adjustment": adjustment,
              "feed": feed, "start": iso(start), "end": iso(end), "limit": 10000, "sort": "asc"}
     counts = dict.fromkeys(sessions, 0)
     seen_tokens = set()
@@ -94,7 +94,7 @@ def download_symbol(creds, symbol, sessions, feed, path, request=get_json, *, st
     try:
         with NamedTemporaryFile("w", dir=path.parent, encoding="utf-8", newline="", delete=False) as tmp:
             tmp_path = Path(tmp.name)
-            tmp.write(f"# REAL minute bars. Source: Alpaca market data (feed={feed}, adjustment=split) symbol={symbol}\n")
+            tmp.write(f"# REAL minute bars. Source: Alpaca market data (feed={feed}, adjustment={adjustment}) symbol={symbol}\n")
             writer = csv.writer(tmp)
             writer.writerow(HEADER)
             while True:
@@ -154,6 +154,8 @@ def main(argv=None):
                    help="inclusive end date (default: today in New York; incomplete sessions excluded)")
     p.add_argument("--strict", action="store_true", help="reject any missing regular-session minute")
     p.add_argument("--feed", choices=("sip", "iex"), default="sip")
+    p.add_argument("--adjustment", choices=("split", "all"), default="split",
+                   help="price adjustment: split (default) or all (splits and dividends)")
     p.add_argument("--dotenv", type=Path, default=Path(".env"))
     p.add_argument("--out-dir", type=Path, default=Path("data/minute"))
     args = p.parse_args(argv)
@@ -166,7 +168,8 @@ def main(argv=None):
         sessions = completed_sessions(creds, args.start, end, datetime.now(UTC))
         for symbol in symbols:
             path = args.out_dir / f"{symbol}.csv"
-            count = download_symbol(creds, symbol, sessions, args.feed, path, strict=args.strict)
+            count = download_symbol(creds, symbol, sessions, args.feed, path, strict=args.strict,
+                                    adjustment=args.adjustment)
             print(f"{symbol}: {count} minute bars across {len(sessions)} sessions -> {path}")
     except (DownloadError, AlpacaError, PaperOnlyError) as exc:
         print(f"Download failed: {exc}", file=sys.stderr)

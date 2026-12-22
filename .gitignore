@@ -12,3 +12,6 @@ data/minute/
 # Local append-only trading log and kill-switch file.
 logs/
 KILL_SWITCH
+# Closing-momentum v2 data and reports stay local.
+data/cm-v2-*/
+reports/
