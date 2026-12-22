@@ -348,3 +348,10 @@ kept (delete them in the console if you want them gone).
 ## Live intraday paper worker (PP-5)
 
 The `paperpilot-intraday-paper` Lambda runs the intraday breakout on Alpaca **paper** when the PP-6 schedules invoke it, with a $500 budget and a $25 daily loss limit. Its kill switch starts on. See [docs/pp5-intraday-worker.md](docs/pp5-intraday-worker.md) for the event contract, the entry rule (identical to the backtest), failure handling and deploy steps. Nothing is deployed or enabled by merging it.
+
+## SPY closing-hour momentum v2 (offline backtest)
+
+A separate, offline-only backtest of the strategy the group locked on 2026-12-22. It has no broker, no orders and no
+AWS, and it doesn't touch the live worker. See [docs/closing-momentum-v2.md](docs/closing-momentum-v2.md) for the
+locked rules and the exact download and run commands for 2021–2023 on the SIP and IEX feeds.
+

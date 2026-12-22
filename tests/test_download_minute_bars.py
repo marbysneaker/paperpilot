@@ -113,3 +113,20 @@ class MinuteDownloadTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class AdjustmentOptionTest(unittest.TestCase):
+    def test_adjustment_all_is_requested_and_recorded_in_header(self):
+        def request(url, q, creds):
+            self.assertEqual(q["adjustment"], "all")
+            return {"bars": {"SPY": [bar(OPEN)]}}
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "SPY.csv"
+            with contextlib.redirect_stderr(io.StringIO()):
+                dl.download_symbol(CREDS, "SPY", {DAY: (OPEN, CLOSE)}, "iex", path, request, adjustment="all")
+            self.assertIn("(feed=iex, adjustment=all)", path.read_text().splitlines()[0])
+
+    def test_unknown_adjustment_rejected(self):
+        with self.assertRaises(dl.DownloadError):
+            dl.download_symbol(CREDS, "SPY", {DAY: (OPEN, CLOSE)}, "sip", Path("unused.csv"),
+                               lambda *_: {}, adjustment="dividend")
