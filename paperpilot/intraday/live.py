@@ -360,6 +360,29 @@ class Run:
                 net += q if leg == "entry" else -q
         return max(0.0, min(_floor(net, 9), held)), True
 
+    def ownership_snapshot(self) -> dict | None:
+        """Taken BEFORE cancelling anything: the strategy's confirmed share count and the
+        stop's fill at that moment. None if ownership can't be confirmed now, in which
+        case nothing may be cancelled (a working stop stays) and nothing sold."""
+        qty, certain = self.strategy_qty()
+        if not certain:
+            return None
+        stop_cid = (self.state or {}).get("stop_cid")
+        stop = self.order_by_cid(stop_cid) if stop_cid else None
+        return {"qty": qty, "stop_filled": float((stop or {}).get("filled_qty") or 0)}
+
+    def owned_qty(self, snap: dict, stop_final: dict | None) -> float:
+        """Shares the strategy still owns after the cancels. Re-derived when lookups work;
+        if a later lookup fails, the confirmed snapshot (less any stop fill seen while
+        cancelling) is used, so a confirmed position is never left with neither a stop
+        nor a sale."""
+        qty, certain = self.strategy_qty()
+        if certain:
+            return qty
+        extra = max(0.0, float((stop_final or {}).get("filled_qty") or 0) - snap["stop_filled"])
+        sym = (self.state or {}).get("symbol")
+        return max(0.0, min(_floor(snap["qty"] - extra, 9), self.held_qty(sym) if sym else 0.0))
+
     def session_close(self) -> time:
         """The day's close; Alpaca's calendar must agree with the built-in NYSE calendar."""
         ours = session_close(self.day)
@@ -555,6 +578,12 @@ def _exit_now(run: Run, why: str) -> dict:
     sym = s["symbol"]
     if s.get("entry_cid") and run.order_by_cid(s["entry_cid"]) is None:
         return _entry_unknown(run)
+    snap = run.ownership_snapshot()   # before cancelling anything
+    if snap is None:
+        run.save(exit_pending=why)
+        run.problem(f"the strategy's own {sym} shares can't be confirmed (entry lookup failed); NOT cancelling "
+                    "the stop or selling. The next monitor/exit run and the flat check retry.")
+        return {"status": "unconfirmed_ownership"}
     ok_e, entry = run.cancel_confirmed(s.get("entry_cid"))
     ok_s, stop = run.cancel_confirmed(s.get("stop_cid"))
     if not (ok_e and ok_s):
@@ -565,12 +594,7 @@ def _exit_now(run: Run, why: str) -> dict:
                     "still be working. The next monitor/exit run and the flat check retry.")
         return {"status": "cancel_pending"}
     _record_fill(run, entry)
-    qty, certain = run.strategy_qty()
-    if not certain:
-        run.save(exit_pending=why)
-        run.problem(f"the strategy's own {sym} shares can't be confirmed (entry lookup failed); NOT selling. "
-                    "The next monitor/exit run and the flat check retry.")
-        return {"status": "unconfirmed_ownership"}
+    qty = run.owned_qty(snap, stop)
     if qty <= 0:
         if stop is not None and _status(stop) == "filled":
             return _finish_stopped(run, stop)
@@ -788,6 +812,13 @@ def do_flat_check(run: Run) -> dict:
                        "yourself if they are. " if held > 0 else "Recorded as not placed. ")
                     + "Check the Alpaca paper order history.")
         return {"status": "unknown_exposure" if held > 0 else "flat", "entry": "not_visible"}
+    snap = run.ownership_snapshot()   # before cancelling anything
+    if snap is None:
+        run.deps.metric("FlatCheckExposure")
+        run.problem(f"the strategy's own {sym} shares can't be confirmed (entry lookup failed); NOT cancelling the "
+                    "stop or sending any sale. A later flat-check delivery retries; check the Alpaca paper dashboard.")
+        return {"status": "unconfirmed_ownership"}
+    stop_final = None
     prefix = f"{ORDER_PREFIX}-{run.day.isoformat()}-"
     cancelled, unconfirmed = [], []
     for o in run.deps.broker.list_open_orders():
@@ -795,6 +826,8 @@ def do_flat_check(run: Run) -> dict:
         # Cancel working strategy orders (stop, entry), never the strategy's own sale (exit, flatten).
         if cid.startswith(prefix) and not cid.endswith(("-flatten", "-exit")) and _status(o) in OPEN_STATUSES:
             ok, latest = run.cancel_confirmed(cid)
+            if cid == s.get("stop_cid"):
+                stop_final = latest
             if ok:
                 cancelled.append(cid)
             else:
@@ -809,6 +842,8 @@ def do_flat_check(run: Run) -> dict:
                 continue
             before = run.order_by_cid(cid)
             ok, o = run.cancel_confirmed(cid)
+            if leg == "stop":
+                stop_final = o
             if not ok:
                 unconfirmed.append(f"{cid} ({'not visible' if o is None else _status(o)})")
             elif before is not None and _status(before) in OPEN_STATUSES:
@@ -828,13 +863,7 @@ def do_flat_check(run: Run) -> dict:
         if exit_order is None and s.get("phase") == "exiting":
             # Lost 15:55 send (the stop is already cancelled). Recheck what the strategy
             # still holds before resending the identical order by its saved ID.
-            remaining, certain = run.strategy_qty()
-            if not certain:
-                run.deps.metric("FlatCheckExposure")
-                run.problem(f"exit {exit_cid} is not visible and the strategy's own {sym} shares can't be confirmed "
-                            "(entry lookup failed); NOT resending or sending any sale. A later flat-check delivery "
-                            "retries; check the Alpaca paper dashboard.")
-                return {"status": "unconfirmed_ownership"}
+            remaining = run.owned_qty(snap, stop_final)
             saved_qty = float((s.get("exit_order") or {}).get("qty") or 0)
             if remaining <= 0:
                 run.save(phase="done", outcome="flat")
@@ -864,26 +893,40 @@ def do_flat_check(run: Run) -> dict:
             run.problem((f"the 15:55 exit sale {exit_cid} never reached Alpaca; resent it at the flat check"
                          if resent else f"exit sale {exit_cid} is still open after the close")
                         + f" (status {exit_order.get('status')}). {held:g} {sym} still held; the market is closed, "
-                        "so it may fill at the next open unless you close it sooner in the Alpaca paper dashboard"
+                        "so it may fill at the next open. " + _manual_close_hint(exit_cid)
                         + (f". NOTE: it sells {sells:g} but the strategy holds only {held:g}"
                            if sells > held + 1e-9 else ""))
             return {"status": "exit_resent" if resent else "exit_queued", "symbol": sym, "qty": held}
-    if s.get("flatten_cid"):
-        # An earlier delivery of this check already recorded the sale: reconcile it, never add another.
-        res = run.recorded_order("flatten")
-        if res is None:
-            run.problem(f"sale {s['flatten_cid']} for {sym} still can't be confirmed; check the Alpaca paper dashboard")
-            return {"status": "flatten_unknown"}
-        run.save(phase="done", outcome="left_overnight", flatten_order_id=res.get("id"))
-        return {"status": "flatten_submitted", "order_status": res.get("status")}
     if s.get("entry_cid"):
         _record_fill(run, run.order_by_cid(s["entry_cid"]))
-    exposure, certain = run.strategy_qty()
-    if not certain:
-        run.deps.metric("FlatCheckExposure")
-        run.problem(f"the strategy's own {sym} shares can't be confirmed (entry lookup failed); NOT sending any "
-                    "sale. A later flat-check delivery retries; check the Alpaca paper dashboard.")
-        return {"status": "unconfirmed_ownership"}
+    if s.get("flatten_cid"):
+        # An earlier delivery of this check recorded the sale. If Alpaca shows it, it is
+        # the sale: never add another. If not, recheck what is left before resending.
+        flat_cid = s["flatten_cid"]
+        res = run.order_by_cid(flat_cid)
+        if res is None:
+            remaining = run.owned_qty(snap, stop_final)
+            saved_qty = float((s.get("flatten_order") or {}).get("qty") or 0)
+            if remaining <= 0:
+                run.save(phase="done", outcome="flat")
+                run.note(f"sale {flat_cid} never became visible, but the strategy holds no {sym} now "
+                         "(closed elsewhere?); nothing resent")
+                return {"status": "flat", "flatten": "not_resent"}
+            if saved_qty > remaining + 1e-9:
+                run.deps.metric("FlatCheckExposure")
+                run.problem(f"sale {flat_cid} is not visible and only {remaining:g} of its {saved_qty:g} {sym} are "
+                            "still held; NOT resending a stale sale or sending another. Close the remaining "
+                            "shares in the Alpaca paper dashboard.")
+                return {"status": "stale_flatten", "symbol": sym, "qty": remaining}
+            res = run.recorded_order("flatten")   # identical order; Alpaca rejects a duplicate ID
+            if res is None:
+                run.deps.metric("FlatCheckExposure")
+                run.problem(f"sale {flat_cid} for {sym} still can't be confirmed; NOT sending another. "
+                            + _manual_close_hint(flat_cid))
+                return {"status": "flatten_unknown"}
+        run.save(phase="done", outcome="left_overnight", flatten_order_id=res.get("id"))
+        return {"status": "flatten_submitted", "order_status": res.get("status")}
+    exposure = run.owned_qty(snap, stop_final)
     if exposure > 0:
         cid = client_id(run.day, sym, "flatten")
         res = run.submit_recorded("flatten", {"symbol": sym, "side": "sell", "type": "market",
@@ -892,16 +935,21 @@ def do_flat_check(run: Run) -> dict:
         run.deps.metric("FlatCheckExposure")
         if res is None:
             run.problem(f"{sym}: {exposure:g} sh still held after the close and the sale {cid} could not be "
-                        "confirmed; close it in the Alpaca paper dashboard")
+                        "confirmed. " + _manual_close_hint(cid))
             return {"status": "flatten_unknown", "symbol": sym, "qty": exposure}
         run.save(phase="done", outcome="left_overnight", flatten_order_id=res.get("id"))
         run.problem(f"{sym}: {exposure:g} sh still held after the close. Submitted sale {cid} (status "
-                    f"{res.get('status')}); the market is closed, so it may fill at the next open unless you "
-                    "close it sooner in the Alpaca paper dashboard")
+                    f"{res.get('status')}); the market is closed, so it may fill at the next open. "
+                    + _manual_close_hint(cid))
         return {"status": "exposure", "symbol": sym, "qty": exposure}
     if s and s.get("phase") != "done":
         run.save(phase="done", outcome=s.get("outcome") or "flat")
     return {"status": "flat", "cancelled": cancelled}
+
+
+def _manual_close_hint(cid: str) -> str:
+    return (f"If you close the position by hand, first cancel the queued sale {cid} in the Alpaca paper "
+            "dashboard and confirm it shows as cancelled, so it can't also fill.")
 
 
 def do_missed_scan(run: Run) -> dict:

@@ -65,8 +65,14 @@ duplicate or overlapping runs can't double an order.
 - **Before any sale at the flat check,** the saved stop and entry are also looked up **by their IDs**, because the
   open-orders list can omit a working order. If either is still working, it is cancelled and the cancel is confirmed. If its state can't be
   confirmed, the run alerts and sells nothing.
-- **Ownership must be confirmed before any sale.** If the strategy's own shares can't be confirmed, for example because the entry lookup
-  fails, the exit, the flat-check resend and the flatten all send nothing and alert (`unconfirmed_ownership`). A later run retries.
+- **Ownership is confirmed before anything is cancelled.** The exit and the flat check first confirm the strategy's own
+  shares (`ownership_snapshot`). If they can't be confirmed, nothing is cancelled, so a working stop keeps protecting the position,
+  nothing is sold, and the run alerts (`unconfirmed_ownership`). Once confirmed, the cancels run. If a later lookup in the same run
+  fails, the confirmed snapshot is used, less any stop fill seen while cancelling, so a confirmed position is never left with
+  neither a stop nor a sale.
+- **Every sale retry rechecks first.** Before a recorded exit or flatten that Alpaca doesn't show is resent, the strategy's remaining
+  shares are worked out again. If nothing is left, it sends nothing and records flat. If fewer are left than the saved order, it sends nothing and alerts.
+  Alerts about a queued sale say to cancel it and confirm the cancel before closing the position by hand.
 - **Invisible entry at the flat check:** sells nothing and cancels nothing, so a recorded stop is left in place. It alerts
   with the held quantity.
 - **Confirmed cancels only.** Exits and the flat check send a sell only after the entry and stop orders are re-read in

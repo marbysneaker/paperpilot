@@ -1007,3 +1007,87 @@ def test_exit_does_not_sell_when_ownership_lookup_fails(monkeypatch):
     res = run(deps, clock, "exit", DAY, 15, 55)
     assert res["status"] == "unconfirmed_ownership" and EXIT not in broker.orders
     assert store.states[DAY]["exit_pending"]
+
+
+# --------------------------------------------------------------------------- 2bc366f review: flatten retry, stop kept until ownership confirmed
+
+def test_flatten_retry_after_hand_close_sends_nothing():
+    deps, clock, broker, store, alerts, metrics = _missed_exit_day()
+    broker.drop_send.add(FLAT)                   # 16:10 flatten never reaches Alpaca
+    assert run(deps, clock, "flat_check", DAY, 16, 10)["status"] == "flatten_unknown"
+    assert "confirm it shows as cancelled" in "\n".join(alerts[-1][1])
+    broker.drop_send.clear()
+    broker.positions["SPY"] = 0.0                # closed by hand
+    res = run(deps, clock, "flat_check", DAY, 16, 10, sec=40)   # the event is delivered again
+    assert res["status"] == "flat" and FLAT not in broker.orders
+    assert store.states[DAY]["outcome"] == "flat"
+
+
+def test_flatten_retry_after_partial_hand_close_does_not_resend_stale_quantity():
+    deps, clock, broker, store, alerts, metrics = _missed_exit_day()
+    held = broker.positions["SPY"]
+    broker.drop_send.add(FLAT)
+    run(deps, clock, "flat_check", DAY, 16, 10)
+    broker.drop_send.clear()
+    broker.positions["SPY"] = round(held / 2, 6)
+    res = run(deps, clock, "flat_check", DAY, 16, 10, sec=40)
+    assert res["status"] == "stale_flatten" and FLAT not in broker.orders
+
+
+def test_flatten_retry_with_unconfirmed_ownership_sends_nothing(monkeypatch):
+    deps, clock, broker, store, alerts, metrics = _missed_exit_day()
+    broker.drop_send.add(FLAT)
+    run(deps, clock, "flat_check", DAY, 16, 10)
+    broker.drop_send.clear()
+    _hide_entry_inside_strategy_qty(monkeypatch, broker)
+    res = run(deps, clock, "flat_check", DAY, 16, 10, sec=40)
+    assert res["status"] == "unconfirmed_ownership" and FLAT not in broker.orders
+
+
+def test_flat_check_keeps_the_working_stop_when_ownership_is_unconfirmed(monkeypatch):
+    deps, clock, broker, store, alerts, metrics = _missed_exit_day()
+    _hide_entry_inside_strategy_qty(monkeypatch, broker)
+    res = run(deps, clock, "flat_check", DAY, 16, 10)
+    assert res["status"] == "unconfirmed_ownership"
+    assert broker.orders[STOP]["status"] == "new" and broker.cancelled == []   # stop still protects
+    assert FLAT not in broker.orders and "NOT cancelling the stop" in "\n".join(alerts[-1][1])
+
+
+def test_exit_keeps_the_working_stop_when_ownership_is_unconfirmed(monkeypatch):
+    deps, clock, broker, store, alerts, metrics = _missed_exit_day()
+    _hide_entry_inside_strategy_qty(monkeypatch, broker)
+    res = run(deps, clock, "exit", DAY, 15, 55)
+    assert res["status"] == "unconfirmed_ownership"
+    assert broker.orders[STOP]["status"] == "new" and broker.cancelled == [] and EXIT not in broker.orders
+
+
+def _fail_ownership_after_first_check(monkeypatch, broker):
+    original = live.Run.strategy_qty
+    calls = {"n": 0}
+
+    def flaky(self):
+        calls["n"] += 1
+        if calls["n"] > 1:                       # confirmed before the cancel, lookup fails after it
+            broker.hidden.add(ENTRY)
+        try:
+            return original(self)
+        finally:
+            broker.hidden.discard(ENTRY)
+    monkeypatch.setattr(live.Run, "strategy_qty", flaky)
+
+
+def test_flat_check_never_leaves_neither_stop_nor_sale(monkeypatch):
+    deps, clock, broker, store, alerts, metrics = _missed_exit_day()
+    held = broker.positions["SPY"]
+    _fail_ownership_after_first_check(monkeypatch, broker)
+    res = run(deps, clock, "flat_check", DAY, 16, 10)
+    assert broker.orders[STOP]["status"] == "canceled"
+    assert res["status"] == "exposure" and float(broker.orders[FLAT]["qty"]) == pytest.approx(held)
+
+
+def test_exit_never_leaves_neither_stop_nor_sale(monkeypatch):
+    deps, clock, broker, store, alerts, metrics = _missed_exit_day()
+    _fail_ownership_after_first_check(monkeypatch, broker)
+    res = run(deps, clock, "exit", DAY, 15, 55)
+    assert broker.orders[STOP]["status"] == "canceled"
+    assert res["status"] == "exited" and broker.positions["SPY"] == 0
