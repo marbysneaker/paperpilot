@@ -762,6 +762,10 @@ def do_flat_check(run: Run) -> dict:
         return {"status": "not_this_close"}
     s = run.load() or {}
     sym = s.get("symbol")
+    if s.get("phase") == "done" and s.get("outcome") == "left_overnight":
+        # An earlier delivery of this check already queued the overnight sale (exit or
+        # flatten): never cancel it or add another.
+        return {"status": "already_handled", "outcome": "left_overnight"}
     others = [p for p in run.deps.broker.get_positions() if p.get("symbol") != sym]
     if others:
         run.note("positions not opened by the intraday strategy (left untouched): "
@@ -788,11 +792,21 @@ def do_flat_check(run: Run) -> dict:
             (cancelled if ok else unconfirmed).append(cid)
     if cancelled:
         run.problem(f"flat check cancelled {len(cancelled)} open strategy order(s): {', '.join(cancelled)}")
-    # A recorded stop or exit that Alpaca doesn't show may still be working.
-    for leg, live_phases in (("stop", ("in_position", "entry_submitted")), ("exit", ("exiting",))):
-        cid = s.get(f"{leg}_cid")
-        if cid and s.get("phase") in live_phases and run.order_by_cid(cid) is None:
-            unconfirmed.append(f"{cid} (not visible)")
+    # A recorded stop that Alpaca doesn't show may still be working: never sell over it.
+    stop_cid = s.get("stop_cid")
+    if stop_cid and s.get("phase") in ("in_position", "entry_submitted") and run.order_by_cid(stop_cid) is None:
+        unconfirmed.append(f"{stop_cid} (not visible)")
+    # A recorded exit sale that Alpaca doesn't show (e.g. the 15:55 send never arrived,
+    # after the stop was already cancelled): resend the identical order by its saved
+    # client ID. Alpaca rejects a second order with that ID, so this can't double it.
+    exit_reconciled = None
+    if not unconfirmed and s.get("exit_cid") and s.get("phase") == "exiting":
+        if run.order_by_cid(s["exit_cid"]) is None:
+            exit_reconciled = run.recorded_order("exit")
+            if exit_reconciled is None:
+                unconfirmed.append(f"{s['exit_cid']} (not visible, resend not confirmed)")
+            else:
+                run.log("exit_resent", client_order_id=s["exit_cid"], status=_status(exit_reconciled))
     if unconfirmed:
         run.deps.metric("FlatCheckExposure")
         run.problem(f"could not confirm that {', '.join(unconfirmed)} is no longer working; NOT sending a sale "
@@ -806,6 +820,16 @@ def do_flat_check(run: Run) -> dict:
             return {"status": "flatten_unknown"}
         run.save(phase="done", outcome="left_overnight", flatten_order_id=res.get("id"))
         return {"status": "flatten_submitted", "order_status": res.get("status")}
+    if exit_reconciled is not None and _status(exit_reconciled) in OPEN_STATUSES:
+        # The resent exit is the overnight sale (queued for the next open); never add a flatten on top.
+        held, _ = run.strategy_qty()
+        run.deps.metric("FlatCheckExposure")
+        run.save(phase="done", outcome="left_overnight", exit_order_id=exit_reconciled.get("id"))
+        run.problem(f"the 15:55 exit sale {s['exit_cid']} never reached Alpaca; resent it at the flat check "
+                    f"(status {exit_reconciled.get('status')}). {held:g} {sym} still held after the close; the "
+                    "market is closed, so it fills at the next open unless you close it sooner in the Alpaca "
+                    "paper dashboard")
+        return {"status": "exit_resent", "symbol": sym, "qty": held}
     if s.get("entry_cid"):
         _record_fill(run, run.order_by_cid(s["entry_cid"]))
     exposure, _certain = run.strategy_qty()
