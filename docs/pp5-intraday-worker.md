@@ -53,11 +53,15 @@ duplicate or overlapping runs can't double an order.
   yet, they resend the identical order, which is safe because Alpaca rejects a second order with the same client ID. While it's still
   unknown it counts as possibly working, so nothing is sold over it. A repeated flat check reconciles its recorded sale
   and never adds another.
-- **Lost exit send:** if the 15:55 exit sale never reached Alpaca, the stop has already been cancelled. The flat check
-  resends the identical exit by its saved client ID; Alpaca rejects a duplicate ID, so it can't double up. A sale resent
-  after hours queues for the next open, and the run alerts and records `left_overnight`. If the resend still can't be confirmed,
-  the run alerts and sells nothing. A repeated flat check after `left_overnight` does nothing: it never cancels the
-  queued sale or adds another.
+- **Lost exit send:** if the 15:55 exit sale never reached Alpaca, the stop has already been cancelled. At the flat check:
+  - **The exit is looked up by its ID**, not just in the open-orders list, which can omit it. If it's working, it **is** the
+    overnight sale, so no other sale is sent and the run records `left_overnight` with an alert. The flat check never cancels
+    the strategy's own exit or flatten.
+  - **If the exit isn't visible, the worker rechecks what the strategy still holds first.** If nothing is held, for example because it was closed by hand,
+    it sends nothing and records the day as flat. If fewer shares are held than the saved order sells, it does **not** resend the stale order or
+    send another, and it alerts. Otherwise it resends the identical order by its saved ID, which Alpaca rejects if it's a duplicate, so it can't double up.
+  - **If the resend can't be confirmed,** the run sells nothing and alerts, and a later flat-check delivery retries.
+  - **A queued after-hours sale *may* fill at the next open.** A repeated flat check after `left_overnight` does nothing.
 - **Invisible entry at the flat check:** sells nothing and cancels nothing, so a recorded stop is left in place. It alerts
   with the held quantity.
 - **Confirmed cancels only.** Exits and the flat check send a sell only after the entry and stop orders are re-read in
