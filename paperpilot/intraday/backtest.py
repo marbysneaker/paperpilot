@@ -27,12 +27,12 @@ from __future__ import annotations
 
 import math
 from bisect import bisect_right
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta
 
 from paperpilot.exchange_calendar import is_session
 from paperpilot.intraday.bars import MinuteBar, SymbolData
-from paperpilot.intraday.strategy import RuleConfig, ScanConfig, Signal, find_entry, pick
+from paperpilot.intraday.strategy import PICK_STRICT, RuleConfig, ScanConfig, Signal, find_entry, pick_with_fallback
 
 MIN_NOTIONAL = 1.0
 BENCHMARK = "SPY"
@@ -67,6 +67,7 @@ class Trade:
     pnl: float  # after fees; slippage is inside the prices
     fees: float
     slippage_cost: float
+    pick_type: str = PICK_STRICT  # "strict", or "fallback" for the looser pick on days strict found nothing
 
 
 def next_session(d: date, extra_closures=()) -> date:
@@ -136,6 +137,7 @@ class Result:
     equity: list[tuple[date, float]]
     trades: list[Trade] = field(default_factory=list)
     picks: int = 0  # sessions where a symbol was selected (or always, for a fixed symbol)
+    picks_by_type: dict[str, int] = field(default_factory=dict)  # scanner accounts: picks per pick_type
     fees: float = 0.0
     slippage_cost: float = 0.0
 
@@ -167,16 +169,28 @@ class Result:
     def worst_trade(self) -> float:
         return min((t.pnl for t in self.trades), default=0.0)
 
+    def by_pick_type(self) -> dict[str, dict]:
+        """Picks, trades, wins and total P&L per pick_type, so strict and fallback stay separate."""
+        out: dict[str, dict] = {}
+        for kind in sorted(set(self.picks_by_type) | {t.pick_type for t in self.trades}):
+            ts = [t for t in self.trades if t.pick_type == kind]
+            out[kind] = {"picks": self.picks_by_type.get(kind, 0), "trades": len(ts),
+                         "wins": sum(t.pnl > 0 for t in ts), "pnl": sum(t.pnl for t in ts),
+                         "worst_trade": min((t.pnl for t in ts), default=0.0)}
+        return out
+
 
 def run_orb(universe: dict[str, SymbolData], dates: list[date], *, name: str, rule: RuleConfig,
             scan: ScanConfig, capital: float, costs: Costs, loss_limit: float, symbol: str | None = None,
-            whole_shares: bool = False, extra_closures=()) -> Result:
-    """Simulate one account over ``dates``. ``symbol`` fixes the traded symbol; None uses the scanner."""
+            whole_shares: bool = False, extra_closures=(), fallback: bool = False) -> Result:
+    """Simulate one account over ``dates``. ``symbol`` fixes the traded symbol; None uses the scanner.
+    ``fallback``: on days the strict scan picks nothing, take the looser fallback pick (tagged)."""
     settled = capital
     pending: list[tuple[date, float]] = []
     equity: list[tuple[date, float]] = []
     trades: list[Trade] = []
     picks = 0
+    picks_by_type: dict[str, int] = {}
     for d in dates:
         still = []
         for when, amt in pending:
@@ -185,18 +199,22 @@ def run_orb(universe: dict[str, SymbolData], dates: list[date], *, name: str, ru
             else:
                 still.append((when, amt))
         pending = still
+        kind = PICK_STRICT
         if symbol is not None:
             chosen = symbol if d in universe[symbol].days else None
         else:
-            c = pick(universe, d, rule, scan)
+            c, kind = pick_with_fallback(universe, d, rule, scan, fallback)
             chosen = c.symbol if c else None
         if chosen is not None:
             picks += 1
+            if symbol is None:
+                picks_by_type[kind] = picks_by_type.get(kind, 0) + 1
             bars = universe[chosen].days[d]
             sig = find_entry(chosen, bars, d, rule)
             if sig is not None:
                 t = simulate_trade(sig, bars, rule, settled, loss_limit, costs, whole_shares)
                 if t is not None:
+                    t = replace(t, pick_type=kind)
                     trades.append(t)
                     settled -= t.shares * t.entry_price + costs.fee(t.shares * t.entry_price)
                     pending.append((next_session(d, extra_closures),
@@ -204,6 +222,7 @@ def run_orb(universe: dict[str, SymbolData], dates: list[date], *, name: str, ru
         equity.append((d, settled + sum(a for _, a in pending)))
     return Result(name=name, start=dates[0], end=dates[-1], capital=capital,
                   final_value=equity[-1][1], equity=equity, trades=trades, picks=picks,
+                  picks_by_type=picks_by_type,
                   fees=sum(t.fees for t in trades), slippage_cost=sum(t.slippage_cost for t in trades))
 
 
@@ -268,16 +287,18 @@ class PeriodReport:
 
 def run_period(universe: dict[str, SymbolData], period: Period, *, rule: RuleConfig, scan: ScanConfig,
                capital: float, costs: Costs, stress_factor: float, loss_limit: float,
-               whole_shares: bool = False, extra_closures=()) -> PeriodReport:
+               whole_shares: bool = False, extra_closures=(), fallback: bool = False) -> PeriodReport:
+    """``fallback`` adds a "scanner+fallback" account next to the strict scanner."""
     visible = truncate(universe, period.dates[-1])
     dates = list(period.dates)
     results = {}
     for label, c in {"base": costs, f"{stress_factor:g}x costs": costs.scaled(stress_factor)}.items():
         kw = dict(rule=rule, scan=scan, capital=capital, costs=c, loss_limit=loss_limit,
                   whole_shares=whole_shares, extra_closures=extra_closures)
-        results[label] = {
-            "scanner ORB": run_orb(visible, dates, name="scanner ORB", **kw),
-            "SPY-only ORB": run_orb(visible, dates, name="SPY-only ORB", symbol=BENCHMARK, **kw),
-            "SPY buy and hold": run_buy_and_hold(visible[BENCHMARK], dates, capital=capital, costs=c),
-        }
+        accts = {"scanner ORB": run_orb(visible, dates, name="scanner ORB", **kw)}
+        if fallback:
+            accts["scanner+fallback"] = run_orb(visible, dates, name="scanner+fallback", fallback=True, **kw)
+        accts["SPY-only ORB"] = run_orb(visible, dates, name="SPY-only ORB", symbol=BENCHMARK, **kw)
+        accts["SPY buy and hold"] = run_buy_and_hold(visible[BENCHMARK], dates, capital=capital, costs=c)
+        results[label] = accts
     return PeriodReport(period, results)

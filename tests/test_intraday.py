@@ -13,7 +13,9 @@ from paperpilot.exchange_calendar import early_closes, session_close
 from paperpilot.intraday import backtest as bt
 from paperpilot.intraday.bars import BarError, MinuteBar, SymbolData, group_bars, load_symbol_csv, write_symbol_csv
 from paperpilot.intraday.cli import main
-from paperpilot.intraday.strategy import RuleConfig, ScanConfig, candidates, find_entry, opening_range, pick
+from paperpilot.intraday.strategy import (
+    RuleConfig, ScanConfig, candidates, fallback_scan, find_entry, opening_range, pick, pick_with_fallback,
+)
 from paperpilot.intraday.synthetic import synthetic_universe
 
 NY = ZoneInfo("America/New_York")
@@ -257,6 +259,47 @@ def test_scanner_filters_price_liquidity_and_gap():
     assert pick(uni, today, RULE, ScanConfig(min_history=50)) is None
 
 
+def test_fallback_scan_drops_only_the_volume_and_gap_minimums():
+    scan = ScanConfig(min_rel_volume=6.0, min_gap=0.01)
+    loose = fallback_scan(scan)
+    assert loose.min_rel_volume == 0.0 and loose.min_gap == float("-inf")
+    assert (loose.lookback, loose.min_history, loose.min_price, loose.min_dollar_volume) == (
+        scan.lookback, scan.min_history, scan.min_price, scan.min_dollar_volume)
+    assert scan.min_rel_volume == 6.0   # the strict config is unchanged
+
+
+def test_pick_with_fallback_prefers_strict_then_takes_the_top_ranked():
+    uni, today = _scan_universe()
+    assert pick_with_fallback(uni, today, RULE, ScanConfig(), True)[1] == "strict"
+    strict_none = ScanConfig(min_rel_volume=6.0)
+    assert pick_with_fallback(uni, today, RULE, strict_none, False) == (None, None)
+    c, kind = pick_with_fallback(uni, today, RULE, strict_none, True)
+    assert (c.symbol, kind) == ("AAA", "fallback")        # same ranking: highest relative volume
+    c, kind = pick_with_fallback(uni, today, RULE, ScanConfig(min_gap=0.01), True)
+    assert (c.symbol, kind) == ("AAA", "fallback")        # gap minimum dropped too
+    # liquidity and history filters still apply to the fallback
+    assert pick_with_fallback(uni, today, RULE, ScanConfig(min_rel_volume=6.0, min_dollar_volume=1e15), True) == (None, None)
+    assert pick_with_fallback(uni, today, RULE, ScanConfig(min_rel_volume=6.0, min_history=50), True) == (None, None)
+
+
+def test_backtest_fallback_keeps_strict_trades_and_tags_the_rest():
+    uni = synthetic_universe(date(2026, 8, 3), date(2026, 12, 18))
+    dates = uni["SPY"].dates[20:]
+    kw = dict(rule=RULE, scan=ScanConfig(), capital=500, costs=bt.Costs(), loss_limit=25)
+    strict = bt.run_orb(uni, dates, name="s", **kw)
+    both = bt.run_orb(uni, dates, name="f", fallback=True, **kw)
+    assert all(t.pick_type == "strict" for t in strict.trades)
+    kinds = both.by_pick_type()
+    assert kinds["strict"]["picks"] == strict.picks and kinds["fallback"]["picks"] > 0
+    assert both.picks == kinds["strict"]["picks"] + kinds["fallback"]["picks"] > strict.picks
+    assert kinds["strict"]["trades"] + kinds["fallback"]["trades"] == len(both.trades)
+    # every strict-pick day trades the same symbol on the same day as the strict-only account
+    strict_days = {(t.day, t.symbol) for t in strict.trades}
+    assert strict_days <= {(t.day, t.symbol) for t in both.trades if t.pick_type == "strict"}
+    for t in both.trades:
+        assert t.exit_ts.date() == t.entry_ts.date() == t.day
+
+
 # --------------------------------------------------------------------------- periods + CLI
 
 def test_held_out_period_cannot_change_in_sample_results():
@@ -292,6 +335,21 @@ def test_cli_synthetic_demo_and_json(capsys):
     assert data["meta"]["synthetic"] is True and data["meta"]["loss_limit"] == 10
     trades = data["periods"][1]["scenarios"]["base"]["scanner ORB"]["trade_list"]
     assert all(t["entry"] > t["signal"] and t["entry"][:10] == t["exit"][:10] for t in trades)
+
+
+def test_cli_fallback_adds_a_separate_account(capsys):
+    assert main(["--synthetic"]) == 0
+    assert "scanner+fallback" not in capsys.readouterr().out
+    assert main(["--synthetic", "--fallback"]) == 0
+    out = capsys.readouterr().out
+    assert "scanner+fallback" in out and "fallback picks" in out and "strict picks" in out
+    assert main(["--synthetic", "--fallback", "--json"]) == 0
+    data = json.loads(capsys.readouterr().out)
+    acct = data["periods"][1]["scenarios"]["base"]["scanner+fallback"]
+    assert data["meta"]["fallback"] is True and set(acct["by_pick_type"]) <= {"strict", "fallback"}
+    assert {t["pick_type"] for t in acct["trade_list"]} <= {"strict", "fallback"}
+    strict = data["periods"][1]["scenarios"]["base"]["scanner ORB"]
+    assert all(t["pick_type"] == "strict" for t in strict["trade_list"])
 
 
 def test_cli_missing_data_points_to_downloader(tmp_path, capsys):

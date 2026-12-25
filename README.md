@@ -69,6 +69,7 @@ one-minute bars. Nothing here places orders; the deployed bot is unchanged.
 python -m paperpilot.intraday --synthetic          # demo on generated, clearly labelled SYNTHETIC bars
 python -m paperpilot.intraday data/minute          # real bars: one <SYMBOL>.csv per symbol (see below)
 python -m paperpilot.intraday --loss-limit 10 --target-r 2 --json
+python -m paperpilot.intraday data/minute --fallback   # also test the looser fallback pick (strict vs fallback reported apart)
 ```
 
 - **Rule:** the opening range is the first 15 minutes (09:30 to 09:45 New
@@ -347,7 +348,7 @@ kept (delete them in the console if you want them gone).
 
 ## Live intraday paper worker (PP-5)
 
-The `paperpilot-intraday-paper` Lambda runs the intraday breakout on Alpaca **paper** when the PP-6 schedules invoke it, with a $500 budget and a $25 daily loss limit. Its kill switch starts on. See [docs/pp5-intraday-worker.md](docs/pp5-intraday-worker.md) for the event contract, the entry rule (identical to the backtest), failure handling and deploy steps. Nothing is deployed or enabled by merging it.
+The `paperpilot-intraday-paper` Lambda runs the intraday breakout on Alpaca **paper** when the PP-6 schedules invoke it, with a $500 budget and a $25 daily loss limit. Its kill switch starts on. On days the strict scan finds nothing, it takes a looser, tagged "fallback" pick unless deployed with `-c fallbackPick=off`. See [docs/pp5-intraday-worker.md](docs/pp5-intraday-worker.md) for the event contract, the entry rule (identical to the backtest), the fallback pick, failure handling and deploy steps. Nothing is deployed or enabled by merging it.
 
 ## SPY closing-hour momentum v2 (offline backtest)
 

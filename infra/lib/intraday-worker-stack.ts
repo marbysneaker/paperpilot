@@ -30,6 +30,11 @@ export interface IntradayWorkerStackProps extends cdk.StackProps {
   readonly expectedAccount: string;
   /** Low-limit new accounts only: no reserved concurrency (the DynamoDB session lock still serialises runs). */
   readonly skipReservedConcurrency?: boolean;
+  /**
+   * On days the strict scan finds nothing, take the top-ranked symbol by the looser fallback scan
+   * (tagged "fallback"), so the paper bot trades more often. Default true; false = strict only.
+   */
+  readonly fallbackPick?: boolean;
 }
 
 export class IntradayWorkerStack extends cdk.Stack {
@@ -92,6 +97,7 @@ export class IntradayWorkerStack extends cdk.Stack {
         LOSS_LIMIT: String(lossLimit),
         DATA_FEED: "iex",
         EXPECTED_ACCOUNT: props.expectedAccount,
+        FALLBACK_PICK: props.fallbackPick === false ? "off" : "on",
       },
       logGroup: new logs.LogGroup(this, "WorkerLogs", {
         retention: logs.RetentionDays.THREE_MONTHS,

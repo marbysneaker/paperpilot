@@ -38,6 +38,34 @@ worker doesn't chase the move: no entry that day, and an alert.
 Sizing is `backtest.size_position`, applied to the marketable limit price, which is the worst-case entry: shares = min(settled cash within $500, risk-limited
 so a stop at the opening-range low loses ≤ $25 after costs). Fractional shares, floored to 6 decimal places.
 
+## Fallback pick: a paper trade on more days (Dec 25, 2026)
+
+The strict scan (relative opening volume >= 1.5x and a gap >= 0) finds nothing on most days, so the paper bot
+traded about once a week at best. For paper we want more data, so with the fallback on:
+
+- On a day the strict scan picks nothing, the worker re-ranks the same watchlist with the looser
+  `strategy.fallback_scan`: no minimum relative volume and no minimum gap. The history, price and average
+  dollar-volume filters and the ranking (highest relative opening volume) are unchanged. It takes the top
+  tradable, fractionable symbol.
+- A strict pick always wins. The strict rules themselves are unchanged.
+- Everything after the pick is the same for both: the entry still needs a completed minute that closes above
+  the opening-range high before 12:00, the same sizing ($500 budget, $25 planned loss), the stop at the range low,
+  one trade a day, the 15:55 time exit, the flat check and the kill switch.
+- Tagging: the day's `STATE` item has `pick_type` `"strict"` or `"fallback"` (and `fallback_candidates` on fallback
+  days), every `order_submitted` audit and `INTRAORDER` record carries the same `pick_type`, and email lines for
+  fallback trades start with `[FALLBACK]`. Days before this change have no `pick_type`; read them as strict.
+
+**It does not guarantee a trade every day.** It guarantees a pick on every day with complete data. A fallback pick
+still trades only if its price breaks above the opening range before noon, like a strict pick.
+
+Switch: the Lambda variable `FALLBACK_PICK` (`on` / `off`). The CDK stack sets it `on` by default; deploy with
+`-c fallbackPick=off` to go back to strict-only (for example before live trading). The Python default, without
+the variable, is `off`.
+
+Backtest: `python -m paperpilot.intraday <dir> --fallback` adds a `scanner+fallback` account next to the strict
+`scanner ORB` and reports strict and fallback picks, trades, wins and P&L separately (`by_pick_type` in `--json`).
+Run it on real IEX bars to see how often the fallback trades and whether its trades help or hurt before relying on it.
+
 ## Orders and failures
 
 Client IDs: `paperpilot-intra-<date>-<symbol>-entry|stop|exit|flatten`. Each is looked up before it is submitted, so
@@ -109,6 +137,7 @@ duplicate or overlapping runs can't double an order.
 cd infra && npm ci && npm test
 npx cdk deploy --app "npx ts-node --prefer-ts-exts bin/paperpilot-intraday-worker.ts" PaperPilotIntradayWorker \
   -c expectedAccount=PA... -c notifyEmail=you@example.com -c skipReservedConcurrency=true
+# add -c fallbackPick=off for strict-only picks (the default is on)
 ```
 
 It reuses the daily stack's `paperpilot/alpaca-paper` secret (same paper account). The outputs `PaperWorkerName` and

@@ -12,5 +12,7 @@ new IntradayWorkerStack(app, "PaperPilotIntradayWorker", {
   lossLimit: num("lossLimit"),
   expectedAccount: ctx("expectedAccount"),
   skipReservedConcurrency: ctx("skipReservedConcurrency") === true || ctx("skipReservedConcurrency") === "true",
+  // -c fallbackPick=off goes back to strict-only picks (default on for paper).
+  fallbackPick: !(ctx("fallbackPick") === false || ["false", "off"].includes(String(ctx("fallbackPick")))),
   env: { account: process.env.CDK_DEFAULT_ACCOUNT, region: process.env.CDK_DEFAULT_REGION },
 });

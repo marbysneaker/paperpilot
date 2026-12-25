@@ -1091,3 +1091,95 @@ def test_exit_never_leaves_neither_stop_nor_sale(monkeypatch):
     res = run(deps, clock, "exit", DAY, 15, 55)
     assert broker.orders[STOP]["status"] == "canceled"
     assert res["status"] == "exited" and broker.positions["SPY"] == 0
+
+
+# --------------------------------------------------------------------------- fallback pick (daily paper trade)
+
+def fallback_cfg(on=True):
+    return live.WorkerConfig(watchlist=SYMS, data_wait=timedelta(seconds=4), expected_account="PA1234",
+                             fallback_pick=on)
+
+
+QUIET = {"SPY": 120_000.0, "NVDA": 110_000.0}   # relative volume 1.2 / 1.1: below the strict 1.5
+
+
+def test_fallback_is_off_by_default_and_a_quiet_day_stays_no_pick():
+    assert live.WorkerConfig(expected_account="PA1").fallback_pick is False
+    deps, clock, broker, *_ , store, alerts, _ = make(or_vol=QUIET)
+    assert run(deps, clock, "scan", DAY, 9, 45)["status"] == "no_pick"
+    st = store.states[DAY]
+    assert st["outcome"] == "no_pick" and "pick_type" not in st and "fallback_candidates" not in st
+
+
+def test_fallback_takes_top_ranked_symbol_on_a_quiet_day_and_tags_it():
+    deps, clock, broker, data, store, alerts, _ = make(or_vol=QUIET, config=fallback_cfg())
+    res = run(deps, clock, "scan", DAY, 9, 45)
+    assert res["status"] == "picked" and res["symbol"] == "SPY" and res["pick_type"] == "fallback"
+    st = store.states[DAY]
+    assert st["pick_type"] == "fallback" and st["phase"] == "watching"
+    assert st["candidates"] == []   # nothing met the strict rules
+    assert [c["symbol"] for c in st["fallback_candidates"]] == ["SPY", "NVDA"]
+    assert (st["or_high"], st["or_low"]) == (100.5, 99.5)
+    assert broker.submitted == []
+    assert any("FALLBACK" in line for line in alerts[-1][1])
+
+
+def test_strict_pick_wins_when_fallback_is_on():
+    deps, clock, broker, *_ , store, alerts, _ = make(or_vol={"SPY": 200_000.0, "NVDA": 400_000.0},
+                                                      config=fallback_cfg())
+    res = run(deps, clock, "scan", DAY, 9, 45)
+    assert res["symbol"] == "NVDA" and res["pick_type"] == "strict"
+    st = store.states[DAY]
+    assert st["pick_type"] == "strict" and "fallback_candidates" not in st
+    assert not any("FALLBACK" in line for line in alerts[-1][1])
+
+
+def test_fallback_skips_symbols_that_are_not_fractionable():
+    deps, clock, broker, *_ , store, alerts, _ = make(or_vol=QUIET, config=fallback_cfg())
+    broker.assets["SPY"]["fractionable"] = False
+    res = run(deps, clock, "scan", DAY, 9, 45)
+    assert res["symbol"] == "NVDA" and res["pick_type"] == "fallback"
+    assert store.states[DAY]["skipped"]["SPY"].startswith("not tradable")
+
+
+def test_fallback_still_needs_complete_data_or_records_no_pick():
+    deps, clock, broker, data, store, alerts, _ = make(or_vol=QUIET, config=fallback_cfg())
+    for sym in SYMS:   # no opening range at all for either symbol
+        data.minute[sym] = [b for b in data.minute[sym] if b.ts >= at(DAY, time(9, 45))]
+    assert run(deps, clock, "scan", DAY, 9, 45)["status"] == "no_pick"
+    assert store.states[DAY]["outcome"] == "no_pick"
+    assert any("not even for the looser fallback pick" in line for line in alerts[-1][1])
+
+
+def test_fallback_trade_uses_the_same_entry_sizing_stop_and_exit_and_is_tagged():
+    deps, clock, broker, data, store, alerts, _ = make(or_vol=QUIET, bars_after=breakout(at_minute=0),
+                                                      config=fallback_cfg())
+    run(deps, clock, "scan", DAY, 9, 45)
+    assert run(deps, clock, "monitor", DAY, 9, 46)["status"] == "entry_submitted"
+    entry = broker.submitted[0]
+    assert entry["client_order_id"] == "paperpilot-intra-2026-12-22-SPY-entry"
+    limit, qty = float(entry["limit_price"]), float(entry["qty"])
+    assert qty == pytest.approx(size_position(limit, 99.5, 500 * (1 - live.CASH_BUFFER), 25, Costs()), abs=1e-6)
+    assert broker.orders["paperpilot-intra-2026-12-22-SPY-stop"]["stop_price"] == "99.50"
+    assert any(line.startswith("[FALLBACK] ENTRY SPY") for line in alerts[-1][1])
+    # one trade a day: a second breakout later changes nothing
+    assert run(deps, clock, "monitor", DAY, 10, 30)["status"] == "holding"
+    assert run(deps, clock, "exit", DAY, 15, 55)["status"] == "exited"
+    assert any(line.startswith("[FALLBACK] EXITED SPY") for line in alerts[-1][1])
+    assert [o["side"] for o in broker.submitted] == ["buy", "sell", "sell"]
+    tagged = [a for a in store.audits if a["event"] == "order_submitted"]
+    assert len(tagged) == 3 and all(a["pick_type"] == "fallback" for a in tagged)
+    assert store.states[DAY]["outcome"] == "exited" and store.states[DAY]["pick_type"] == "fallback"
+
+
+def test_fallback_entry_is_still_blocked_by_the_kill_switch():
+    deps, clock, broker, *_ = make(or_vol=QUIET, bars_after=breakout(at_minute=0), kill="on",
+                                   config=fallback_cfg())
+    run(deps, clock, "scan", DAY, 9, 45)
+    assert run(deps, clock, "monitor", DAY, 9, 46)["status"] == "blocked"
+    assert broker.submitted == []
+
+
+def test_fallback_config_must_be_a_bool():
+    with pytest.raises(ValueError):
+        live.WorkerConfig(expected_account="PA1", fallback_pick="on")
