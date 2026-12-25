@@ -183,9 +183,11 @@ evidence that it is profitable.
   confirm that all nine schedules are enabled, that the monitor, exit and flat
   checks have run healthily, the state of either kill switch, or the account's
   positions.
-- **Daily SPY bot (Phases 2 to 4):** still deployed. Its kill switch was
-  reported `on`; keep it `on`, because turning it off would restart the
-  200-day strategy on the same paper account.
+- **Daily SPY bot (Phases 2 to 4):** still deployed. Its kill switch
+  `/paperpilot/kill-switch` read `on` as of the Dec 24 run, according to that
+  run's email: the run proposed buying SPY and was blocked. Keep it `on`,
+  because turning it off would restart the 200-day strategy on the same paper
+  account.
 - **Daily trading on paper (planned, in progress, not merged):** the owner
   decided on 2026-12-25 that the paper pilot should trade every market day for
   now: on a day with no qualifying stock, take the top-ranked candidate as a
@@ -206,7 +208,7 @@ evidence that it is profitable.
 | IP1 | The Phase 5 rules (I1 to I6) run live through the PP-5 worker on the scheduled minutes in PP-6 (scan 09:45, monitor 09:46 to 15:54, exits, flat checks, missed scan). Details live in `docs/pp5-intraday-worker.md` and `docs/pp6-intraday-schedules.md`. |
 | IP2 | Paper only, in code and CDK: paper endpoint, and the expected `PA` paper account checked on every run before reading or changing orders. |
 | IP3 | Budget **$500**. The **$25** daily loss limit (I5, now confirmed by the owner) is a *planned* loss used for sizing, not a hard cap on realized losses: size so a stop at the opening-range low loses at most $25 after costs. A gap through the stop, a slow fill or a failed exit can lose more. |
-| IP4 | Intraday kill switch: SSM `/paperpilot/intraday/kill-switch`, deployed `on`. Only `off` allows new entries; an unreadable switch blocks them. Stops, exits and flat checks always run. Separate from the daily bot's switch (A5). |
+| IP4 | Intraday kill switch: SSM `/paperpilot/intraday/kill-switch`, deployed with the default `on`; the learning-run plan sets it to `off` last, after the protective schedules. Its current value is not recorded here, because no read of it has been reported (the scan emails don't show it). Only `off` allows new entries; an unreadable switch blocks them. Stops, exits and flat checks always run. Separate from the daily bot's switch (A5). |
 | IP5 | Market data: Alpaca's free **IEX** feed for today and for the scan's history. Live results are not directly comparable with SIP backtests; comparisons use IEX history. |
 | IP6 | Flat every night is the **objective**, not a guarantee. The worker only sells shares it can prove it bought that day and never touches other positions. PP-5 documents the cases where shares can be held overnight: an entry whose order never becomes visible (unknown ownership), an exit or flatten that can't be confirmed, and a sale queued after hours. Those raise alerts and need manual reconciliation in the paper dashboard. |
 | IP7 | Every scan, trade, problem and alarm is *intended* to be emailed through SNS. Scan emails have been received; end-to-end delivery of the other alert types (exit, flat check, alarms, schedule delivery failures) is still to be verified. |
