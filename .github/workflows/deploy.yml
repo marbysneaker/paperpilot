@@ -1,0 +1,120 @@
+# Tests every pull request and push to main. After a merge to main it can also
+# update the existing AWS stacks, but only once the repository variable
+# AUTO_DEPLOY is set (see docs/auto-deploy.md):
+#   unset or "off"  tests only, no AWS access at all
+#   "diff"          tests, then show what a deploy would change; deploys nothing
+#   "deploy"        tests, diff, safety check on the diff, then deploy
+name: Test and deploy
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: infra/package-lock.json
+      - name: Python tests
+        run: |
+          python -m pip install -e ".[test]"
+          python -m pytest -q
+      - name: Infra tests
+        working-directory: infra
+        run: |
+          npm ci
+          npm test
+
+  deploy:
+    needs: test
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      github.event_name != 'pull_request' &&
+      (vars.AUTO_DEPLOY == 'diff' || vars.AUTO_DEPLOY == 'deploy')
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # One deploy at a time; a newer merge waits instead of cancelling one mid-way.
+    concurrency:
+      group: aws-deploy
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write   # lets GitHub sign in to the deploy-only AWS role (no stored keys)
+    env:
+      AWS_REGION: us-west-2
+      CDK_DEFAULT_REGION: us-west-2
+      HAS_ROLE: ${{ secrets.AWS_DEPLOY_ROLE_ARN != '' }}
+      HAS_KEYS: ${{ secrets.AWS_ACCESS_KEY_ID != '' && secrets.AWS_SECRET_ACCESS_KEY != '' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: infra/package-lock.json
+
+      - name: Check that AWS sign-in is set up
+        if: env.HAS_ROLE != 'true' && env.HAS_KEYS != 'true'
+        run: |
+          echo "AUTO_DEPLOY is set, but neither AWS_DEPLOY_ROLE_ARN nor the AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY secrets are. See docs/auto-deploy.md." >&2
+          exit 1
+
+      # Recommended: GitHub signs in to a deploy-only role, so no long-lived key is stored.
+      - name: AWS sign-in (deploy role)
+        if: env.HAS_ROLE == 'true'
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+          role-session-name: paperpilot-deploy-${{ github.run_id }}
+          aws-region: us-west-2
+
+      # Alternative: access keys of a deploy-only IAM user. Never the root account's keys.
+      - name: AWS sign-in (deploy user keys)
+        if: env.HAS_ROLE != 'true' && env.HAS_KEYS == 'true'
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: us-west-2
+
+      - name: Refuse root credentials
+        run: |
+          arn="$(aws sts get-caller-identity --query Arn --output text)"
+          case "$arn" in
+            *:root) echo "These are the AWS root account's credentials. Use the deploy-only role or user instead." >&2; exit 1 ;;
+          esac
+
+      - name: Install CDK app
+        working-directory: infra
+        run: npm ci
+
+      - name: Diff, check and deploy
+        working-directory: infra
+        env:
+          DEPLOY_STACKS: ${{ vars.DEPLOY_STACKS }}
+          NOTIFY_EMAIL: ${{ secrets.NOTIFY_EMAIL }}
+          INTRADAY_EXPECTED_ACCOUNT: ${{ secrets.INTRADAY_EXPECTED_ACCOUNT }}
+          DAILY_BUDGET: ${{ vars.DAILY_BUDGET }}
+          DAILY_CADENCE: ${{ vars.DAILY_CADENCE }}
+          DAILY_SKIP_RESERVED_CONCURRENCY: ${{ vars.DAILY_SKIP_RESERVED_CONCURRENCY }}
+          INTRADAY_BUDGET: ${{ vars.INTRADAY_BUDGET }}
+          INTRADAY_LOSS_LIMIT: ${{ vars.INTRADAY_LOSS_LIMIT }}
+          INTRADAY_SKIP_RESERVED_CONCURRENCY: ${{ vars.INTRADAY_SKIP_RESERVED_CONCURRENCY }}
+        run: bash ../scripts/ci_deploy.sh "${{ vars.AUTO_DEPLOY }}"
