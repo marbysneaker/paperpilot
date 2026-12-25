@@ -320,7 +320,7 @@ duplicate an order.
 
 ### Automatic deploys from GitHub
 
-`.github/workflows/deploy.yml` tests every pull request and, once you set it up, updates the existing
+`.github/workflows/deploy.yml` tests and security-scans every pull request and, once you set it up, updates the existing
 stacks after each merge to `main`, with a deploy-only role (no root keys). It never deploys the intraday
 schedules, never deletes a stack and never writes a kill switch. Setup and limits: [docs/auto-deploy.md](docs/auto-deploy.md).
 

@@ -1,7 +1,7 @@
 # Automatic deploys after a merge to main
 
-`.github/workflows/deploy.yml` runs the Python and infra tests on every pull
-request and every push to `main`. After a merge to `main` it can also update the
+`.github/workflows/deploy.yml` runs the Python and infra tests and the security
+scans on every pull request and every push to `main`. After a merge to `main` it can also update the
 **existing** AWS stacks in **us-west-2**, so nobody has to run `cdk deploy` by hand.
 Your review of each pull request stays the check before anything goes live.
 
@@ -37,6 +37,41 @@ Changes to IAM permissions in a merged pull request **do** deploy without a prom
 
 To stop automatic deploys at any time, set `AUTO_DEPLOY` to `off`. To stop
 trading, use the kill switch as before; deploys don't change it.
+
+## Security scans
+
+The `security` job runs on every pull request and every push to `main`. A deploy only
+starts when the tests and every scan passed, so a failing scan blocks the deploy.
+The job has read-only access to the repo, no AWS access and no secrets, and it
+doesn't comment on pull requests.
+
+| scanner | what it checks | fails the run on | warning only |
+|---|---|---|---|
+| Gitleaks 8.30.1 | keys, tokens and passwords in the code and the whole git history | any finding (printed redacted) | none |
+| Bandit 1.9.4 | risky patterns in the Python code (`paperpilot/`, `scripts/`) | high severity | medium and low |
+| pip-audit 2.10.1 | known vulnerabilities in the Python packages the project installs | any known vulnerability, because its data has no severity levels | none |
+| npm audit | known vulnerabilities in the infra packages (`infra/package-lock.json`) | high and critical | moderate and low |
+| Checkov 3.4.17 | risky settings in the CloudFormation templates synthesized from the CDK app (all three stacks) | the high-impact checks listed below | every other failed check |
+
+Checkov's own severity levels need a paid Prisma Cloud key, so the workflow names the
+checks that fail the run instead (`CHECKOV_HARD_FAIL` in the workflow): public S3
+access (CKV_AWS_20, 53 to 57), hard-coded secrets (CKV_AWS_45, 46), roles anyone can
+assume (CKV_AWS_60, 61), admin or `*` policies (CKV_AWS_62, 63), credentials exposure
+(CKV_AWS_107), unconstrained permissions management (CKV_AWS_109) and privilege
+escalation (CKV_AWS_110). To make another check blocking, add its ID there.
+
+Findings when this was set up (Dec 25, 2026), none blocking:
+- Bandit: 0 high, 2 medium (B310 `urlopen` in `paperpilot/alpaca.py` and
+  `scripts/download_spy.py`; both call fixed https hosts: Alpaca's paper endpoint, Yahoo and Stooq), 5 low (B311 `random` for
+  synthetic test data, B110 `try/except/pass` around a failure email). No suppressions.
+- npm audit: 0 vulnerabilities. pip-audit: none in tzdata and pytest.
+- Gitleaks wasn't run on my computer. A search of the whole history for AWS, Alpaca,
+  GitHub and private-key patterns found only the test fixture `PKTESTKEYID000000000`.
+  If Gitleaks flags a fake test value, allowlist that exact value in a `.gitleaks.toml`
+  rather than turning the scan off.
+
+All outside actions are pinned to commit SHAs (the version is in a comment next to
+each), and the Gitleaks download is checked against its published SHA-256.
 
 ## Setup (once)
 
@@ -121,6 +156,5 @@ The kill switches, the Alpaca keys secret and the stacks are unaffected by this.
 - The dashboard stack (branch `claude/dashboard-v1`) isn't in the list. After it's
   merged and deployed once by hand, add it to `scripts/ci_deploy.sh` and to the
   `CheckThePaperPilotStacksExist` statement of the policy.
-- The workflow uses the version tags of GitHub's and AWS's official actions
-  (`actions/*@v4/v5`, `aws-actions/configure-aws-credentials@v4`). Pinning them to
-  commit SHAs is a further hardening step.
+- To update a pinned action, replace both the SHA and the version comment, and
+  take the SHA from the action's own release tag.
