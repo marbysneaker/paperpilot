@@ -11,12 +11,15 @@ Environment:
 - ``TOPIC_ARN``: SNS topic for run results and failure alerts.
 - ``BUDGET`` (500), ``LOSS_LIMIT`` (25), ``WATCHLIST``, ``DATA_FEED`` (iex).
 - ``EXPECTED_ACCOUNT`` (required): the $500 Alpaca paper account number; every run checks it.
+- ``FALLBACK_PICK``: ``on`` takes the looser fallback pick on days the strict scan
+  finds nothing (tagged ``pick_type`` "fallback"); ``off`` (the default) is strict only.
 
 DynamoDB items (partition ``INTRA#<session date>``):
 - ``STATE``: the day's state, JSON, written with an optimistic version check
+  (includes ``pick_type``, "strict" or "fallback", on days with a pick)
 - ``LOCK``: the session lock (owner + expiry), conditional put/delete
 - ``AUDIT#<ts>#<run id>#<seq>#<event>``: every event, put-only
-- partition ``INTRAORDER`` / ``<client order id>``: each submitted order
+- partition ``INTRAORDER`` / ``<client order id>``: each submitted order, with its ``pick_type``
 """
 
 from __future__ import annotations
@@ -106,6 +109,10 @@ def config_from_env(env: dict[str, str]) -> live.WorkerConfig:
     if env.get("WATCHLIST"):
         kw["watchlist"] = tuple(s.strip().upper() for s in env["WATCHLIST"].split(",") if s.strip())
     kw["expected_account"] = env.get("EXPECTED_ACCOUNT", "").strip()
+    fallback = env.get("FALLBACK_PICK", "off").strip().lower()
+    if fallback not in ("on", "off"):
+        raise ConfigError("FALLBACK_PICK must be 'on' or 'off'")
+    kw["fallback_pick"] = fallback == "on"
     try:
         return live.WorkerConfig(**kw)
     except ValueError as exc:

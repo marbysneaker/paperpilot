@@ -31,12 +31,19 @@ the watchlist using only bars up to then plus earlier sessions:
 
 and picks the top one (or none). Later bars, and later sessions, cannot change
 the pick.
+
+Fallback (optional, off unless asked for): on a day the strict scan picks
+nothing, ``fallback_scan`` re-ranks the same watchlist with only the history
+and liquidity filters (price, average dollar volume) and takes the top one by
+relative opening volume. The entry, stop and exit rules are the same. Fallback
+picks are tagged ``"fallback"`` (strict ones ``"strict"``) so the two sets of
+results can be compared separately. The strict rules themselves never change.
 """
 
 from __future__ import annotations
 
 from bisect import bisect_left
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime, time, timedelta
 
 from paperpilot.exchange_calendar import REGULAR_OPEN, session_close
@@ -217,3 +224,29 @@ def candidates(universe: dict[str, SymbolData], d: date, rule: RuleConfig, scan:
 def pick(universe: dict[str, SymbolData], d: date, rule: RuleConfig, scan: ScanConfig) -> Candidate | None:
     found = candidates(universe, d, rule, scan)
     return found[0] if found else None
+
+
+# --------------------------------------------------------------------------- fallback
+
+PICK_STRICT = "strict"
+PICK_FALLBACK = "fallback"
+
+
+def fallback_scan(scan: ScanConfig) -> ScanConfig:
+    """The looser fallback scan: the same history, price and dollar-volume filters,
+    with no minimum relative opening volume and no minimum gap. Ranking is unchanged."""
+    return replace(scan, min_rel_volume=0.0, min_gap=float("-inf"))
+
+
+def pick_with_fallback(universe: dict[str, SymbolData], d: date, rule: RuleConfig, scan: ScanConfig,
+                       fallback: bool) -> tuple[Candidate | None, str | None]:
+    """(pick, PICK_STRICT | PICK_FALLBACK | None). The strict pick always wins; the
+    fallback is tried only when ``fallback`` is on and the strict scan found nothing."""
+    c = pick(universe, d, rule, scan)
+    if c is not None:
+        return c, PICK_STRICT
+    if fallback:
+        c = pick(universe, d, rule, fallback_scan(scan))
+        if c is not None:
+            return c, PICK_FALLBACK
+    return None, None
