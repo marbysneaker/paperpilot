@@ -65,6 +65,13 @@ Findings when this was set up (Dec 25, 2026), none blocking:
   `scripts/download_spy.py`; both call fixed https hosts: Alpaca's paper endpoint, Yahoo and Stooq), 5 low (B311 `random` for
   synthetic test data, B110 `try/except/pass` around a failure email). No suppressions.
 - npm audit: 0 vulnerabilities. pip-audit: none in tzdata and pytest.
+- Checkov: 74 checks passed and 15 failed, none of them blocking. All 15 are hardening
+  suggestions: customer-managed KMS keys for the DynamoDB tables, the Alpaca secret,
+  the log groups, the SNS topics and the Lambda environment (CKV_AWS_119, 149, 158, 26,
+  173); the schedules' delivery-failure queue encryption (CKV_AWS_27); Lambdas inside a
+  VPC (CKV_AWS_117); and a Lambda dead-letter queue (CKV_AWS_116; failures already go
+  to SNS). AWS-managed encryption is on by default for these services, and each
+  customer-managed key costs about $1 a month, so they stay warnings. No suppressions.
 - Gitleaks wasn't run on my computer. A search of the whole history for AWS, Alpaca,
   GitHub and private-key patterns found only the test fixture `PKTESTKEYID000000000`.
   If Gitleaks flags a fake test value, allowlist that exact value in a `.gitleaks.toml`
