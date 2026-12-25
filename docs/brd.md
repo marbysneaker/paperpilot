@@ -1,8 +1,12 @@
-# BRD summary: 200-day-average SPY rule, backtest to automatic paper trading
+# BRD summary: PaperPilot, from the SPY 200-day backtest to intraday paper trading
 
-Phases 1 to 3 below were written for the weekly cadence. Phase 4 (at the end)
-moves paper trading to a daily cadence and keeps weekly as an option; where
-Phase 4 differs from an earlier requirement, Phase 4 wins.
+Phases 1 to 3 below were written for the weekly cadence. Phase 4 moves paper
+trading to a daily cadence and keeps weekly as an option; where Phase 4 differs
+from an earlier requirement, Phase 4 wins. Phase 5 adds the intraday
+opening-range breakout as research. Phase 6 (at the end) records the intraday
+bot running on the paper account, the visibility and delivery work around it,
+and the plan for going live; where Phase 6 differs from an earlier phase,
+Phase 6 wins.
 
 ## Phase 1: weekly 200-day-average SPY backtest (v0.1)
 
@@ -151,3 +155,72 @@ The owner wants a more aggressive, day-trading approach and to retire the
 | I6 | Costs on every fill (bps, per-share slippage, commission) and a doubled-cost stress run. |
 | I7 | In-sample and held-out periods simulated separately from $500; the in-sample run cannot see held-out data. Report net return, max drawdown, worst day, trades, win rate, costs for the scanner, the same rule on SPY only, and buy-and-hold SPY. |
 | I8 | No orders and no AWS changes in this phase. The live intraday Lambda (design in PP-3) follows only after real-data results are reviewed. |
+
+## Phase 6: intraday paper trading, visibility, delivery and the road to live (v0.6)
+
+The Phase 5 research moved onto the paper account. The owner then asked for a
+way to watch the bot from a phone, a record of why stocks are passed over, a
+daily AI read of the results, automatic deploys with security scans, and a plan
+for going live. Status as of 2026-12-25. Items marked **planned** are agreed
+direction, not built or deployed.
+
+### Status
+
+- **Intraday bot (PP-5 worker, PP-6 schedules):** deployed 2026-12-22 to the
+  Alpaca **paper** account in AWS us-west-2 and running on market days. Scans
+  on Dec 22, 23 and 24 found no qualifying stock, so no trade has been placed yet.
+- **Daily SPY bot (Phases 2 to 4):** still deployed and running every session,
+  with its kill switch `on`, so it proposes orders but places none. Turning it
+  off would restart the 200-day strategy on the same account.
+- **Dashboard (#17):** built on the review branch `claude/dashboard-v1`, not
+  merged or deployed.
+- **Auto-deploy and security scans:** built on the review branch
+  `claude/auto-deploy-on-merge`, not merged and not switched on.
+- **Wider universe (#14), scan journal (#15), AI analysis (#16):** design or
+  research stage (planned).
+
+### Intraday bot on paper
+
+| # | Requirement |
+|---|-------------|
+| IP1 | The Phase 5 rules (I1 to I6) run live through the PP-5 worker on the scheduled minutes in PP-6 (scan 09:45, monitor 09:46 to 15:54, exits, flat checks, missed scan). Details live in `docs/pp5-intraday-worker.md` and `docs/pp6-intraday-schedules.md`. |
+| IP2 | Paper only, in code and CDK: paper endpoint, and the expected `PA` paper account checked on every run before reading or changing orders. |
+| IP3 | Budget **$500**; daily loss limit **$25** (I5, now confirmed by the owner): size so a stop at the opening-range low loses at most $25 after costs. A gap through the stop can lose more. |
+| IP4 | Intraday kill switch: SSM `/paperpilot/intraday/kill-switch`, deployed `on`. Only `off` allows new entries; an unreadable switch blocks them. Stops, exits and flat checks always run. Separate from the daily bot's switch (A5). |
+| IP5 | Market data: Alpaca's free **IEX** feed for today and for the scan's history. Live results are not directly comparable with SIP backtests; comparisons use IEX history. |
+| IP6 | Flat every night; the worker only sells shares it bought that day and never touches other positions. |
+| IP7 | Every scan, trade, problem and alarm is emailed through SNS. |
+
+### Visibility (issues #14 to #17)
+
+| # | Requirement |
+|---|-------------|
+| V1 | **Dashboard (#17, built for review):** one private, phone-friendly page showing the daily bot's recent runs, each intraday session's scan, pick, fills and P&L before fees, both kill switches read live, and every `PaperPilot*` alarm. One `GET` route behind Cognito sign-in with an authenticator-app code; one user, no self sign-up. The reader can only read the two bot tables, the two kill switches and alarm states; it is denied writes, the Alpaca secret, Lambda invokes and schedules, so it has no path to the broker. Unreadable data shows as unavailable, never as zero. About $0.50 a month. |
+| V2 | **Scan journal (#15, planned):** each scan records, per symbol, the measured values, thresholds and reason codes for passing or rejecting it, plus the day's outcome, in the existing intraday table (`JOURNAL#<date>`). Missing data is kept distinct from a real rejection. The dashboard shows it later without new permissions. |
+| V3 | **AI analysis (#16, planned):** one short daily research note per market day from a low-cost Bedrock model over the journal and results. Metrics are computed in Python; the note separates facts from hypotheses and is advisory only. It has **no trading access**: it cannot place orders or change rules, parameters, AWS settings or credentials. |
+| V4 | **Wider universe (#14, planned research):** compare the current 10-stock watchlist with a predeclared 30 to 50 liquid US stocks, same entry rules, one trade a day, $500 and $25 risk. Chronological test with an untouched period or forward paper results; no tuning on held-out data. |
+| V5 | **Cost:** the whole project targets about **$20 a month** on AWS. Budget alerts are warnings, not hard caps. |
+
+### Delivery
+
+| # | Requirement |
+|---|-------------|
+| C1 | **Auto-deploy on merge (built for review):** a GitHub workflow runs the Python and infra tests and the security scans on every pull request and every push to `main`. After a merge it can update the existing `PaperPilot` and `PaperPilotIntradayWorker` stacks in us-west-2, gated by the repository variable `AUTO_DEPLOY` (`off` by default, then `diff`, then `deploy`). |
+| C2 | Deploy credentials are limited to deploying: preferably a GitHub OIDC role trusted only for this repository's `main` branch, with no stored keys. Root credentials are refused. |
+| C3 | A guard script (`scripts/ci_deploy_guard.py`) stops the deploy when the diff would change a kill switch, the Alpaca secret or a schedule, or remove or replace a resource. The intraday schedules stack is never auto-deployed, and the workflow never writes a kill switch or invokes a Lambda. |
+| C4 | **Security scans:** Gitleaks, Bandit, pip-audit, npm audit and Checkov run on every pull request and push to `main`. High and critical findings, any Gitleaks finding, any known Python package vulnerability and the listed high-impact Checkov checks fail the run and **block the deploy**; medium and low findings are warnings. |
+| C5 | Merges to `main` go through a reviewed pull request; branch protection on `main` is recommended before `AUTO_DEPLOY` is set to `deploy`. |
+| C6 | **Cadence:** one-week sprints starting Mondays, closed by the Saturday 6 PM (Pacific) weekly review; a short daily stand-up after the 2:15 PM (Pacific) run on market days. |
+
+### Going live (planned, not built)
+
+The owner's direction, recorded 2026-12-25. Nothing in this phase connects to
+a live account; every requirement above stays paper only until a later,
+reviewed change.
+
+| # | Requirement |
+|---|-------------|
+| G1 | **Broker:** Alpaca, live **cash** account of about **$2,000**. No margin, no leverage, no shorting (I4 still applies: settled funds only). |
+| G2 | **Gate:** live trading starts only after the bot proves itself on paper. The pass criteria are to be written down before the switch and judged on paper results, not backtests. |
+| G3 | **Owner review:** before real money, the owner's own review of merges comes back into the process, on top of the agent reviews, for anything that can reach the live account. |
+| G4 | The switch to live is a separate, reviewed change with its own kill switch, account check and loss limits. It is never made by auto-deploy alone. |
