@@ -349,6 +349,8 @@ kept (delete them in the console if you want them gone).
 
 The `paperpilot-intraday-paper` Lambda runs the intraday breakout on Alpaca **paper** when the PP-6 schedules invoke it, with a $500 budget and a $25 daily loss limit. Its kill switch starts on. See [docs/pp5-intraday-worker.md](docs/pp5-intraday-worker.md) for the event contract, the entry rule (identical to the backtest), failure handling and deploy steps. Nothing is deployed or enabled by merging it.
 
+A private, read-only dashboard for the owner's phone (issue #17) lives in `paperpilot/dashboard`, `web/dashboard` and `infra/lib/dashboard-stack.ts`. It only reads the bots' tables, kill switches and alarms; see [docs/pp17-dashboard.md](docs/pp17-dashboard.md). Nothing is deployed by merging it.
+
 ## SPY closing-hour momentum v2 (offline backtest)
 
 A separate, offline-only backtest of the strategy the group locked on 2026-12-22. It has no broker, no orders and no
