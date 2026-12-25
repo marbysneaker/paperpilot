@@ -10,6 +10,7 @@ import * as lambda from "aws-cdk-lib/aws-lambda";
 import * as logs from "aws-cdk-lib/aws-logs";
 import * as s3 from "aws-cdk-lib/aws-s3";
 import * as s3deploy from "aws-cdk-lib/aws-s3-deployment";
+import * as fs from "node:fs";
 import * as path from "node:path";
 import { Construct } from "constructs";
 import { KILL_SWITCH_PARAM, lambdaCode } from "./paperpilot-stack";
@@ -46,6 +47,12 @@ export const DASHBOARD_DENIED_ACTIONS = [
 ];
 
 export const DASHBOARD_ROUTE = "/api/dashboard";
+
+/** The page files: web/dashboard at the repo root, from infra/lib (ts-node) or infra/dist/lib (compiled). */
+export const PAGE_DIR = [path.resolve(__dirname, "..", "..", "web", "dashboard"),
+  path.resolve(__dirname, "..", "..", "..", "web", "dashboard")].find(
+  (dir) => fs.existsSync(path.join(dir, "index.html")),
+) ?? (() => { throw new Error("cannot find web/dashboard next to infra/"); })();
 
 export interface DashboardStackProps extends cdk.StackProps {
   /** The daily stack's audit table name (PaperPilot output TableName). */
@@ -204,7 +211,7 @@ export class DashboardStack extends cdk.Stack {
     new s3deploy.BucketDeployment(this, "Page", {
       destinationBucket: site,
       sources: [
-        s3deploy.Source.asset(path.resolve(__dirname, "..", "..", "web", "dashboard")),
+        s3deploy.Source.asset(PAGE_DIR),
         s3deploy.Source.jsonData("config.json", {
           apiUrl: api.apiEndpoint,
           authUrl: domain.baseUrl(),
