@@ -122,16 +122,18 @@ cfn() {
     aws cloudformation "$@"
 }
 
-READY=()
+READY=()      # stack names, in order
+READY_IDS=()  # the ID of each checked change set, executed by ID only
 for stack in $STACKS; do
   stack_args "$stack"
   echo "::group::cdk prepare change set $stack"
   npx cdk deploy "$stack" "${ARGS[@]}" --method=prepare-change-set --change-set-name "$CS_NAME" \
     --require-approval never --no-color
   echo "::endgroup::"
+  # Look the name up once to learn the change set's ID; from here on use only the ID.
   set +e
-  cfn describe-change-set --stack-name "$stack" --change-set-name "$CS_NAME" --output json \
-    > "$OUT_DIR/$stack.changeset.json" 2> "$OUT_DIR/$stack.changeset.err"
+  cs_id="$(cfn describe-change-set --stack-name "$stack" --change-set-name "$CS_NAME" \
+    --query ChangeSetId --output text 2> "$OUT_DIR/$stack.changeset.err")"
   rc=$?
   set -e
   if [[ $rc -ne 0 ]]; then
@@ -142,16 +144,25 @@ for stack in $STACKS; do
     cat "$OUT_DIR/$stack.changeset.err" >&2
     exit 1
   fi
-  if ! python3 "$GUARD" --change-set "$stack" "$OUT_DIR/$stack.changeset.json"; then
-    cfn delete-change-set --stack-name "$stack" --change-set-name "$CS_NAME" || true
+  cfn describe-change-set --change-set-name "$cs_id" --output json > "$OUT_DIR/$stack.changeset.json"
+  cfn get-template --change-set-name "$cs_id" --template-stage Original \
+    --query TemplateBody --output json > "$OUT_DIR/$stack.template.json"
+  if ! python3 "$GUARD" --change-set "$stack" "$OUT_DIR/$stack.changeset.json" \
+      "$OUT_DIR/$stack.template.json" --account "$ACCOUNT"; then
+    cfn delete-change-set --change-set-name "$cs_id" || true
     exit 1
   fi
   READY+=("$stack")
+  READY_IDS+=("$cs_id")
 done
 
-for stack in "${READY[@]}"; do
+for i in "${!READY[@]}"; do
+  stack="${READY[$i]}"
+  cs_id="${READY_IDS[$i]}"
   echo "::group::execute change set $stack"
-  cfn execute-change-set --stack-name "$stack" --change-set-name "$CS_NAME"
+  # By ID: if the checked change set is gone or was replaced, this fails instead of
+  # running something else.
+  cfn execute-change-set --change-set-name "$cs_id"
   cfn wait stack-update-complete --stack-name "$stack"
   status="$(cfn describe-stacks --stack-name "$stack" --query 'Stacks[0].StackStatus' --output text)"
   echo "$stack: $status"

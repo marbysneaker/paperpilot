@@ -2,8 +2,10 @@
 """Decide whether a deploy is safe to run without a person reviewing it.
 
 Usage:
-  python scripts/ci_deploy_guard.py STACK DIFF_FILE                     # cdk diff --no-color output
-  python scripts/ci_deploy_guard.py --change-set STACK CHANGE_SET_JSON  # aws cloudformation describe-change-set
+  python scripts/ci_deploy_guard.py STACK DIFF_FILE           # cdk diff --no-color output
+  python scripts/ci_deploy_guard.py --change-set STACK CHANGE_SET_JSON TEMPLATE_JSON --account ACCOUNT_ID
+      # CHANGE_SET_JSON: aws cloudformation describe-change-set, by the change set's ID
+      # TEMPLATE_JSON: that change set's template (get-template --change-set-name ID)
 
 Exit 0 means only allowlisted changes; exit 1 prints why not. Both checks fail
 closed: anything they don't recognise needs a reviewed deploy by hand. The
@@ -65,6 +67,7 @@ PROTECTED_TYPES = {
     "AWS::Scheduler::Schedule": "a trading schedule",
     "AWS::Scheduler::ScheduleGroup": "the schedule group",
 }
+REGION = "us-west-2"
 REPLACE_FLAG = re.compile(r"\b(replace|may replace|requires replacement|may be replaced)\b", re.IGNORECASE)
 
 # What each stack may change automatically. Logical IDs come from the synthesized templates.
@@ -261,8 +264,14 @@ def _targets(details: list) -> tuple[set, set, set]:
     return attrs, names, causes
 
 
-def change_set_problems(stack: str, change_set: object) -> list[str]:
-    """Check `aws cloudformation describe-change-set` output: the change set that will run."""
+def change_set_problems(stack: str, change_set: object, template: object = None,
+                        account: str | None = None) -> list[str]:
+    """Check `aws cloudformation describe-change-set` output: the change set that will run.
+
+    With `template` (the change set's own template) and `account`, also check that the
+    change set ID and stack ID are in that account and region, and that the new worker
+    version and its retry setting point at the worker function and that version.
+    """
     rules = STACKS.get(stack)
     if rules is None:
         return [f"{stack}: not a stack this workflow may deploy"]
@@ -270,6 +279,13 @@ def change_set_problems(stack: str, change_set: object) -> list[str]:
         return [f"{stack}: the change set isn't a JSON object"]
     if change_set.get("StackName") != stack:
         return [f"{stack}: the change set is for stack {change_set.get('StackName')!r}"]
+    acct = re.escape(account) if account else r"\d{12}"
+    cs_id = str(change_set.get("ChangeSetId") or "")
+    stack_id = str(change_set.get("StackId") or "")
+    if not re.fullmatch(rf"arn:aws:cloudformation:{REGION}:{acct}:changeSet/[A-Za-z0-9-]+/[0-9a-f-]{{36}}", cs_id):
+        return [f"{stack}: the change set ID isn't one in this account and region"]
+    if not re.fullmatch(rf"arn:aws:cloudformation:{REGION}:{acct}:stack/{re.escape(stack)}/[0-9a-f-]{{36}}", stack_id):
+        return [f"{stack}: the change set's stack isn't {stack} in this account and region"]
     if change_set.get("Status") != "CREATE_COMPLETE" or change_set.get("ExecutionStatus") != "AVAILABLE":
         return [f"{stack}: the change set isn't ready to run "
                 f"(status {change_set.get('Status')}, execution {change_set.get('ExecutionStatus')})"]
@@ -328,36 +344,76 @@ def change_set_problems(stack: str, change_set: object) -> list[str]:
             found.append(f"{stack}: moves the worker's retry settings without a new worker version: {label}")
         elif not any(c.split(".")[0] == pair[1] for c in causes):
             found.append(f"{stack}: the worker's retry settings don't move to the new version: {label}")
+    if template is not None:
+        found.extend(template_problems(stack, rules, template, pair))
+    return found
+
+
+def template_problems(stack: str, rules: dict, template: object, pair: tuple[str, str] | None) -> list[str]:
+    """Check the change set's template: the new version and its retry setting belong to the worker."""
+    if not isinstance(template, dict) or not isinstance(template.get("Resources"), dict):
+        return [f"{stack}: the change set's template can't be read"]
+    resources = template["Resources"]
+    versions = [k for k, r in resources.items() if isinstance(r, dict) and r.get("Type") == "AWS::Lambda::Version"]
+    if "version_id" not in rules:
+        return [f"{stack}: the template has a Lambda version, which this stack never has"] if versions else []
+    worker = next(iter(rules["functions"].values()))
+    found: list[str] = []
+    if len(versions) != 1:
+        return [f"{stack}: the template should hold exactly one worker version, not {len(versions)}"]
+    current = versions[0]
+    if pair is not None and current != pair[1]:
+        found.append(f"{stack}: the template's worker version isn't the one the change set adds")
+    if (resources[current].get("Properties") or {}).get("FunctionName") != {"Ref": worker}:
+        found.append(f"{stack}: the new version isn't a version of the worker function")
+    config = (resources.get(rules["config_id"]) or {}).get("Properties") or {}
+    if config.get("FunctionName") != {"Ref": worker}:
+        found.append(f"{stack}: the worker's retry settings aren't on the worker function")
+    if config.get("Qualifier") != {"Fn::GetAtt": [current, "Version"]}:
+        found.append(f"{stack}: the worker's retry settings don't point at the current worker version")
     return found
 
 
 def main(argv: list[str]) -> int:
     args = argv[1:]
-    mode = "diff"
     if args and args[0] == "--change-set":
-        mode, args = "change set", args[1:]
-    if len(args) != 2:
-        print("usage: ci_deploy_guard.py [--change-set] STACK FILE", file=sys.stderr)
-        return 2
-    stack, path = args[0], Path(args[1])
-    try:
-        text = path.read_text(encoding="utf-8", errors="replace")
-    except OSError as exc:
-        print(f"Automatic deploy stopped: can't read {path.name} ({exc}).")
-        return 1
-    if mode == "diff":
-        found = problems(stack, text)
-    else:
+        rest = args[1:]
+        account = None
+        if "--account" in rest:
+            i = rest.index("--account")
+            account = rest[i + 1] if i + 1 < len(rest) else ""
+            rest = rest[:i] + rest[i + 2:]
+        if len(rest) != 3 or not account or not re.fullmatch(r"\d{12}", account):
+            print("usage: ci_deploy_guard.py --change-set STACK CHANGE_SET_JSON TEMPLATE_JSON "
+                  "--account ACCOUNT_ID", file=sys.stderr)
+            return 2
+        stack, cs_path, tpl_path = rest
         try:
-            found = change_set_problems(stack, json.loads(text))
-        except json.JSONDecodeError as exc:
-            found = [f"{stack}: the change set isn't valid JSON ({exc})"]
+            change_set = json.loads(Path(cs_path).read_text(encoding="utf-8"))
+            template = json.loads(Path(tpl_path).read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            print(f"Automatic deploy stopped: can't read the change set or its template ({exc}).")
+            return 1
+        found = change_set_problems(stack, change_set, template, account)
+        what = "change set"
+    else:
+        if len(args) != 2:
+            print("usage: ci_deploy_guard.py STACK DIFF_FILE", file=sys.stderr)
+            return 2
+        stack, path = args
+        try:
+            text = Path(path).read_text(encoding="utf-8", errors="replace")
+        except OSError as exc:
+            print(f"Automatic deploy stopped: can't read the diff ({exc}).")
+            return 1
+        found = problems(stack, text)
+        what = "diff"
     if found:
         print("Automatic deploy stopped. These changes need a reviewed deploy by hand:")
         for p in found:
             print(f"  - {p}")
         return 1
-    print(f"{stack}: the {mode} has only allowlisted changes; safe to deploy automatically")
+    print(f"{stack}: the {what} has only allowlisted changes; safe to deploy automatically")
     return 0
 
 

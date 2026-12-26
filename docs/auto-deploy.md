@@ -38,9 +38,12 @@ Nothing touches AWS until you set the repository variable `AUTO_DEPLOY`:
   new version; any other added, removed or replaced resource; and an empty section or
   an empty, unreadable or cut-off diff.
 - Two checks, same rules (`scripts/ci_deploy_guard.py`): first on the `cdk diff` text,
-  then on the CloudFormation change set itself (`describe-change-set` JSON). The
-  workflow then executes **that** change set, so what runs is exactly what was checked;
-  it never runs a fresh `cdk deploy`. The diff tests use real `cdk diff` output from
+  then on the CloudFormation change set itself (`describe-change-set` JSON) and that
+  change set's template. The change set check also requires its ID and stack ID to be
+  in this account and region, and the template's new version and retry setting to
+  point at the worker function and that version. The workflow then executes the
+  change set **by its ID**, so what runs is exactly what was checked; if it's gone,
+  the run fails. It never runs a fresh `cdk deploy`. The diff tests use real `cdk diff` output from
   these stacks; the change-set tests are written to the documented API shape.
 - The Lambda packages aren't byte-for-byte reproducible, so most deploys update the
   Lambda code even when the Python didn't change, and each worker deploy publishes a
@@ -188,22 +191,26 @@ account is pinned, stored keys are gone, and only a checked change set runs. The
 steps are still open, and they're yours, because they change AWS or GitHub settings:
 
 1. **Add the `AWS_ACCOUNT_ID` secret.** Without it the deploy job stops before signing in.
-2. **Narrow what CloudFormation can do.** The CDK execution role that runs every change
-   set still has `AdministratorAccess` (the `cdk bootstrap` default).
-   `infra/iam/cdk-execution-policy.json` limits it to these stacks' services and
-   names, and denies writing either kill switch, changing or deleting the Alpaca keys
-   secret, and deleting the trade tables. With an admin IAM user (not root), on your
-   computer:
-   1. Replace every `ACCOUNT_ID` in the file with your account ID.
-   2. `aws iam create-policy --policy-name PaperPilotCdkExecution --policy-document file://infra/iam/cdk-execution-policy.json`
-   3. `cd infra && npx cdk bootstrap aws://ACCOUNT_ID/us-west-2 --cloudformation-execution-policies arn:aws:iam::ACCOUNT_ID:policy/PaperPilotCdkExecution`
-   4. Run `npx cdk diff` for each stack and deploy one by hand. If CloudFormation
-      reports a missing permission, add only that action to the policy.
+2. **Narrow what CloudFormation can do. Not yet: the policy file is a draft.** The CDK
+   execution role that runs every change set still has `AdministratorAccess` (the
+   `cdk bootstrap` default). `infra/iam/cdk-execution-policy.json` is a **draft, not
+   reviewed: don't apply it until Dot and Grok Bot have approved it.** It allows only
+   what a code-only deploy needs: new code for the two functions, publishing the worker
+   version and moving its retry setting, and reading the code from the CDK assets
+   bucket. It denies all IAM, Secrets Manager (including reading the Alpaca keys),
+   schedules, kill switch writes, Lambda invokes and settings, and table, alert and
+   log changes.
 
-   This applies to every CDK app in that account and region. The dashboard stack will
-   need API Gateway, Cognito, S3 and CloudFront added before its first deploy. A hand
-   deploy can't change a kill switch value or the keys either; do those with the
-   AWS CLI as before.
+   The catch: `cdk bootstrap` has one execution role for every CDK deploy in the
+   account and region. With this policy on it, hand deploys could only change code
+   too, so any other change (a new alarm, a setting, the schedules stack) would mean
+   switching the role back to a broader policy for that deploy and then back again.
+   Once approved, the steps, with an admin IAM user (not root):
+   1. Replace every `ACCOUNT_ID` in the file with your account ID.
+   2. `aws iam create-policy --policy-name PaperPilotCdkCodeOnly --policy-document file://infra/iam/cdk-execution-policy.json`
+   3. `cd infra && npx cdk bootstrap aws://ACCOUNT_ID/us-west-2 --cloudformation-execution-policies arn:aws:iam::ACCOUNT_ID:policy/PaperPilotCdkCodeOnly`
+   4. Run one code-only deploy by hand and check that it succeeds. If CloudFormation
+      reports a missing permission, add only that action, and get it reviewed.
 3. **Branch protection on `main`**, checked again now that the repo is private: a
    required review and the `test` and `security` checks required.
 4. **Before the first automatic deploy**: run it once with `AUTO_DEPLOY=diff`, check

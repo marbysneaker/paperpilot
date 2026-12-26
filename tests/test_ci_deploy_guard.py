@@ -275,8 +275,14 @@ def test_unknown_stack_is_blocked():
 # --- change sets: what the workflow actually executes --------------------------------
 # Hand-written to the shape `aws cloudformation describe-change-set` documents.
 
-def change_set(stack: str, changes: list) -> dict:
+ACCT = "123456789012"
+UUID = "0f1e2d3c-4b5a-6978-8a9b-0c1d2e3f4a5b"
+
+
+def change_set(stack: str, changes: list, account: str = ACCT, name: str = "paperpilot-ci-1-1") -> dict:
     return {"StackName": stack, "Status": "CREATE_COMPLETE", "ExecutionStatus": "AVAILABLE",
+            "ChangeSetId": f"arn:aws:cloudformation:us-west-2:{account}:changeSet/{name}/{UUID}",
+            "StackId": f"arn:aws:cloudformation:us-west-2:{account}:stack/{stack}/{UUID}",
             "Changes": [{"Type": "Resource", "ResourceChange": c} for c in changes]}
 
 
@@ -312,76 +318,153 @@ def worker_release(**over) -> list:
             over.get("cfg", qualifier_change())]
 
 
+def worker_template(version_id: str = NEW, version_fn: str = "Worker11F36D0F",
+                    cfg_fn: str = "Worker11F36D0F", qualifier_of: str | None = None, extra_versions=()) -> dict:
+    res = {
+        "Worker11F36D0F": {"Type": "AWS::Lambda::Function", "Properties": {}},
+        version_id: {"Type": "AWS::Lambda::Version", "Properties": {"FunctionName": {"Ref": version_fn}}},
+        "WorkerCurrentVersionEventInvokeConfig213850B8": {
+            "Type": "AWS::Lambda::EventInvokeConfig",
+            "Properties": {"FunctionName": {"Ref": cfg_fn},
+                           "Qualifier": {"Fn::GetAtt": [qualifier_of or version_id, "Version"]}}},
+    }
+    for v in extra_versions:
+        res[v] = {"Type": "AWS::Lambda::Version", "Properties": {"FunctionName": {"Ref": "Worker11F36D0F"}}}
+    return {"Resources": res}
+
+
+DAILY_TEMPLATE = {"Resources": {"WeeklyPaperTrade22736586": {"Type": "AWS::Lambda::Function", "Properties": {}}}}
+
+
+def check(stack, changes, template, **kw):
+    return guard.change_set_problems(stack, change_set(stack, changes, **kw), template, ACCT)
+
+
 def test_change_set_code_update_is_safe():
-    assert guard.change_set_problems("PaperPilot", change_set("PaperPilot", [code_change("WeeklyPaperTrade22736586")])) == []
+    assert check("PaperPilot", [code_change("WeeklyPaperTrade22736586")], DAILY_TEMPLATE) == []
 
 
 def test_change_set_worker_release_is_safe():
-    assert guard.change_set_problems(W, change_set(W, worker_release())) == []
+    assert check(W, worker_release(), worker_template()) == []
 
 
 @pytest.mark.parametrize("extra", ["Environment", "ReservedConcurrentExecutions", "Role"])
 def test_change_set_lambda_setting_is_blocked(extra):
-    cs = change_set("PaperPilot", [code_change("WeeklyPaperTrade22736586", [extra])])
-    assert extra in guard.change_set_problems("PaperPilot", cs)[0]
+    found = check("PaperPilot", [code_change("WeeklyPaperTrade22736586", [extra])], DAILY_TEMPLATE)
+    assert extra in found[0]
 
 
 def test_change_set_deleted_version_is_blocked():
-    cs = change_set(W, worker_release(old=version("Remove", OLD, "Delete")))
-    assert any("deletes a worker version" in f for f in guard.change_set_problems(W, cs))
+    found = check(W, worker_release(old=version("Remove", OLD, "Delete")), worker_template())
+    assert any("deletes a worker version" in f for f in found)
 
 
 def test_change_set_unpaired_version_is_blocked():
-    cs = change_set(W, [code_change("Worker11F36D0F"), version("Remove", OLD, "Retain"), qualifier_change()])
-    assert guard.change_set_problems(W, cs)
+    assert check(W, [code_change("Worker11F36D0F"), version("Remove", OLD, "Retain"), qualifier_change()],
+                 worker_template())
 
 
 def test_change_set_wrong_qualifier_is_blocked():
-    cs = change_set(W, worker_release(cfg=qualifier_change(cause="WorkerCurrentVersion8AEC97EC" + "f" * 32)))
-    assert any("don't move to the new version" in f for f in guard.change_set_problems(W, cs))
+    found = check(W, worker_release(cfg=qualifier_change(cause="WorkerCurrentVersion8AEC97EC" + "f" * 32)),
+                  worker_template())
+    assert any("don't move to the new version" in f for f in found)
 
 
 def test_change_set_qualifier_without_version_is_blocked():
-    cs = change_set(W, [code_change("Worker11F36D0F"), qualifier_change()])
-    assert any("without a new worker version" in f for f in guard.change_set_problems(W, cs))
+    found = check(W, [code_change("Worker11F36D0F"), qualifier_change()], worker_template())
+    assert any("without a new worker version" in f for f in found)
 
 
 def test_change_set_version_on_daily_stack_is_blocked():
-    cs = change_set("PaperPilot", [version("Add", "WeeklyPaperTradeCurrentVersionABC")])
-    assert guard.change_set_problems("PaperPilot", cs)
+    assert check("PaperPilot", [version("Add", "WeeklyPaperTradeCurrentVersionABC")], DAILY_TEMPLATE)
 
 
 @pytest.mark.parametrize("rtype", ["AWS::SSM::Parameter", "AWS::SecretsManager::Secret", "AWS::Scheduler::Schedule",
                                    "AWS::IAM::Policy", "AWS::DynamoDB::Table"])
 def test_change_set_other_resource_is_blocked(rtype):
-    cs = change_set("PaperPilot", [{"Action": "Modify", "LogicalResourceId": "X", "ResourceType": rtype,
-                                    "Replacement": "False", "Scope": ["Properties"], "Details": []}])
-    assert guard.change_set_problems("PaperPilot", cs)
+    assert check("PaperPilot", [{"Action": "Modify", "LogicalResourceId": "X", "ResourceType": rtype,
+                                 "Replacement": "False", "Scope": ["Properties"], "Details": []}], DAILY_TEMPLATE)
 
 
 def test_change_set_replaced_lambda_is_blocked():
     c = code_change("WeeklyPaperTrade22736586")
     c["Replacement"] = "Conditional"
-    assert guard.change_set_problems("PaperPilot", change_set("PaperPilot", [c]))
+    assert check("PaperPilot", [c], DAILY_TEMPLATE)
+
+
+# --- change set identity: run by ID, in this account and region (Dec 26 re-review) ---
+
+def test_change_set_in_other_account_is_blocked():
+    found = check("PaperPilot", [code_change("WeeklyPaperTrade22736586")], DAILY_TEMPLATE, account="999999999999")
+    assert any("this account and region" in f for f in found)
+
+
+@pytest.mark.parametrize("field, value", [
+    ("ChangeSetId", "paperpilot-ci-1-1"),
+    ("ChangeSetId", f"arn:aws:cloudformation:us-east-1:{ACCT}:changeSet/paperpilot-ci-1-1/{UUID}"),
+    ("StackId", f"arn:aws:cloudformation:us-west-2:{ACCT}:stack/PaperPilotIntradayWorker/{UUID}"),
+    ("StackId", None),
+])
+def test_change_set_id_or_stack_id_mismatch_is_blocked(field, value):
+    cs = change_set("PaperPilot", [code_change("WeeklyPaperTrade22736586")])
+    cs[field] = value
+    assert guard.change_set_problems("PaperPilot", cs, DAILY_TEMPLATE, ACCT)
+
+
+# --- the change set's template: the new version belongs to the worker ---------------
+
+@pytest.mark.parametrize("tpl, words", [
+    (worker_template(version_fn="SomeOtherFunction"), "isn't a version of the worker"),
+    (worker_template(cfg_fn="SomeOtherFunction"), "aren't on the worker function"),
+    (worker_template(qualifier_of=OLD), "don't point at the current worker version"),
+    (worker_template(version_id="WorkerCurrentVersion8AEC97EC" + "a" * 32), "isn't the one the change set adds"),
+    (worker_template(extra_versions=[OLD]), "exactly one worker version"),
+    ({"Resources": "x"}, "can't be read"),
+    (None, None),
+])
+def test_template_mismatch_is_blocked(tpl, words):
+    if tpl is None:
+        found = guard.change_set_problems(W, change_set(W, worker_release()), "not a template", ACCT)
+        assert found
+        return
+    found = check(W, worker_release(), tpl)
+    assert any(words in f for f in found), found
+
+
+def test_daily_template_with_a_version_is_blocked():
+    tpl = {"Resources": {"V": {"Type": "AWS::Lambda::Version", "Properties": {}}}}
+    assert check("PaperPilot", [code_change("WeeklyPaperTrade22736586")], tpl)
 
 
 @pytest.mark.parametrize("bad", [
     None, [], {}, {"StackName": "PaperPilot"},
     {"StackName": "Other", "Status": "CREATE_COMPLETE", "ExecutionStatus": "AVAILABLE", "Changes": []},
-    {"StackName": "PaperPilot", "Status": "FAILED", "ExecutionStatus": "UNAVAILABLE", "Changes": []},
-    {"StackName": "PaperPilot", "Status": "CREATE_COMPLETE", "ExecutionStatus": "AVAILABLE", "Changes": []},
-    {"StackName": "PaperPilot", "Status": "CREATE_COMPLETE", "ExecutionStatus": "AVAILABLE",
-     "Changes": [{"Type": "Resource", "ResourceChange": {}}], "NextToken": "more"},
 ])
 def test_change_set_malformed_is_blocked(bad):
-    assert guard.change_set_problems("PaperPilot", bad)
+    assert guard.change_set_problems("PaperPilot", bad, DAILY_TEMPLATE, ACCT)
+
+
+@pytest.mark.parametrize("over", [
+    {"Status": "FAILED", "ExecutionStatus": "UNAVAILABLE"},
+    {"Changes": []},
+    {"NextToken": "more"},
+    {"IncludeNestedStacks": True},
+])
+def test_change_set_state_is_checked(over):
+    cs = change_set("PaperPilot", [code_change("WeeklyPaperTrade22736586")])
+    cs.update(over)
+    assert guard.change_set_problems("PaperPilot", cs, DAILY_TEMPLATE, ACCT)
 
 
 def test_main_change_set_mode(tmp_path):
     import json
-    ok = tmp_path / "cs.json"
-    ok.write_text(json.dumps(change_set(W, worker_release())), encoding="utf-8")
+    cs = tmp_path / "cs.json"
+    cs.write_text(json.dumps(change_set(W, worker_release())), encoding="utf-8")
+    tpl = tmp_path / "tpl.json"
+    tpl.write_text(json.dumps(worker_template()), encoding="utf-8")
     bad = tmp_path / "bad.json"
     bad.write_text("not json", encoding="utf-8")
-    assert guard.main(["x", "--change-set", W, str(ok)]) == 0
-    assert guard.main(["x", "--change-set", W, str(bad)]) == 1
+    assert guard.main(["x", "--change-set", W, str(cs), str(tpl), "--account", ACCT]) == 0
+    assert guard.main(["x", "--change-set", W, str(cs), str(tpl), "--account", "999999999999"]) == 1
+    assert guard.main(["x", "--change-set", W, str(bad), str(tpl), "--account", ACCT]) == 1
+    assert guard.main(["x", "--change-set", W, str(cs), str(tpl)]) == 2
