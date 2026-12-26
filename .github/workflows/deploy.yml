@@ -127,8 +127,12 @@ jobs:
           "$RUNNER_TEMP/scan/bin/checkov" "${files[@]}" --framework cloudformation \
             --skip-download --compact --soft-fail
           echo "Gate: the blocking checks, with the template lines for any failure."
-          "$RUNNER_TEMP/scan/bin/checkov" "${files[@]}" --framework cloudformation \
-            --skip-download --check "$CHECKOV_HARD_FAIL"
+          if ! "$RUNNER_TEMP/scan/bin/checkov" "${files[@]}" --framework cloudformation \
+            --skip-download --check "$CHECKOV_HARD_FAIL"; then
+            echo "Lambda environment variables Checkov reads as secrets (names only):"
+            "$RUNNER_TEMP/scan/bin/python" ../scripts/ci_lambda_env_secret_names.py "${templates[@]}"
+            exit 1
+          fi
 
   deploy:
     needs: [test, security]
