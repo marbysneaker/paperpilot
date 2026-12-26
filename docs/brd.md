@@ -188,11 +188,13 @@ evidence that it is profitable.
   run's email: the run proposed buying SPY and was blocked. Keep it `on`,
   because turning it off would restart the 200-day strategy on the same paper
   account.
-- **Daily trading on paper (planned, in progress, not merged):** the owner
-  decided on 2026-12-25 that the paper pilot should trade every market day for
-  now: on a day with no qualifying stock, take the top-ranked candidate as a
-  fallback pick, tagged separately from a qualifying pick so the two are
-  measured apart.
+- **Fallback pick on paper (planned, in progress, not merged):** the owner
+  decided on 2026-12-25 that the paper pilot should attempt a paper setup each
+  market day for now: on a day with no qualifying stock, take the top-ranked
+  candidate from a looser scan as a fallback pick, tagged separately from a
+  qualifying pick so the two are measured apart. This does not guarantee a
+  trade: a fallback pick still trades only if it breaks out under the normal
+  entry rule. The change is in an open pull request (#20).
 - **Dashboard (#17):** built on the review branch `claude/dashboard-v1`, not
   merged or deployed.
 - **Auto-deploy and security scans:** built on the review branch
@@ -212,7 +214,7 @@ evidence that it is profitable.
 | IP5 | Market data: Alpaca's free **IEX** feed for today and for the scan's history. Live results are not directly comparable with SIP backtests; comparisons use IEX history. |
 | IP6 | Flat every night is the **objective**, not a guarantee. The worker only sells shares it can prove it bought that day and never touches other positions. PP-5 documents the cases where shares can be held overnight: an entry whose order never becomes visible (unknown ownership), an exit or flatten that can't be confirmed, and a sale queued after hours. Those raise alerts and need manual reconciliation in the paper dashboard. |
 | IP7 | Every scan, trade, problem and alarm is *intended* to be emailed through SNS. Scan emails have been received; end-to-end delivery of the other alert types (exit, flat check, alarms, schedule delivery failures) is still to be verified. |
-| IP8 | **Daily trading (planned, in progress):** fallback top-ranked pick on no-pick days, tagged separately, with the same sizing, stop, kill switch and flat-every-night rules. It changes live behavior, so it ships only through a reviewed pull request. |
+| IP8 | **Fallback pick (planned, in progress):** on a no-pick day, attempt a paper setup with the top-ranked candidate from a looser scan, tagged `fallback` and reported separately from strict picks. A fallback pick must still pass every other check: complete and valid data, tradability, settled cash, the $25 risk cap, the entry rule (a completed minute closing above the opening-range high before 12:00), the stop, exit protection and the kill switch. No eligible or safe candidate, or no breakout, means no trade. It changes order code, so it needs a reviewer's approval **and** the owner's approval before it merges (C5), and a separate decision before it is deployed. |
 
 ### Visibility (issues #14 to #17)
 
@@ -232,7 +234,7 @@ evidence that it is profitable.
 | C2 | Deploy credentials must be **least privilege**: a GitHub OIDC role trusted only for this repository's `main` branch, with no stored keys; root credentials are refused. As built, the role can assume any CDK bootstrap role in us-west-2, which is broader than needed and must be narrowed before `deploy` mode. |
 | C3 | A guard script (`scripts/ci_deploy_guard.py`) stops the deploy when the diff changes a kill-switch SSM parameter, the Alpaca secret resource or a schedule resource, or remove or replace a resource (old Lambda versions are the one allowed removal, since the stacks retain them on purpose). The intraday schedules stack is never auto-deployed, and the workflow never writes a kill switch or invokes a Lambda. **Known blockers found in review:** the guard passes an empty or unrecognized diff, and it passes Lambda environment changes such as `KILL_SWITCH_PARAM`, `SECRET_ID` or `APCA_API_BASE_URL`. Until these and C2 are fixed and reviewed, auto-deploy is **not approved for `deploy` mode**. |
 | C4 | **Security scans:** Gitleaks, Bandit, pip-audit, npm audit and Checkov run on every pull request and push to `main` and **block the deploy** when they fail: any Gitleaks finding, high severity in Bandit, any known Python package vulnerability, high and critical in npm audit, and, for Checkov, only the named hard-fail checks in the workflow (not every possible high-severity issue). Everything else is a warning. |
-| C5 | **Prerequisites, not options, before `deploy` mode:** branch protection on `main`; changes reach `main` only through a reviewed pull request; the deploy runs the exact reviewed change; least-privilege deploy role (C2). **Merge rule:** the author merges a pull request only after at least one approval. |
+| C5 | **Merge rule (in force from 2026-12-25, see `CONTRIBUTING.md`):** every change goes through a pull request; one reviewer other than the author approves the exact current head; the author then merges. A pull request that touches money, keys or the kill switches (Alpaca credentials, either kill switch and code that reads it, order and account code, everything under `infra/` and `.github/workflows/`, and account settings) **also needs the owner's explicit approval before it merges**, starting now, not only once live trading begins. **Prerequisites, not options, before `deploy` mode:** branch protection on `main`; the deploy runs the exact reviewed change; least-privilege deploy role (C2). |
 | C6 | **Cadence:** one-week sprints starting Mondays, closed by the Saturday 6 PM (Pacific) weekly review; a short daily stand-up after the 2:15 PM (Pacific) run on market days. |
 
 ### Going live (planned, not built, not authorized)
@@ -246,5 +248,5 @@ decision makes sense.
 |---|-------------|
 | G1 | **Broker:** Alpaca, a **separate** live **cash** account of about **$2,000**. No margin, no leverage, no shorting (I4 still applies: settled funds only). |
 | G2 | **Acceptance criteria, to be defined before any live decision (placeholder, no numbers yet):** minimum number of independent paper sessions and trades; results net of costs; maximum drawdown and risk-limit violations; a benchmark; verified exit, flat-check and alert behavior. They are written down in advance and judged on paper results, not backtests. |
-| G3 | **Owner go/no-go:** live trading starts only on the owner's explicit decision against G2. Before real money, the owner's own review of merges comes back into the process, on top of the agent reviews, for anything that can reach the live account. |
+| G3 | **Owner go/no-go:** live trading starts only on the owner's explicit decision against G2. The owner's approval of any merge that touches money, keys or the kill switches (C5) already applies on paper and continues for anything that can reach the live account. |
 | G4 | The switch to live is a separate, reviewed change with its own kill switch, account check and loss limits. It is never made by auto-deploy alone. **No live activation is authorized by this BRD.** |
