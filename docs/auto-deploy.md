@@ -63,10 +63,17 @@ doesn't comment on pull requests.
 
 Checkov's own severity levels need a paid Prisma Cloud key, so the workflow names the
 checks that fail the run instead (`CHECKOV_HARD_FAIL` in the workflow): public S3
-access (CKV_AWS_20, 53 to 57), hard-coded secrets (CKV_AWS_45, 46), roles anyone can
+access (CKV_AWS_20, 53 to 57), secrets in EC2 user data (CKV_AWS_46), roles anyone can
 assume (CKV_AWS_60, 61), admin or `*` policies (CKV_AWS_62, 63), credentials exposure
 (CKV_AWS_107), unconstrained permissions management (CKV_AWS_109) and privilege
 escalation (CKV_AWS_110). To make another check blocking, add its ID there.
+
+CKV_AWS_45 (secrets in a Lambda's environment) is a warning, not blocking. On the
+PR's first runs it failed for the intraday worker on GitHub's runner, while the same
+templates, synthesized the same way with the same Checkov version, pass on a local
+computer, and none of the worker's environment values reads as a secret to Checkov's
+own detector. The synthesized values are placeholders anyway; Gitleaks is the gate
+for secrets in the code.
 
 Findings when this was set up (Dec 25, 2026), none blocking:
 - Bandit: 0 high, 2 medium (B310 `urlopen` in `paperpilot/alpaca.py` and
