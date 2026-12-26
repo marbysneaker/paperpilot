@@ -2,7 +2,8 @@
 # Run by .github/workflows/deploy.yml from infra/. Not meant for a laptop.
 #
 #   scripts/ci_deploy.sh diff     # show what a deploy would change, deploy nothing
-#   scripts/ci_deploy.sh deploy   # diff, check the diff, then deploy
+#   scripts/ci_deploy.sh deploy   # diff and check it, then create a change set per stack,
+#                                 # check that change set, and execute exactly it
 #
 # Only updates stacks that already exist in the account and region. It never
 # deletes a stack, never runs `aws lambda invoke`, never writes the kill switch,
@@ -11,6 +12,7 @@
 # Environment (set by the workflow from GitHub secrets and variables):
 #   DEPLOY_STACKS            space-separated; default "PaperPilot PaperPilotIntradayWorker"
 #   NOTIFY_EMAIL             alert email the stacks were deployed with (required)
+#   AWS_ACCOUNT_ID           the only AWS account a deploy may run in (required to deploy)
 #   INTRADAY_EXPECTED_ACCOUNT  Alpaca paper account (PA...), required for PaperPilotIntradayWorker
 #   DAILY_BUDGET, DAILY_CADENCE, DAILY_SKIP_RESERVED_CONCURRENCY          optional
 #   INTRADAY_BUDGET, INTRADAY_LOSS_LIMIT, INTRADAY_SKIP_RESERVED_CONCURRENCY  optional
@@ -99,10 +101,64 @@ if [[ "$MODE" == "diff" ]]; then
   exit 0
 fi
 
+# Deploy: create a change set per stack, check the change set itself, and execute
+# exactly that change set. Nothing runs until every stack's change set has passed.
+ACCOUNT="$(aws sts get-caller-identity --query Account --output text)"
+if [[ -z "${AWS_ACCOUNT_ID:-}" || "$ACCOUNT" != "$AWS_ACCOUNT_ID" ]]; then
+  echo "Signed in to an AWS account other than AWS_ACCOUNT_ID, or AWS_ACCOUNT_ID is missing." >&2
+  exit 1
+fi
+REGION="${AWS_REGION:?AWS_REGION is required}"
+CS_NAME="paperpilot-ci-${GITHUB_RUN_ID:-local}-${GITHUB_RUN_ATTEMPT:-1}"
+DEPLOY_ROLE="arn:aws:iam::${ACCOUNT}:role/cdk-hnb659fds-deploy-role-${ACCOUNT}-${REGION}"
+CREDS="$(aws sts assume-role --role-arn "$DEPLOY_ROLE" --role-session-name "$CS_NAME" \
+  --query Credentials --output json)"
+
+# CloudFormation calls as the CDK deploy role, which can read and run change sets.
+cfn() {
+  AWS_ACCESS_KEY_ID="$(jq -r .AccessKeyId <<<"$CREDS")" \
+  AWS_SECRET_ACCESS_KEY="$(jq -r .SecretAccessKey <<<"$CREDS")" \
+  AWS_SESSION_TOKEN="$(jq -r .SessionToken <<<"$CREDS")" \
+    aws cloudformation "$@"
+}
+
+READY=()
 for stack in $STACKS; do
   stack_args "$stack"
-  echo "::group::cdk deploy $stack"
-  npx cdk deploy "$stack" "${ARGS[@]}" --require-approval never --no-color
+  echo "::group::cdk prepare change set $stack"
+  npx cdk deploy "$stack" "${ARGS[@]}" --method=prepare-change-set --change-set-name "$CS_NAME" \
+    --require-approval never --no-color
   echo "::endgroup::"
+  set +e
+  cfn describe-change-set --stack-name "$stack" --change-set-name "$CS_NAME" --output json \
+    > "$OUT_DIR/$stack.changeset.json" 2> "$OUT_DIR/$stack.changeset.err"
+  rc=$?
+  set -e
+  if [[ $rc -ne 0 ]]; then
+    if grep -q "ChangeSetNotFound" "$OUT_DIR/$stack.changeset.err"; then
+      echo "$stack: no change set was created, so there is nothing to deploy."
+      continue
+    fi
+    cat "$OUT_DIR/$stack.changeset.err" >&2
+    exit 1
+  fi
+  if ! python3 "$GUARD" --change-set "$stack" "$OUT_DIR/$stack.changeset.json"; then
+    cfn delete-change-set --stack-name "$stack" --change-set-name "$CS_NAME" || true
+    exit 1
+  fi
+  READY+=("$stack")
 done
-echo "Deployed: $STACKS"
+
+for stack in "${READY[@]}"; do
+  echo "::group::execute change set $stack"
+  cfn execute-change-set --stack-name "$stack" --change-set-name "$CS_NAME"
+  cfn wait stack-update-complete --stack-name "$stack"
+  status="$(cfn describe-stacks --stack-name "$stack" --query 'Stacks[0].StackStatus' --output text)"
+  echo "$stack: $status"
+  echo "::endgroup::"
+  if [[ "$status" != "UPDATE_COMPLETE" ]]; then
+    echo "$stack ended in $status after the change set ran." >&2
+    exit 1
+  fi
+done
+echo "Deployed the checked change sets: ${READY[*]:-none}"

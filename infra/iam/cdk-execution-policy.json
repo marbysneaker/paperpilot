@@ -1,0 +1,170 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "ReadAndDescribe",
+      "Effect": "Allow",
+      "Action": [
+        "lambda:Get*",
+        "lambda:List*",
+        "dynamodb:Describe*",
+        "dynamodb:List*",
+        "sns:Get*",
+        "sns:List*",
+        "sqs:Get*",
+        "sqs:List*",
+        "ssm:Describe*",
+        "secretsmanager:Describe*",
+        "secretsmanager:List*",
+        "scheduler:Get*",
+        "scheduler:List*",
+        "cloudwatch:Describe*",
+        "cloudwatch:List*",
+        "logs:Describe*",
+        "logs:List*",
+        "iam:Get*",
+        "iam:List*"
+      ],
+      "Resource": "*"
+    },
+    {
+      "Sid": "PaperPilotLambdas",
+      "Effect": "Allow",
+      "Action": "lambda:*",
+      "Resource": [
+        "arn:aws:lambda:us-west-2:ACCOUNT_ID:function:PaperPilot*",
+        "arn:aws:lambda:us-west-2:ACCOUNT_ID:function:paperpilot-*"
+      ]
+    },
+    {
+      "Sid": "LambdaCodeFromCdkAssets",
+      "Effect": "Allow",
+      "Action": [
+        "s3:GetObject",
+        "s3:GetObjectVersion"
+      ],
+      "Resource": "arn:aws:s3:::cdk-hnb659fds-assets-ACCOUNT_ID-us-west-2/*"
+    },
+    {
+      "Sid": "PaperPilotTables",
+      "Effect": "Allow",
+      "Action": "dynamodb:*",
+      "Resource": [
+        "arn:aws:dynamodb:us-west-2:ACCOUNT_ID:table/PaperPilot*",
+        "arn:aws:dynamodb:us-west-2:ACCOUNT_ID:table/PaperPilot*/*"
+      ]
+    },
+    {
+      "Sid": "PaperPilotAlerts",
+      "Effect": "Allow",
+      "Action": [
+        "sns:*",
+        "sqs:*"
+      ],
+      "Resource": [
+        "arn:aws:sns:us-west-2:ACCOUNT_ID:PaperPilot*",
+        "arn:aws:sqs:us-west-2:ACCOUNT_ID:PaperPilot*"
+      ]
+    },
+    {
+      "Sid": "PaperPilotAlarmsAndLogs",
+      "Effect": "Allow",
+      "Action": [
+        "cloudwatch:*",
+        "logs:*"
+      ],
+      "Resource": [
+        "arn:aws:cloudwatch:us-west-2:ACCOUNT_ID:alarm:PaperPilot*",
+        "arn:aws:logs:us-west-2:ACCOUNT_ID:log-group:PaperPilot*",
+        "arn:aws:logs:us-west-2:ACCOUNT_ID:log-group:PaperPilot*:*"
+      ]
+    },
+    {
+      "Sid": "PaperPilotParametersAndSecret",
+      "Effect": "Allow",
+      "Action": [
+        "ssm:*",
+        "secretsmanager:*"
+      ],
+      "Resource": [
+        "arn:aws:ssm:us-west-2:ACCOUNT_ID:parameter/paperpilot/*",
+        "arn:aws:ssm:us-west-2:ACCOUNT_ID:parameter/cdk-bootstrap/hnb659fds/version",
+        "arn:aws:secretsmanager:us-west-2:ACCOUNT_ID:secret:paperpilot/*"
+      ]
+    },
+    {
+      "Sid": "PaperPilotSchedules",
+      "Effect": "Allow",
+      "Action": "scheduler:*",
+      "Resource": [
+        "arn:aws:scheduler:us-west-2:ACCOUNT_ID:schedule/default/PaperPilot*",
+        "arn:aws:scheduler:us-west-2:ACCOUNT_ID:schedule/paperpilot-intraday-paper/*",
+        "arn:aws:scheduler:us-west-2:ACCOUNT_ID:schedule-group/paperpilot-intraday-paper"
+      ]
+    },
+    {
+      "Sid": "PaperPilotRoles",
+      "Effect": "Allow",
+      "Action": [
+        "iam:CreateRole",
+        "iam:DeleteRole",
+        "iam:UpdateRole",
+        "iam:UpdateAssumeRolePolicy",
+        "iam:TagRole",
+        "iam:UntagRole",
+        "iam:PutRolePolicy",
+        "iam:DeleteRolePolicy",
+        "iam:PassRole"
+      ],
+      "Resource": "arn:aws:iam::ACCOUNT_ID:role/PaperPilot*"
+    },
+    {
+      "Sid": "OnlyTheLambdaBasicManagedPolicy",
+      "Effect": "Allow",
+      "Action": [
+        "iam:AttachRolePolicy",
+        "iam:DetachRolePolicy"
+      ],
+      "Resource": "arn:aws:iam::ACCOUNT_ID:role/PaperPilot*",
+      "Condition": {
+        "ArnEquals": {
+          "iam:PolicyARN": "arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole"
+        }
+      }
+    },
+    {
+      "Sid": "NeverWriteTheKillSwitchesOrKeys",
+      "Effect": "Deny",
+      "Action": [
+        "ssm:PutParameter",
+        "ssm:DeleteParameter",
+        "ssm:DeleteParameters",
+        "ssm:LabelParameterVersion"
+      ],
+      "Resource": [
+        "arn:aws:ssm:us-west-2:ACCOUNT_ID:parameter/paperpilot/kill-switch",
+        "arn:aws:ssm:us-west-2:ACCOUNT_ID:parameter/paperpilot/intraday/kill-switch"
+      ]
+    },
+    {
+      "Sid": "NeverChangeOrDeleteTheAlpacaKeys",
+      "Effect": "Deny",
+      "Action": [
+        "secretsmanager:PutSecretValue",
+        "secretsmanager:UpdateSecret",
+        "secretsmanager:DeleteSecret",
+        "secretsmanager:RestoreSecret",
+        "secretsmanager:PutResourcePolicy"
+      ],
+      "Resource": "arn:aws:secretsmanager:us-west-2:ACCOUNT_ID:secret:paperpilot/alpaca-paper*"
+    },
+    {
+      "Sid": "NeverDeleteTheTradeRecords",
+      "Effect": "Deny",
+      "Action": [
+        "dynamodb:DeleteTable"
+      ],
+      "Resource": "arn:aws:dynamodb:us-west-2:ACCOUNT_ID:table/PaperPilot*"
+    }
+  ]
+}

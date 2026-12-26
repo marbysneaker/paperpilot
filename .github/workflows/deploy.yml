@@ -54,13 +54,12 @@ jobs:
       GITLEAKS_VERSION: "8.30.1"
       GITLEAKS_SHA256: "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb"
       # High-impact Checkov checks that fail the run: public S3 access, secrets in
-      # EC2 user data, open trust policies, admin or "*" policies, credentials exposure,
-      # unconstrained permissions management and privilege escalation.
-      # CKV_AWS_45 (secrets in Lambda environment) is a warning only: on GitHub's runner it
-      # flags the worker's placeholder values although the same templates pass locally.
-      # Gitleaks is the gate for secrets in the code.
+      # Lambda environments or EC2 user data, open trust policies, admin or "*" policies,
+      # credentials exposure, unconstrained permissions management and privilege
+      # escalation. The intraday worker alone skips CKV_AWS_45, in its own template
+      # metadata (infra/lib/intraday-worker-stack.ts), for a false positive.
       CHECKOV_HARD_FAIL: >-
-        CKV_AWS_20,CKV_AWS_57,CKV_AWS_53,CKV_AWS_54,CKV_AWS_55,CKV_AWS_56,CKV_AWS_46,CKV_AWS_60,CKV_AWS_61,CKV_AWS_62,CKV_AWS_63,CKV_AWS_107,CKV_AWS_109,CKV_AWS_110
+        CKV_AWS_20,CKV_AWS_57,CKV_AWS_53,CKV_AWS_54,CKV_AWS_55,CKV_AWS_56,CKV_AWS_45,CKV_AWS_46,CKV_AWS_60,CKV_AWS_61,CKV_AWS_62,CKV_AWS_63,CKV_AWS_107,CKV_AWS_109,CKV_AWS_110
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -152,7 +151,7 @@ jobs:
       AWS_REGION: us-west-2
       CDK_DEFAULT_REGION: us-west-2
       HAS_ROLE: ${{ secrets.AWS_DEPLOY_ROLE_ARN != '' }}
-      HAS_KEYS: ${{ secrets.AWS_ACCESS_KEY_ID != '' && secrets.AWS_SECRET_ACCESS_KEY != '' }}
+      HAS_ACCOUNT: ${{ secrets.AWS_ACCOUNT_ID != '' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
@@ -165,34 +164,26 @@ jobs:
           cache-dependency-path: infra/package-lock.json
 
       - name: Check that AWS sign-in is set up
-        if: env.HAS_ROLE != 'true' && env.HAS_KEYS != 'true'
+        if: env.HAS_ROLE != 'true' || env.HAS_ACCOUNT != 'true'
         run: |
-          echo "AUTO_DEPLOY is set, but neither AWS_DEPLOY_ROLE_ARN nor the AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY secrets are. See docs/auto-deploy.md." >&2
+          echo "AUTO_DEPLOY is set, but the AWS_DEPLOY_ROLE_ARN or AWS_ACCOUNT_ID secret is missing. See docs/auto-deploy.md." >&2
           exit 1
 
-      # Recommended: GitHub signs in to a deploy-only role, so no long-lived key is stored.
+      # GitHub signs in to the deploy-only role with a short-lived token: no stored keys.
+      # allowed-account-ids makes the sign-in fail in any other AWS account.
       - name: AWS sign-in (deploy role)
-        if: env.HAS_ROLE == 'true'
         uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739  # v6.3.3
         with:
           role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
           role-session-name: paperpilot-deploy-${{ github.run_id }}
           aws-region: us-west-2
-
-      # Alternative: access keys of a deploy-only IAM user. Never the root account's keys.
-      - name: AWS sign-in (deploy user keys)
-        if: env.HAS_ROLE != 'true' && env.HAS_KEYS == 'true'
-        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739  # v6.3.3
-        with:
-          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
-          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
-          aws-region: us-west-2
+          allowed-account-ids: ${{ secrets.AWS_ACCOUNT_ID }}
 
       - name: Refuse root credentials
         run: |
           arn="$(aws sts get-caller-identity --query Arn --output text)"
           case "$arn" in
-            *:root) echo "These are the AWS root account's credentials. Use the deploy-only role or user instead." >&2; exit 1 ;;
+            *:root) echo "These are the AWS root account's credentials. Use the deploy-only role instead." >&2; exit 1 ;;
           esac
 
       - name: Install CDK app
@@ -204,6 +195,7 @@ jobs:
         env:
           DEPLOY_STACKS: ${{ vars.DEPLOY_STACKS }}
           NOTIFY_EMAIL: ${{ secrets.NOTIFY_EMAIL }}
+          AWS_ACCOUNT_ID: ${{ secrets.AWS_ACCOUNT_ID }}
           INTRADAY_EXPECTED_ACCOUNT: ${{ secrets.INTRADAY_EXPECTED_ACCOUNT }}
           DAILY_BUDGET: ${{ vars.DAILY_BUDGET }}
           DAILY_CADENCE: ${{ vars.DAILY_CADENCE }}
