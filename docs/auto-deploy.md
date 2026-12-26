@@ -23,15 +23,23 @@ Nothing touches AWS until you set the repository variable `AUTO_DEPLOY`:
   A new worker version is published on each worker deploy, but the schedules keep
   invoking the version pinned in their `PaperWorkerVersion` parameter until you update it.
 - Never deletes a stack, never runs `aws lambda invoke`, never writes either kill switch.
-- Stops the deploy (and fails the run) when the diff would change a kill switch
-  parameter, the Alpaca keys secret or a schedule, remove a resource (for example
-  the alert email subscription), or replace a resource. Those need a reviewed deploy
-  by hand. The check is `scripts/ci_deploy_guard.py`.
+- Deploys automatically only when the diff holds nothing but a new copy of the
+  Lambda code (the function's `Code` and asset `Metadata`), the intraday worker's
+  new published version and the setting that follows it, and output changes. Any
+  other change stops the deploy and fails the run, and needs a reviewed deploy by
+  hand. That includes any Lambda setting such as an environment variable (kill
+  switch parameter, secret name, broker address, budget, loss limit, account) or
+  reserved concurrency, any kill switch, secret or schedule, any IAM change, and any
+  added, removed or replaced resource. An empty or unreadable diff stops it too.
+  The check is `scripts/ci_deploy_guard.py`; its tests use real `cdk diff` output.
+- The Lambda packages aren't byte-for-byte reproducible, so most deploys update the
+  Lambda code even when the Python didn't change, and each worker deploy publishes a
+  new (unused) worker version. The guard allows exactly that.
 - Refuses the AWS root account's credentials.
 - Runs one deploy at a time.
 
-Changes to IAM permissions in a merged pull request **do** deploy without a prompt
-(`--require-approval never`), so read those in review. Anyone who can push to
+Changes to IAM permissions in a merged pull request stop at the guard, so they
+are always a deploy by hand. Anyone who can push to
 `main` can change these AWS resources: turn on branch protection for `main`
 (Settings → Branches) so changes go through a reviewed pull request.
 
@@ -93,9 +101,11 @@ exists, so there's nothing to leak or rotate.
 
 1. **IAM → Identity providers → Add provider.** Type: OpenID Connect.
    Provider URL `https://token.actions.githubusercontent.com`, audience `sts.amazonaws.com`.
-2. **IAM → Policies → Create policy → JSON.** Paste `infra/iam/github-deploy-policy.json`.
-   Name it `PaperPilotGitHubDeploy`. It only lets GitHub use the CDK deploy roles that
-   `cdk bootstrap` made in us-west-2 and check that the two stacks exist.
+2. **IAM → Policies → Create policy → JSON.** Paste `infra/iam/github-deploy-policy.json`,
+   then replace every `ACCOUNT_ID` in it (8 places) with your 12-digit account ID.
+   Name it `PaperPilotGitHubDeploy` (any name works). It only lets GitHub use the
+   three CDK roles a deploy needs (deploy, file publishing and lookup) that
+   `cdk bootstrap` made in us-west-2, and check that the two stacks exist.
 3. **IAM → Roles → Create role → Custom trust policy.** Paste
    `infra/iam/github-oidc-trust-policy.json`. It only trusts this repository's `main`
    branch. Attach `PaperPilotGitHubDeploy`, name the role `PaperPilotGitHubDeploy`,
@@ -105,7 +115,8 @@ exists, so there's nothing to leak or rotate.
 
 ### Option B: deploy-only IAM user keys
 
-1. Create the `PaperPilotGitHubDeploy` policy as in step 2 above.
+1. Create the `PaperPilotGitHubDeploy` policy as in step 2 above, with your account
+   ID in place of every `ACCOUNT_ID`. The trust policy file is only for option A.
 2. **IAM → Users → Create user** `paperpilot-github-deploy`, no console access,
    attach `PaperPilotGitHubDeploy` directly.
 3. On the user: **Security credentials → Create access key** (use case: application
@@ -157,6 +168,37 @@ worked:
    deactivate the root access key, check nothing breaks, then delete it.
 
 The kill switches, the Alpaca keys secret and the stacks are unaffected by this.
+
+## Before turning on deploy mode
+
+The guard closes the gaps Dot and Grok Bot found on Dec 25 (Lambda setting changes and
+empty or unreadable diffs). These AWS-side changes are still open, and they're yours
+to make or approve, because they change AWS:
+
+1. **Narrow what CloudFormation can do.** The deploy role passes changes to the CDK
+   execution role, which `cdk bootstrap` gives full admin rights by default. Re-run
+   `cdk bootstrap` in us-west-2 with `--cloudformation-execution-policies` set to a
+   policy limited to the services these stacks use (Lambda, DynamoDB, SNS, SSM,
+   Secrets Manager, Scheduler, SQS, CloudWatch, Logs, IAM roles under the stack
+   names). That is what makes the deploy role a real boundary.
+2. **Deny the protected resources in IAM too**, not only in the guard: add explicit
+   denies for writing `/paperpilot/kill-switch`, `/paperpilot/intraday/kill-switch`,
+   the `paperpilot/alpaca-paper` secret and the schedules, on the execution policy above.
+3. **Pin the account.** Add the account ID as an `AWS_ACCOUNT_ID` secret and pass it
+   to the AWS sign-in step's `allowed-account-ids`, so other credentials can't deploy
+   anywhere else.
+4. **Prefer the role over keys.** Option A stores no key. If you start with option B,
+   switch to A later and delete the user's access key.
+5. **Deploy the exact reviewed change.** Today the workflow checks a `cdk diff`, then
+   runs `cdk deploy`, which builds again. A stricter flow creates a change set
+   (`cdk deploy --no-execute`), checks the change set's own JSON, then executes that
+   change set. It needs `cloudformation:DescribeChangeSet` and `ExecuteChangeSet`
+   on the two stacks added to the deploy policy.
+6. **Turn on branch protection for `main`** with a required review and the `test`
+   and `security` checks required.
+7. **Before the first automatic deploy**, check that the paper account is flat with no
+   open orders, keep the daily kill switch on, and keep the intraday schedules on
+   their pinned worker version.
 
 ## Later
 

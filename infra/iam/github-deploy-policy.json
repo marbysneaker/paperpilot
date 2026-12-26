@@ -2,10 +2,14 @@
   "Version": "2012-10-17",
   "Statement": [
     {
-      "Sid": "UseCdkBootstrapRolesInUsWest2",
+      "Sid": "UseOnlyTheCdkRolesTheDeployNeeds",
       "Effect": "Allow",
       "Action": "sts:AssumeRole",
-      "Resource": "arn:aws:iam::ACCOUNT_ID:role/cdk-hnb659fds-*-ACCOUNT_ID-us-west-2"
+      "Resource": [
+        "arn:aws:iam::ACCOUNT_ID:role/cdk-hnb659fds-deploy-role-ACCOUNT_ID-us-west-2",
+        "arn:aws:iam::ACCOUNT_ID:role/cdk-hnb659fds-file-publishing-role-ACCOUNT_ID-us-west-2",
+        "arn:aws:iam::ACCOUNT_ID:role/cdk-hnb659fds-lookup-role-ACCOUNT_ID-us-west-2"
+      ]
     },
     {
       "Sid": "CheckThePaperPilotStacksExist",

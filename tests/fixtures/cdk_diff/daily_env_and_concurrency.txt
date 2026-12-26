@@ -1,0 +1,24 @@
+[0mStack PaperPilot
+Resources
+[~] AWS::Lambda::Function PaperPilot/WeeklyPaperTrade WeeklyPaperTrade22736586
+ ├─ [~] Code
+ │   └─ [~] .S3Key:
+ │       ├─ [-] 9b42d680208a840dff79381428b147f308f765f149b586f98e72526765c846c4.zip
+ │       └─ [+] c42aafcdb23f2822fbd74b4414c823b0c02314167ce1e462e6affaba73f334a4.zip
+ ├─ [~] Environment
+ │   └─ [~] .Variables:
+ │       └─ [~] .KILL_SWITCH_PARAM:
+ │           ├─ [-] /paperpilot/kill-switch
+ │           └─ [+] /paperpilot/other-switch
+ ├─ [~] ReservedConcurrentExecutions
+ │   ├─ [-] 1
+ │   └─ [+] 2
+ └─ [~] Metadata
+     └─ [~] .aws:asset:path:
+         ├─ [-] asset.9b42d680208a840dff79381428b147f308f765f149b586f98e72526765c846c4
+         └─ [+] asset.c42aafcdb23f2822fbd74b4414c823b0c02314167ce1e462e6affaba73f334a4
+
+
+
+✨  Number of stacks with differences: 1
+
