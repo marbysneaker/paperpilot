@@ -123,8 +123,12 @@ jobs:
           mapfile -t templates < <(find "$out" -name '*.template.json')
           files=()
           for t in "${templates[@]}"; do files+=(-f "$t"); done
+          echo "All checks (failures outside the blocking list are warnings only):"
           "$RUNNER_TEMP/scan/bin/checkov" "${files[@]}" --framework cloudformation \
-            --skip-download --compact --soft-fail --hard-fail-on "$CHECKOV_HARD_FAIL"
+            --skip-download --compact --soft-fail
+          echo "Gate: the blocking checks, with the template lines for any failure."
+          "$RUNNER_TEMP/scan/bin/checkov" "${files[@]}" --framework cloudformation \
+            --skip-download --check "$CHECKOV_HARD_FAIL"
 
   deploy:
     needs: [test, security]
