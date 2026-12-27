@@ -102,6 +102,14 @@ A dashboard change set runs only if:
   for this API in this account only. The user pool is admin-only with MFA on, its client
   and sign-in domain belong to it, no Lambda points at a secret, and nothing reads a
   secret at deploy time;
+- each resource sets only the properties the dashboard uses (`DASHBOARD_PROPERTIES`).
+  Anything that adds another way in stops it: an API's quick-create `Target`/`RouteKey`
+  or imported `Body`, integration or authorizer credentials, sign-in trigger Lambdas,
+  a custom sign-in domain, stage variables or a Lambda in a VPC;
+- the sign-in client sends you back only to this stack's CloudFront page, by code grant,
+  with no client secret and no outside sign-in provider;
+- CloudFront serves only the page bucket through its origin access control, with no
+  edge code and no extra paths;
 - the user pool is never deleted or replaced (that would lose your login).
 
 Set up (once, yours, because it changes GitHub and AWS settings):

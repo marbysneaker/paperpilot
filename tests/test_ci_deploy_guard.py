@@ -1209,3 +1209,80 @@ def test_dashboard_guard_reads_table_names_from_the_deploy(tmp_path, monkeypatch
     monkeypatch.setenv("DASHBOARD_DAILY_TABLE", DASH_TABLES[0])
     monkeypatch.setenv("DASHBOARD_INTRADAY_TABLE", DASH_TABLES[1])
     assert guard.main(argv) == 0
+
+
+# --- second review of PR 26: no extra way in through a resource's own properties --------
+
+EXTRA_ENTRY_POINTS = {
+    "API quick-create target": ("AWS::ApiGatewayV2::Api", {"Target": OTHER_LAMBDA}),
+    "API quick-create route": ("AWS::ApiGatewayV2::Api", {"RouteKey": "POST /x"}),
+    "API imported OpenAPI body": ("AWS::ApiGatewayV2::Api", {"Body": {"openapi": "3.0.1", "paths": {}}}),
+    "API imported OpenAPI file": ("AWS::ApiGatewayV2::Api", {"BodyS3Location": {"Bucket": "x", "Key": "y"}}),
+    "API quick-create credentials": ("AWS::ApiGatewayV2::Api", {"CredentialsArn": "arn:aws:iam::123456789012:role/x"}),
+    "integration credentials": ("AWS::ApiGatewayV2::Integration",
+                                {"CredentialsArn": "arn:aws:iam::123456789012:role/x"}),
+    "authorizer Lambda": ("AWS::ApiGatewayV2::Authorizer", {"AuthorizerUri": OTHER_LAMBDA}),
+    "stage variables": ("AWS::ApiGatewayV2::Stage", {"StageVariables": {"fn": "x"}}),
+    "sign-in trigger Lambda": ("AWS::Cognito::UserPool", {"LambdaConfig": {"PreTokenGeneration": OTHER_LAMBDA}}),
+    "sign-in SMS role": ("AWS::Cognito::UserPool", {"SmsConfiguration": {"SnsCallerArn": "arn:aws:iam::1:role/x"}}),
+    "custom sign-in domain": ("AWS::Cognito::UserPoolDomain", {"CustomDomainConfig": {"CertificateArn": "x"}}),
+    "client password sign-in": ("AWS::Cognito::UserPoolClient", {"ExplicitAuthFlows": ["ALLOW_USER_PASSWORD_AUTH"]}),
+    "client default redirect": ("AWS::Cognito::UserPoolClient", {"DefaultRedirectURI": "https://evil.example/"}),
+    "Lambda in a VPC": ("AWS::Lambda::Function", {"VpcConfig": {"SubnetIds": ["s"]}}),
+}
+
+
+@pytest.mark.parametrize("name", sorted(EXTRA_ENTRY_POINTS))
+def test_dashboard_resource_properties_are_allowlisted(name):
+    rtype, extra = EXTRA_ENTRY_POINTS[name]
+    t = dash_template()
+    props_of(t, rtype).update(extra)
+    assert any("never uses" in p for p in dash_check(t)), name
+
+
+CLIENT_MUTATIONS = {
+    "callback outside the page": lambda c: c["CallbackURLs"].append("https://evil.example/"),
+    "logout outside the page": lambda c: c.update(LogoutURLs=["https://evil.example/"]),
+    "callback to another CloudFront": lambda c: c.update(CallbackURLs=["https://d111111abcdef8.cloudfront.net/"]),
+    "callback to another path": lambda c: c.update(CallbackURLs=[{"Fn::Join": ["", [
+        "https://", GETATT("Cdn9963B1AD", "DomainName"), "/other"]]}]),
+    "implicit grant": lambda c: c.update(AllowedOAuthFlows=["code", "implicit"]),
+    "client secret": lambda c: c.update(GenerateSecret=True),
+    "outside sign-in provider": lambda c: c.update(SupportedIdentityProviders=["COGNITO", "Google"]),
+    "admin scope": lambda c: c["AllowedOAuthScopes"].append("aws.cognito.signin.user.admin"),
+}
+
+
+@pytest.mark.parametrize("name", sorted(CLIENT_MUTATIONS))
+def test_dashboard_sign_in_returns_only_to_the_page_by_code(name):
+    t = dash_template()
+    CLIENT_MUTATIONS[name](props_of(t, "AWS::Cognito::UserPoolClient"))
+    assert any("sign-in client" in p for p in dash_check(t)), name
+
+
+def _origin(t):
+    return props_of(t, "AWS::CloudFront::Distribution")["DistributionConfig"]["Origins"][0]
+
+
+DISTRIBUTION_MUTATIONS = {
+    "origin is another site": lambda t: _origin(t).update(DomainName="evil.example"),
+    "origin is a custom server": lambda t: _origin(t).update(CustomOriginConfig={"OriginProtocolPolicy": "https-only"}),
+    "edge code": lambda t: props_of(t, "AWS::CloudFront::Distribution")["DistributionConfig"][
+        "DefaultCacheBehavior"].update(LambdaFunctionAssociations=[{"LambdaFunctionARN": OTHER_LAMBDA}]),
+    "extra path behavior": lambda t: props_of(t, "AWS::CloudFront::Distribution")["DistributionConfig"].update(
+        CacheBehaviors=[{"PathPattern": "/api/*", "TargetOriginId": "x"}]),
+    "second origin": lambda t: props_of(t, "AWS::CloudFront::Distribution")["DistributionConfig"][
+        "Origins"].append({"DomainName": "evil.example", "Id": "x"}),
+}
+
+
+@pytest.mark.parametrize("name", sorted(DISTRIBUTION_MUTATIONS))
+def test_dashboard_cdn_serves_only_the_page_bucket(name):
+    t = dash_template()
+    DISTRIBUTION_MUTATIONS[name](t)
+    assert any("CloudFront distribution" in p for p in dash_check(t)), name
+
+
+def test_dashboard_every_resource_type_has_a_property_list():
+    assert guard.DASHBOARD_TYPES - set(guard.DASHBOARD_PROPERTIES) == {
+        "Custom::S3AutoDeleteObjects", "Custom::CDKBucketDeployment"}  # checked key by key above

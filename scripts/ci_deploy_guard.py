@@ -650,6 +650,48 @@ HELPER_WRITE = {"s3:DeleteObject*", "s3:PutObject", "s3:PutObjectLegalHold", "s3
                 "s3:PutObjectTagging", "s3:PutObjectVersionTagging", "s3:Abort*", "s3:PutBucketPolicy"}
 HELPER_OTHER = {"cloudfront:GetInvalidation", "cloudfront:CreateInvalidation"}
 LAMBDA_BASIC = "iam::aws:policy/service-role/AWSLambdaBasicExecutionRole"
+# The only top-level properties each dashboard resource may set. A property that adds a way
+# in (an API's quick-create Target/RouteKey or imported Body, a sign-in trigger Lambda, a
+# custom domain, credentials for an integration or authorizer, Lambda@Edge) isn't listed,
+# so a template that sets one stops, whatever else it does.
+DASHBOARD_PROPERTIES = {
+    "AWS::S3::Bucket": {"BucketEncryption", "PublicAccessBlockConfiguration", "Tags", "VersioningConfiguration",
+                        "OwnershipControls", "LifecycleConfiguration"},
+    "AWS::S3::BucketPolicy": {"Bucket", "PolicyDocument"},
+    "AWS::IAM::Role": {"AssumeRolePolicyDocument", "ManagedPolicyArns", "Description", "Policies", "Tags"},
+    "AWS::IAM::Policy": {"PolicyDocument", "PolicyName", "Roles"},
+    "AWS::Lambda::Function": {"Architectures", "Code", "Description", "Environment", "Handler", "LoggingConfig",
+                              "MemorySize", "Role", "Runtime", "Timeout", "Layers", "Tags"},
+    "AWS::Lambda::Permission": {"Action", "FunctionName", "Principal", "SourceArn", "SourceAccount"},
+    "AWS::Lambda::LayerVersion": {"Content", "Description", "CompatibleRuntimes", "LicenseInfo"},
+    "AWS::Logs::LogGroup": {"RetentionInDays", "LogGroupName", "Tags"},
+    "AWS::CloudFront::OriginAccessControl": {"OriginAccessControlConfig"},
+    "AWS::CloudFront::Distribution": {"DistributionConfig", "Tags"},
+    "AWS::Cognito::UserPool": {"AccountRecoverySetting", "AdminCreateUserConfig", "AutoVerifiedAttributes",
+                               "EmailVerificationMessage", "EmailVerificationSubject", "EnabledMfas",
+                               "MfaConfiguration", "Policies", "SmsVerificationMessage", "UserPoolTier",
+                               "UsernameAttributes", "VerificationMessageTemplate", "DeletionProtection",
+                               "UserPoolTags", "UserPoolName"},
+    "AWS::Cognito::UserPoolDomain": {"Domain", "UserPoolId", "ManagedLoginVersion"},
+    "AWS::Cognito::UserPoolClient": {"AccessTokenValidity", "AllowedOAuthFlows", "AllowedOAuthFlowsUserPoolClient",
+                                     "AllowedOAuthScopes", "CallbackURLs", "GenerateSecret", "IdTokenValidity",
+                                     "LogoutURLs", "PreventUserExistenceErrors", "RefreshTokenValidity",
+                                     "SupportedIdentityProviders", "TokenValidityUnits", "UserPoolId",
+                                     "ClientName", "EnableTokenRevocation", "AuthSessionValidity"},
+    "AWS::ApiGatewayV2::Api": {"CorsConfiguration", "Description", "Name", "ProtocolType",
+                               "DisableExecuteApiEndpoint", "Tags"},
+    "AWS::ApiGatewayV2::Stage": {"ApiId", "AutoDeploy", "DefaultRouteSettings", "StageName", "Description", "Tags"},
+    "AWS::ApiGatewayV2::Integration": {"ApiId", "IntegrationType", "IntegrationUri", "PayloadFormatVersion",
+                                       "TimeoutInMillis", "Description"},
+    "AWS::ApiGatewayV2::Route": {"ApiId", "AuthorizationType", "AuthorizerId", "RouteKey", "Target",
+                                 "OperationName"},
+    "AWS::ApiGatewayV2::Authorizer": {"ApiId", "AuthorizerType", "IdentitySource", "JwtConfiguration", "Name"},
+    "AWS::CDK::Metadata": {"Analytics"},
+}
+DISTRIBUTION_CONFIG = {"DefaultCacheBehavior", "DefaultRootObject", "Enabled", "HttpVersion", "IPV6Enabled",
+                       "Origins", "PriceClass", "Comment", "CustomErrorResponses"}
+CACHE_BEHAVIOR = {"AllowedMethods", "CachedMethods", "CachePolicyId", "Compress", "TargetOriginId",
+                  "ViewerProtocolPolicy", "ResponseHeadersPolicyId"}
 CDK_ASSETS_BUCKET = re.compile(r":s3:::cdk-hnb659fds-assets-\d{12}-us-west-2(/\*)?$")
 
 
@@ -829,6 +871,12 @@ def _dashboard_template_problems(stack: str, template: object, account: str | No
     if any(not isinstance(p, dict) for p in props.values()):
         return [f"{stack}: the template has a resource whose properties can't be read"]
 
+    for logical, r in resources.items():
+        allowed = DASHBOARD_PROPERTIES.get(r["Type"])
+        if allowed is not None:
+            for key in sorted(set(props[logical]) - allowed):
+                found.append(f"{stack}: {r['Type']} {logical} sets {key}, which the dashboard never uses")
+
     def of(rtype: str) -> set[str]:
         return by_type.get(rtype, set())
 
@@ -846,6 +894,7 @@ def _dashboard_template_problems(stack: str, template: object, account: str | No
         names[("GetAtt", lg, "Arn")] = f"<logs:{lg}>"
     for d in distributions:
         names[("Ref", d)] = f"<cdn:{d}>"
+        names[("GetAtt", d, "DomainName")] = f"<cdnhost:{d}>"
     for pool in pools:
         names[("Ref", pool)] = f"<pool:{pool}>"
     for api in apis:
@@ -1030,6 +1079,39 @@ def _dashboard_template_problems(stack: str, template: object, account: str | No
     for logical in clients | of("AWS::Cognito::UserPoolDomain"):
         if _ref(props[logical].get("UserPoolId")) not in pools:
             found.append(f"{stack}: {logical} belongs to a user pool outside this stack")
+    for logical in pools:
+        admin = (props[logical].get("AdminCreateUserConfig") or {})
+        if not set(admin) <= {"AllowAdminCreateUserOnly", "InviteMessageTemplate", "UnusedAccountValidityDays"}:
+            found.append(f"{stack}: the user pool's sign-up settings can't be checked")
+    # The page's sign-in may send you back only to this stack's CloudFront page, by code grant.
+    pages = {f"https://<cdnhost:{d}>/" for d in distributions}
+    for logical in clients:
+        p = props[logical]
+        urls = [*_as_list(p.get("CallbackURLs") or []), *_as_list(p.get("LogoutURLs") or [])]
+        if (not p.get("CallbackURLs") or any(spelled(u) not in pages for u in urls)
+                or p.get("AllowedOAuthFlows") != ["code"] or p.get("AllowedOAuthFlowsUserPoolClient") is not True
+                or p.get("GenerateSecret") not in (None, False)
+                or p.get("SupportedIdentityProviders") != ["COGNITO"]
+                or not isinstance(p.get("AllowedOAuthScopes"), list)
+                or not set(p["AllowedOAuthScopes"]) <= {"openid", "email", "profile"}):
+            found.append(f"{stack}: the sign-in client {logical} may send you somewhere other than the "
+                         f"dashboard page, or uses a grant other than code")
+    # CloudFront serves only the page bucket, through its origin access control, with no edge code.
+    oacs = of("AWS::CloudFront::OriginAccessControl")
+    for logical in distributions:
+        config = props[logical].get("DistributionConfig") or {}
+        origins = config.get("Origins") if isinstance(config, dict) else None
+        behavior = config.get("DefaultCacheBehavior") if isinstance(config, dict) else None
+        if (not isinstance(config, dict) or not set(config) <= DISTRIBUTION_CONFIG
+                or not isinstance(behavior, dict) or not set(behavior) <= CACHE_BEHAVIOR
+                or not isinstance(origins, list) or not origins
+                or any(not isinstance(o, dict) or set(o) != {"DomainName", "Id", "OriginAccessControlId",
+                                                             "S3OriginConfig"}
+                       or _getatt(o["DomainName"]) not in {(b, "RegionalDomainName") for b in buckets}
+                       or _getatt(o["OriginAccessControlId"]) not in {(a, "Id") for a in oacs}
+                       or o["S3OriginConfig"] != {"OriginAccessIdentity": ""} for o in origins)):
+            found.append(f"{stack}: the CloudFront distribution {logical} serves something other than the "
+                         f"page bucket, or runs code at the edge")
 
     # The API: one HTTP API whose only door is a JWT check against this stack's pool and client,
     # and whose only target is the reader.
