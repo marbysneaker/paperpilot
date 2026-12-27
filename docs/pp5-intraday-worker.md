@@ -58,9 +58,27 @@ traded about once a week at best. For paper we want more data, so with the fallb
 **It does not guarantee a trade every day.** It guarantees a pick on every day with complete data. A fallback pick
 still trades only if its price breaks above the opening range before noon, like a strict pick.
 
-Switch: the Lambda variable `FALLBACK_PICK` (`on` / `off`). The CDK stack sets it `on` by default; deploy with
-`-c fallbackPick=off` to go back to strict-only (for example before live trading). The Python default, without
-the variable, is `off`.
+Switch (opt-in, off by default everywhere): the Lambda variable `FALLBACK_PICK` (`on` / `off`; any other value
+refuses to start). Without it the worker is strict only. The CDK stack adds `FALLBACK_PICK=on` only when deployed
+with `-c fallbackPick=on`; by default (or `-c fallbackPick=off`) it adds no variable, so a code-only deploy leaves the
+worker's configuration unchanged. Any other `fallbackPick` value refuses to synth.
+
+Turning it on is a configuration change, not a code-only deploy: the auto-deploy guard (PR 21) blocks any Lambda
+environment change, so it goes out as a separate, supervised, reviewed deploy. The PP-6 schedules also invoke a
+pinned numeric worker version, so new worker code runs only after `PaperWorkerVersion` is moved to the new version
+(which, per PP-6, returns all nine schedules to disabled until they are re-enabled).
+
+Before relying on it, compare strict-only and fallback on the same held-out IEX sessions (same $500 and $25 planned
+loss, base and doubled costs):
+
+```sh
+python -m scripts.download_minute_bars --symbols SPY,QQQ,AAPL,MSFT,NVDA,AMZN,META,GOOGL,TSLA,AMD \
+  --start 2025-01-01 --end 2026-12-24 --feed iex --adjustment split --out-dir data/minute-iex
+mkdir -p reports && python -m paperpilot.intraday data/minute-iex --fallback --test-start 2026-01-02 --json > reports/fallback-iex.json
+```
+
+The `scanner ORB` and `scanner+fallback` accounts run on identical sessions and costs; `by_pick_type` splits the
+fallback account into strict and fallback picks, trades, wins and P&L.
 
 Backtest: `python -m paperpilot.intraday <dir> --fallback` adds a `scanner+fallback` account next to the strict
 `scanner ORB` and reports strict and fallback picks, trades, wins and P&L separately (`by_pick_type` in `--json`).
@@ -137,7 +155,7 @@ duplicate or overlapping runs can't double an order.
 cd infra && npm ci && npm test
 npx cdk deploy --app "npx ts-node --prefer-ts-exts bin/paperpilot-intraday-worker.ts" PaperPilotIntradayWorker \
   -c expectedAccount=PA... -c notifyEmail=you@example.com -c skipReservedConcurrency=true
-# add -c fallbackPick=off for strict-only picks (the default is on)
+# strict only by default; -c fallbackPick=on adds the fallback pick (a configuration change: deploy it supervised)
 ```
 
 It reuses the daily stack's `paperpilot/alpaca-paper` secret (same paper account). The outputs `PaperWorkerName` and

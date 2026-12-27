@@ -29,12 +29,15 @@ test("worker is the paper-only function PP-6 expects, with $500 / $25 limits", (
   assert.ok(!json.includes("://api.alpaca.markets"));
 });
 
-test("fallback pick is on by default for paper and can be switched off", () => {
+test("fallback pick is opt-in: no variable unless fallbackPick is true, bad values refused", () => {
   const vars = (t: Template) => (Object.values(t.findResources("AWS::Lambda::Function"))[0] as any)
     .Properties.Environment.Variables;
-  assert.equal(vars(synth()).FALLBACK_PICK, "on");
+  assert.ok(!("FALLBACK_PICK" in vars(synth())));
+  assert.ok(!("FALLBACK_PICK" in vars(synth({ fallbackPick: false }))));
   assert.equal(vars(synth({ fallbackPick: true })).FALLBACK_PICK, "on");
-  assert.equal(vars(synth({ fallbackPick: false })).FALLBACK_PICK, "off");
+  for (const bad of ["on", "yes", 1, null]) {
+    assert.throws(() => synth({ fallbackPick: bad }), /fallbackPick must be true or false/);
+  }
 });
 
 test("kill switch starts on and nothing schedules the worker", () => {
