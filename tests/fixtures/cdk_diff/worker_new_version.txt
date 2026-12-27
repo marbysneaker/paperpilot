@@ -1,0 +1,30 @@
+[0mStack PaperPilotIntradayWorker
+Resources
+[-] AWS::Lambda::Version PaperPilotIntradayWorker/Worker/CurrentVersion WorkerCurrentVersion8AEC97EC59f29284f665ddad9e2a4d355dbcac50 orphan
+[+] AWS::Lambda::Version PaperPilotIntradayWorker/Worker/CurrentVersion WorkerCurrentVersion8AEC97EC893677ca153ca0a1c692ca310f0ee171
+[~] AWS::Lambda::Function PaperPilotIntradayWorker/Worker Worker11F36D0F
+ ├─ [~] Code
+ │   └─ [~] .S3Key:
+ │       ├─ [-] 7b0cd4893c744fac97362b63cad06cf9d41fe5cc7c9cd97f91401278bd9ff484.zip
+ │       └─ [+] 54cb4c4f02579d3b2848c53e76523e4aee99ae6cf4c2ee3971f291ab2207db36.zip
+ └─ [~] Metadata
+     └─ [~] .aws:asset:path:
+         ├─ [-] asset.7b0cd4893c744fac97362b63cad06cf9d41fe5cc7c9cd97f91401278bd9ff484
+         └─ [+] asset.54cb4c4f02579d3b2848c53e76523e4aee99ae6cf4c2ee3971f291ab2207db36
+[~] AWS::Lambda::EventInvokeConfig PaperPilotIntradayWorker/Worker/CurrentVersion/EventInvokeConfig WorkerCurrentVersionEventInvokeConfig213850B8 replace
+ └─ [~] Qualifier (requires replacement)
+     └─ [~] .Fn::GetAtt:
+         └─ @@ -1,4 +1,4 @@
+            [ ] [
+            [-]   "WorkerCurrentVersion8AEC97EC59f29284f665ddad9e2a4d355dbcac50",
+            [+]   "WorkerCurrentVersion8AEC97EC893677ca153ca0a1c692ca310f0ee171",
+            [ ]   "Version"
+            [ ] ]
+
+Outputs
+[~] Output PaperWorkerVersion PaperWorkerVersion: {"Value":{"Fn::GetAtt":["WorkerCurrentVersion8AEC97EC59f29284f665ddad9e2a4d355dbcac50","Version"]}} to {"Value":{"Fn::GetAtt":["WorkerCurrentVersion8AEC97EC893677ca153ca0a1c692ca310f0ee171","Version"]}}
+
+
+
+✨  Number of stacks with differences: 1
+
