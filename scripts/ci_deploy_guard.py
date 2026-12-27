@@ -330,16 +330,19 @@ def _metadata_only(old: object, new: object) -> bool:
 def _cdk_analytics_change(rc: dict, previous: dict, proposed: dict) -> bool:
     if rc.get("LogicalResourceId") != "CDKMetadata" or rc.get("ResourceType") != "AWS::CDK::Metadata":
         return False
-    if rc.get("Action") != "Modify" or rc.get("Replacement") != "False":
+    if rc.get("Action") != "Modify" or rc.get("Replacement") not in ("False", "Conditional"):
         return False
     if rc.get("Scope") != ["Properties"]:
         return False
+    # Run #20 reports CDK Analytics as a conditional replacement. This is
+    # only for the telemetry resource; never permit that flag for Lambda/IAM/schedules.
+    recreation = {"False": "Never", "Conditional": "Conditionally"}[rc["Replacement"]]
     details = rc.get("Details")
     return (isinstance(details, list) and bool(details)
             and all(isinstance(d, dict) and isinstance(d.get("Target"), dict)
                     and d["Target"].get("Attribute") == "Properties"
                     and d["Target"].get("Name") == "Analytics"
-                    and d["Target"].get("RequiresRecreation") == "Never"
+                    and d["Target"].get("RequiresRecreation") == recreation
                     and d.get("ChangeSource") == "DirectModification"
                     and d.get("Evaluation") == "Static" for d in details)
             and _metadata_only(previous.get("CDKMetadata"), proposed.get("CDKMetadata")))

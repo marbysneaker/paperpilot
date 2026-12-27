@@ -747,3 +747,75 @@ def test_cli_checks_previous_template_and_stack(tmp_path):
     assert guard.main(args) == 0
     assert guard.main(args[:-2]) == 2
     assert guard.main(args[:-3]) == 1
+
+
+# --- AWS's observed CDKMetadata conditional replacement (run #20) ------------
+
+def _conditional_analytics_change(cs):
+    rc = next(i["ResourceChange"] for i in cs["Changes"]
+              if i["ResourceChange"]["LogicalResourceId"] == "CDKMetadata")
+    rc["Replacement"] = "Conditional"
+    rc["Details"][0]["Target"]["RequiresRecreation"] = "Conditionally"
+    return rc
+
+
+def test_run20_daily_analytics_conditional_replacement_is_safe():
+    cs, old, new, previous = daily_dependency_fixture()
+    _conditional_analytics_change(cs)
+    # Run #20 contained just Lambda code and the telemetry resource.
+    cs["Changes"] = [i for i in cs["Changes"] if i["ResourceChange"]["LogicalResourceId"]
+                     in ("CDKMetadata", "WeeklyPaperTrade22736586")]
+    assert dependency_check(cs, old, new, previous) == []
+
+
+def test_worker_analytics_conditional_replacement_is_safe():
+    cs, old, new, previous = daily_dependency_fixture()
+    meta = _conditional_analytics_change(cs)
+    old_worker = worker_template(version_id=OLD)
+    new_worker = worker_template()
+    old_worker["Resources"]["CDKMetadata"] = old["Resources"]["CDKMetadata"]
+    new_worker["Resources"]["CDKMetadata"] = new["Resources"]["CDKMetadata"]
+    worker_cs = change_set(W, worker_release() + [meta])
+    worker_cs["Parameters"] = cs["Parameters"]
+    previous["StackId"] = worker_cs["StackId"]
+    assert guard.change_set_problems(W, worker_cs, new_worker, ACCT, old_worker, previous) == []
+
+
+@pytest.mark.parametrize("replacement,recreation", [
+    ("True", "Always"), ("Conditional", "Never"), ("False", "Conditionally"),
+    ("Conditional", "Always"), (None, "Conditionally"),
+])
+def test_analytics_unrecognised_replacement_pairs_remain_blocked(replacement, recreation):
+    cs, old, new, previous = daily_dependency_fixture()
+    rc = _conditional_analytics_change(cs)
+    rc["Replacement"] = replacement
+    rc["Details"][0]["Target"]["RequiresRecreation"] = recreation
+    assert dependency_check(cs, old, new, previous)
+
+
+def test_analytics_conditional_replacement_on_other_resource_blocked():
+    cs, old, new, previous = daily_dependency_fixture()
+    rc = _conditional_analytics_change(cs)
+    rc["LogicalResourceId"] = "OtherMetadata"
+    assert dependency_check(cs, old, new, previous)
+
+
+def test_analytics_conditional_replacement_with_non_analytics_property_blocked():
+    cs, old, new, previous = daily_dependency_fixture()
+    rc = _conditional_analytics_change(cs)
+    rc["Details"][0]["Target"]["Name"] = "Unexpected"
+    assert dependency_check(cs, old, new, previous)
+
+
+def test_analytics_conditional_replacement_not_allowed_if_template_changed_elsewhere_in_resource():
+    cs, old, new, previous = daily_dependency_fixture()
+    _conditional_analytics_change(cs)
+    new["Resources"]["CDKMetadata"]["Condition"] = "Unexpected"
+    assert dependency_check(cs, old, new, previous)
+
+
+def test_analytics_conditional_replacement_does_not_allow_lambda_replacement():
+    cs, old, new, previous = daily_dependency_fixture()
+    _conditional_analytics_change(cs)
+    cs["Changes"][0]["ResourceChange"]["Replacement"] = "Conditional"
+    assert dependency_check(cs, old, new, previous)
