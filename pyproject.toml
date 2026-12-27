@@ -20,7 +20,7 @@ paperpilot-paper = "paperpilot.paper:main"
 paperpilot-intraday = "paperpilot.intraday.cli:main"
 
 [tool.setuptools]
-packages = ["paperpilot", "paperpilot.intraday"]
+packages = ["paperpilot", "paperpilot.intraday", "paperpilot.dashboard"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

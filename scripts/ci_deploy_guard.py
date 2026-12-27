@@ -28,6 +28,14 @@ Allowed automatically, and nothing else:
   only because its `Qualifier` moves from the old version to the new one, and the
   `PaperWorkerVersion` output may follow the new version.
 
+`PaperPilotDashboard` (the read-only dashboard, issue #17) has its own rules, because it
+can be created by the pipeline: see `_dashboard_template_problems`. Its change set may
+add, change or remove only the dashboard's own kinds of resources (page bucket,
+CloudFront, Cognito, HTTP API, its Lambdas and their roles), never a bot resource, and its
+template must keep the reader read-only: no IAM role trusted by anything but Lambda, no
+write, secret, invoke or schedule permission, the sign-in admin-only with MFA on, and
+only GET routes behind a JWT authorizer. Deleting or replacing its user pool is blocked.
+
 Blocked, among everything else: any kill switch parameter, the Alpaca keys secret,
 any schedule, any IAM change, versions on the daily stack, an unpaired or deleted
 version, any other added, removed or replaced resource, an empty section, and an
@@ -36,6 +44,7 @@ empty, unreadable, truncated or mismatched diff or change set.
 from __future__ import annotations
 
 import json
+import os
 import re
 import sys
 from pathlib import Path
@@ -86,6 +95,8 @@ STACKS = {
         "version_output": "PaperWorkerVersion",
     },
 }
+DASHBOARD = "PaperPilotDashboard"
+STACKS[DASHBOARD] = {"dashboard": True}
 CODE_PROPERTIES = {"Code", "Metadata"}
 
 
@@ -214,7 +225,8 @@ def problems(stack: str, diff: str, account: str | None = None) -> list[str]:
     lines = _clean(diff)
     if not any(line.strip() for line in lines):
         return [f"{stack}: the diff is empty, so it can't be checked"]
-    if any(re.search(r"does not exist|doesn't exist|no stack named", line, re.IGNORECASE) for line in lines):
+    if not rules.get("dashboard") and any(
+            re.search(r"does not exist|doesn't exist|no stack named", line, re.IGNORECASE) for line in lines):
         return [f"{stack}: the stack isn't deployed here yet; deploy it by hand the first time"]
     headers = [i for i, line in enumerate(lines) if line.startswith("Stack ")]
     expected_headers = {f"Stack {stack}"}
@@ -248,6 +260,8 @@ def problems(stack: str, diff: str, account: str | None = None) -> list[str]:
         found.append(f"{stack}: the diff says 'no differences' and also lists changes")
     if not saw_no_diff and not sections:
         found.append(f"{stack}: the diff shows neither changes nor 'There were no differences'")
+    if rules.get("dashboard"):
+        return found + _dashboard_diff_problems(stack, sections)
     for name in sorted(sections):
         if name in REVIEW_SECTIONS:
             found.append(f"{stack}: the diff has {name}, which need a reviewed deploy")
@@ -472,7 +486,8 @@ def _safe_change_details(change_set: object) -> None:
 
 def change_set_problems(stack: str, change_set: object, template: object = None,
                         account: str | None = None, previous_template: object = None,
-                        previous_stack: object = None) -> list[str]:
+                        previous_stack: object = None,
+                        dashboard_tables: tuple[str, str] | None = None) -> list[str]:
     """Check `aws cloudformation describe-change-set` output: the change set that will run.
 
     With `template` (the change set's own template) and `account`, also check that the
@@ -511,6 +526,8 @@ def change_set_problems(stack: str, change_set: object, template: object = None,
     changes = change_set.get("Changes")
     if not isinstance(changes, list) or not changes:
         return [f"{stack}: the change set lists no changes"]
+    if rules.get("dashboard"):
+        return _dashboard_change_set_problems(stack, changes, template, account, dashboard_tables)
 
     found: list[str] = []
     added: list[dict] = []
@@ -606,6 +623,544 @@ def template_problems(stack: str, rules: dict, template: object, pair: tuple[str
     return found
 
 
+# ---------------------------------------------------------------- dashboard stack
+
+# Every kind of resource the dashboard stack may hold. A bot resource type (table,
+# kill switch, secret, schedule, topic, queue, alarm) is never on this list.
+DASHBOARD_TYPES = {
+    "AWS::S3::Bucket", "AWS::S3::BucketPolicy", "Custom::S3AutoDeleteObjects", "Custom::CDKBucketDeployment",
+    "AWS::IAM::Role", "AWS::IAM::Policy", "AWS::Lambda::Function", "AWS::Lambda::Permission",
+    "AWS::Lambda::LayerVersion", "AWS::Logs::LogGroup",
+    "AWS::CloudFront::Distribution", "AWS::CloudFront::OriginAccessControl",
+    "AWS::Cognito::UserPool", "AWS::Cognito::UserPoolDomain", "AWS::Cognito::UserPoolClient",
+    "AWS::ApiGatewayV2::Api", "AWS::ApiGatewayV2::Stage", "AWS::ApiGatewayV2::Route",
+    "AWS::ApiGatewayV2::Integration", "AWS::ApiGatewayV2::Authorizer",
+    "AWS::CDK::Metadata",
+}
+DASHBOARD_OUTPUTS = {"DashboardUrl", "UserPoolId", "ApiUrl"}
+DASHBOARD_READER_DESCRIPTION = "PaperPilot dashboard: read-only"
+READER_ALLOWED = {"dynamodb:GetItem", "dynamodb:Query", "ssm:GetParameter", "cloudwatch:DescribeAlarms",
+                  "logs:CreateLogStream", "logs:PutLogEvents"}
+READER_REQUIRED_DENIES = {"dynamodb:PutItem", "dynamodb:UpdateItem", "dynamodb:DeleteItem", "ssm:PutParameter",
+                          "secretsmanager:*", "lambda:InvokeFunction", "scheduler:*"}
+KILL_SWITCH_SUFFIXES = (":parameter/paperpilot/kill-switch", ":parameter/paperpilot/intraday/kill-switch")
+# The CDK helper Lambdas (page upload, emptying the bucket on delete) only touch S3 and invalidate CloudFront.
+HELPER_READ = {"s3:GetObject*", "s3:GetBucket*", "s3:List*"}
+HELPER_WRITE = {"s3:DeleteObject*", "s3:PutObject", "s3:PutObjectLegalHold", "s3:PutObjectRetention",
+                "s3:PutObjectTagging", "s3:PutObjectVersionTagging", "s3:Abort*", "s3:PutBucketPolicy"}
+HELPER_OTHER = {"cloudfront:GetInvalidation", "cloudfront:CreateInvalidation"}
+LAMBDA_BASIC = "iam::aws:policy/service-role/AWSLambdaBasicExecutionRole"
+# The only top-level properties each dashboard resource may set. A property that adds a way
+# in (an API's quick-create Target/RouteKey or imported Body, a sign-in trigger Lambda, a
+# custom domain, credentials for an integration or authorizer, Lambda@Edge) isn't listed,
+# so a template that sets one stops, whatever else it does.
+DASHBOARD_PROPERTIES = {
+    "AWS::S3::Bucket": {"BucketEncryption", "PublicAccessBlockConfiguration", "Tags", "VersioningConfiguration",
+                        "OwnershipControls", "LifecycleConfiguration"},
+    "AWS::S3::BucketPolicy": {"Bucket", "PolicyDocument"},
+    "AWS::IAM::Role": {"AssumeRolePolicyDocument", "ManagedPolicyArns", "Description", "Policies", "Tags"},
+    "AWS::IAM::Policy": {"PolicyDocument", "PolicyName", "Roles"},
+    "AWS::Lambda::Function": {"Architectures", "Code", "Description", "Environment", "Handler", "LoggingConfig",
+                              "MemorySize", "Role", "Runtime", "Timeout", "Layers", "Tags"},
+    "AWS::Lambda::Permission": {"Action", "FunctionName", "Principal", "SourceArn", "SourceAccount"},
+    "AWS::Lambda::LayerVersion": {"Content", "Description", "CompatibleRuntimes", "LicenseInfo"},
+    "AWS::Logs::LogGroup": {"RetentionInDays", "LogGroupName", "Tags"},
+    "AWS::CloudFront::OriginAccessControl": {"OriginAccessControlConfig"},
+    "AWS::CloudFront::Distribution": {"DistributionConfig", "Tags"},
+    "AWS::Cognito::UserPool": {"AccountRecoverySetting", "AdminCreateUserConfig", "AutoVerifiedAttributes",
+                               "EmailVerificationMessage", "EmailVerificationSubject", "EnabledMfas",
+                               "MfaConfiguration", "Policies", "SmsVerificationMessage", "UserPoolTier",
+                               "UsernameAttributes", "VerificationMessageTemplate", "DeletionProtection",
+                               "UserPoolTags", "UserPoolName"},
+    "AWS::Cognito::UserPoolDomain": {"Domain", "UserPoolId", "ManagedLoginVersion"},
+    "AWS::Cognito::UserPoolClient": {"AccessTokenValidity", "AllowedOAuthFlows", "AllowedOAuthFlowsUserPoolClient",
+                                     "AllowedOAuthScopes", "CallbackURLs", "GenerateSecret", "IdTokenValidity",
+                                     "LogoutURLs", "PreventUserExistenceErrors", "RefreshTokenValidity",
+                                     "SupportedIdentityProviders", "TokenValidityUnits", "UserPoolId",
+                                     "ClientName", "EnableTokenRevocation", "AuthSessionValidity"},
+    "AWS::ApiGatewayV2::Api": {"CorsConfiguration", "Description", "Name", "ProtocolType",
+                               "DisableExecuteApiEndpoint", "Tags"},
+    "AWS::ApiGatewayV2::Stage": {"ApiId", "AutoDeploy", "DefaultRouteSettings", "StageName", "Description", "Tags"},
+    "AWS::ApiGatewayV2::Integration": {"ApiId", "IntegrationType", "IntegrationUri", "PayloadFormatVersion",
+                                       "TimeoutInMillis", "Description"},
+    "AWS::ApiGatewayV2::Route": {"ApiId", "AuthorizationType", "AuthorizerId", "RouteKey", "Target",
+                                 "OperationName"},
+    "AWS::ApiGatewayV2::Authorizer": {"ApiId", "AuthorizerType", "IdentitySource", "JwtConfiguration", "Name"},
+    "AWS::CDK::Metadata": {"Analytics"},
+}
+DISTRIBUTION_CONFIG = {"DefaultCacheBehavior", "DefaultRootObject", "Enabled", "HttpVersion", "IPV6Enabled",
+                       "Origins", "PriceClass", "Comment", "CustomErrorResponses"}
+CACHE_BEHAVIOR = {"AllowedMethods", "CachedMethods", "CachePolicyId", "Compress", "TargetOriginId",
+                  "ViewerProtocolPolicy", "ResponseHeadersPolicyId"}
+CDK_ASSETS_BUCKET = re.compile(r":s3:::cdk-hnb659fds-assets-\d{12}-us-west-2(/\*)?$")
+
+
+def _dashboard_diff_problems(stack: str, sections: dict[str, list[str]]) -> list[str]:
+    """The diff text check for the dashboard: right kinds of resources, nothing of the bots'.
+
+    The change set and its template are checked in full before anything runs; this
+    first pass only stops a diff that already shows something the dashboard never has.
+    """
+    found: list[str] = []
+    allowed = {"Resources", "Outputs", "Parameters", "IAM Statement Changes", "IAM Policy Changes"}
+    for name in sorted(sections):
+        if name not in allowed:
+            found.append(f"{stack}: the diff has {name}, which the dashboard never has")
+        elif not sections[name]:
+            found.append(f"{stack}: the {name} section is empty, so the diff looks cut off")
+    for line in sections.get("Parameters", []):
+        if not DEEPER.match(line) and not re.match(r"^\[[+~-]\] Parameter BootstrapVersion ", line):
+            found.append(f"{stack}: changes a parameter other than CDK's BootstrapVersion: {line}")
+    for line in sections.get("Outputs", []):
+        m = OUTPUT_LINE.match(line)
+        if m is None:
+            if not DEEPER.match(line):
+                found.append(f"{stack}: unrecognised line in Outputs: {line}")
+        elif m["name"] not in DASHBOARD_OUTPUTS:
+            found.append(f"{stack}: changes an output the dashboard doesn't have: {line}")
+    for r in _resources(sections.get("Resources", [])):
+        if r["type"] is None:
+            found.append(f"{stack}: unrecognised line in Resources: {r['line']}")
+            continue
+        rtype, line = r["type"], r["line"]
+        if rtype in PROTECTED_TYPES:
+            found.append(f"{stack}: changes {PROTECTED_TYPES[rtype]}: {line}")
+        elif rtype not in DASHBOARD_TYPES:
+            found.append(f"{stack}: has a kind of resource the dashboard never has: {line}")
+        elif rtype == "AWS::Cognito::UserPool" and (
+                r["op"] == "-" or REPLACE_FLAG.search(r["flag"])
+                or any(REPLACE_FLAG.search(rest) for _, _, rest in r["props"])):
+            found.append(f"{stack}: deletes or replaces the sign-in user pool (the login would be lost): {line}")
+    return found
+
+
+def _dashboard_change_set_problems(stack: str, changes: list, template: object, account: str | None,
+                                   tables: tuple[str, str] | None) -> list[str]:
+    found: list[str] = []
+    for item in changes:
+        rc = item.get("ResourceChange") if isinstance(item, dict) else None
+        if not isinstance(item, dict) or item.get("Type") != "Resource" or not isinstance(rc, dict):
+            found.append(f"{stack}: unrecognised change set entry")
+            continue
+        if rc.get("ChangeSetId") or item.get("ChangeSetId"):
+            found.append(f"{stack}: nested child change-set links are not allowed")
+            continue
+        action, rtype, logical = rc.get("Action"), rc.get("ResourceType"), rc.get("LogicalResourceId")
+        label = f"{action} {rtype} {logical}"
+        if action not in ("Add", "Modify", "Remove"):
+            found.append(f"{stack}: unrecognised change action: {label}")
+        elif rtype in PROTECTED_TYPES:
+            found.append(f"{stack}: changes {PROTECTED_TYPES[rtype]}: {label}")
+        elif rtype not in DASHBOARD_TYPES:
+            found.append(f"{stack}: has a kind of resource the dashboard never has: {label}")
+        elif rtype == "AWS::Cognito::UserPool" and (action == "Remove" or rc.get("Replacement") in ("True", "Conditional")):
+            found.append(f"{stack}: deletes or replaces the sign-in user pool (the login would be lost): {label}")
+    found.extend(_dashboard_template_problems(stack, template, account, tables))
+    return found
+
+
+def _actions(statement: dict) -> list[str] | None:
+    if "NotAction" in statement or "NotResource" in statement or "NotPrincipal" in statement:
+        return None
+    a = statement.get("Action")
+    if isinstance(a, str):
+        return [a]
+    if isinstance(a, list) and a and all(isinstance(x, str) for x in a):
+        return a
+    return None
+
+
+def _resources_of(statement: dict) -> list:
+    r = statement.get("Resource")
+    return r if isinstance(r, list) else [r]
+
+
+def _ref(value: object) -> str | None:
+    """The logical ID if `value` is exactly {"Ref": id}."""
+    if isinstance(value, dict) and set(value) == {"Ref"} and isinstance(value["Ref"], str):
+        return value["Ref"]
+    return None
+
+
+def _getatt(value: object) -> tuple[str, str] | None:
+    """(logical ID, attribute) if `value` is exactly one Fn::GetAtt."""
+    if not isinstance(value, dict) or set(value) != {"Fn::GetAtt"}:
+        return None
+    g = value["Fn::GetAtt"]
+    if isinstance(g, list) and len(g) == 2 and all(isinstance(x, str) for x in g):
+        return g[0], g[1]
+    if isinstance(g, str) and g.count(".") == 1:
+        a, b = g.split(".")
+        return a, b
+    return None
+
+
+def _arn_of(value: object, logical_ids: set[str]) -> str | None:
+    """The logical ID if `value` is exactly {"Fn::GetAtt": [id, "Arn"]} for one of these resources."""
+    g = _getatt(value)
+    return g[0] if g is not None and g[1] == "Arn" and g[0] in logical_ids else None
+
+
+def _render(value: object, account: str, names: dict | None = None) -> str | None:
+    """Spell out a template string: plain text, pseudo parameters, Fn::Join with "", and
+    Fn::Sub of pseudo parameters only.
+
+    `names` maps ("Ref", id) or ("GetAtt", id, attr) of this stack's own resources to
+    placeholders, so a check can say exactly which resource a string points at. Anything
+    else (another function, a reference not in `names`) can't be spelled out: None.
+    """
+    names = names or {}
+    if isinstance(value, str):
+        return value
+    r = _ref(value)
+    if r is not None:
+        return {"AWS::Partition": "aws", "AWS::Region": REGION, "AWS::AccountId": account}.get(r) \
+            or names.get(("Ref", r))
+    g = _getatt(value)
+    if g is not None:
+        return names.get(("GetAtt",) + g)
+    if isinstance(value, dict) and set(value) == {"Fn::Sub"} and isinstance(value["Fn::Sub"], str):
+        # Only the pseudo parameters may be substituted; any other ${...} can't be spelled out.
+        pseudo = {"AWS::Partition": "aws", "AWS::Region": REGION, "AWS::AccountId": account}
+        text = re.sub(r"\$\{(AWS::Partition|AWS::Region|AWS::AccountId)\}", lambda m: pseudo[m[1]], value["Fn::Sub"])
+        return None if "${" in text else text
+    if isinstance(value, dict) and set(value) == {"Fn::Join"}:
+        j = value["Fn::Join"]
+        if isinstance(j, list) and len(j) == 2 and j[0] == "" and isinstance(j[1], list):
+            parts = [_render(x, account, names) for x in j[1]]
+            if all(isinstance(p, str) for p in parts):
+                return "".join(parts)
+    return None
+
+
+def _as_list(value: object) -> list:
+    return value if isinstance(value, list) else [value]
+
+
+def _dashboard_template_problems(stack: str, template: object, account: str | None,
+                                 tables: tuple[str, str] | None) -> list[str]:
+    """The dashboard's change-set template must keep the dashboard private and read-only.
+
+    Every reference is checked by its exact shape ({"Ref": id}, {"Fn::GetAtt": [id, "Arn"]}
+    or a Fn::Join spelled out to an exact string), never by searching the text, so an extra
+    principal, table or target can't ride along next to an allowed one.
+    """
+    if not isinstance(template, dict) or not isinstance(template.get("Resources"), dict):
+        return [f"{stack}: the change set's template can't be read"]
+    resources = template["Resources"]
+    if template.get("Transform") or any(not isinstance(r, dict) or not isinstance(r.get("Type"), str)
+                                        for r in resources.values()):
+        return [f"{stack}: the change set template contains a transform or unreadable resource"]
+    if not account or not re.fullmatch(r"\d{12}", account):
+        return [f"{stack}: the account to deploy to isn't known, so the template can't be checked"]
+    if not tables or not all(isinstance(t, str) and re.fullmatch(r"[A-Za-z0-9_.-]{3,255}", t) for t in tables):
+        return [f"{stack}: the deploy didn't say which two bot tables the dashboard reads"]
+    found: list[str] = []
+    by_type: dict[str, set[str]] = {}
+    for logical, r in resources.items():
+        by_type.setdefault(r["Type"], set()).add(logical)
+        if r["Type"] not in DASHBOARD_TYPES:
+            found.append(f"{stack}: the template has a kind of resource the dashboard never has: {r['Type']} {logical}")
+        if "Condition" in r:
+            found.append(f"{stack}: resource {logical} is conditional, which the dashboard never is")
+    if "{{resolve:" in json.dumps(template):
+        found.append(f"{stack}: the template reads a secret or parameter value at deploy time")
+    if found:
+        return found
+    props = {k: (r.get("Properties") or {}) for k, r in resources.items()}
+    if any(not isinstance(p, dict) for p in props.values()):
+        return [f"{stack}: the template has a resource whose properties can't be read"]
+
+    for logical, r in resources.items():
+        allowed = DASHBOARD_PROPERTIES.get(r["Type"])
+        if allowed is not None:
+            for key in sorted(set(props[logical]) - allowed):
+                found.append(f"{stack}: {r['Type']} {logical} sets {key}, which the dashboard never uses")
+
+    def of(rtype: str) -> set[str]:
+        return by_type.get(rtype, set())
+
+    roles, buckets, functions = of("AWS::IAM::Role"), of("AWS::S3::Bucket"), of("AWS::Lambda::Function")
+    log_groups, distributions, layers = of("AWS::Logs::LogGroup"), of("AWS::CloudFront::Distribution"), \
+        of("AWS::Lambda::LayerVersion")
+    pools, clients = of("AWS::Cognito::UserPool"), of("AWS::Cognito::UserPoolClient")
+    apis, authorizers, integrations = of("AWS::ApiGatewayV2::Api"), of("AWS::ApiGatewayV2::Authorizer"), \
+        of("AWS::ApiGatewayV2::Integration")
+    # Placeholders for this stack's own resources, used when spelling out ARNs.
+    names: dict = {}
+    for b in buckets:
+        names[("GetAtt", b, "Arn")] = f"<bucket:{b}>"
+    for lg in log_groups:
+        names[("GetAtt", lg, "Arn")] = f"<logs:{lg}>"
+    for d in distributions:
+        names[("Ref", d)] = f"<cdn:{d}>"
+        names[("GetAtt", d, "DomainName")] = f"<cdnhost:{d}>"
+    for pool in pools:
+        names[("Ref", pool)] = f"<pool:{pool}>"
+    for api in apis:
+        names[("Ref", api)] = f"<api:{api}>"
+    for i in integrations:
+        names[("Ref", i)] = f"<integration:{i}>"
+
+    def spelled(value: object) -> str | None:
+        return _render(value, account, names)
+
+    bucket_arns = {f"<bucket:{b}>" for b in buckets} | {f"<bucket:{b}>/*" for b in buckets}
+    assets_bucket = f"cdk-hnb659fds-assets-{account}-{REGION}"
+    assets_arns = {f"arn:aws:s3:::{assets_bucket}", f"arn:aws:s3:::{assets_bucket}/*"}
+    table_arns = {f"arn:aws:dynamodb:{REGION}:{account}:table/{t}" for t in tables}
+    switch_arns = {f"arn:aws:ssm:{REGION}:{account}{s}" for s in KILL_SWITCH_SUFFIXES}
+    log_arns = {f"<logs:{lg}>" for lg in log_groups} | {f"<logs:{lg}>:*" for lg in log_groups}
+
+    # Roles: only Lambda may use them, and the only managed policy is basic logging.
+    statements: dict[str, list[dict]] = {r: [] for r in roles}
+    for role in roles:
+        p = props[role]
+        trust = (p.get("AssumeRolePolicyDocument") or {}).get("Statement") or []
+        if not trust or any(not isinstance(t, dict) or t.get("Effect") != "Allow"
+                            or t.get("Action") != "sts:AssumeRole" or "Condition" in t
+                            or t.get("Principal") != {"Service": "lambda.amazonaws.com"} for t in trust):
+            found.append(f"{stack}: role {role} can be used by something other than Lambda")
+        managed = p.get("ManagedPolicyArns") or []
+        if not isinstance(managed, list) or any(spelled(m) != f"arn:aws:{LAMBDA_BASIC}" for m in managed):
+            found.append(f"{stack}: role {role} has a managed policy other than basic Lambda logging")
+        for doc in p.get("Policies") or []:
+            statements[role].extend(_as_list(((doc or {}).get("PolicyDocument") or {}).get("Statement") or []))
+    for logical in of("AWS::IAM::Policy"):
+        p = props[logical]
+        attached = p.get("Roles") or []
+        if p.get("Users") or p.get("Groups") or not isinstance(attached, list) or not attached:
+            found.append(f"{stack}: policy {logical} isn't attached only to this stack's roles")
+            continue
+        for ref in attached:
+            target = _ref(ref)
+            if target not in roles:
+                found.append(f"{stack}: policy {logical} is attached to a role outside this stack")
+                continue
+            statements[target].extend(_as_list((p.get("PolicyDocument") or {}).get("Statement") or []))
+
+    readers = [r for r in roles if props[r].get("Description") == DASHBOARD_READER_DESCRIPTION]
+    if len(readers) != 1:
+        found.append(f"{stack}: the template should have exactly one read-only reader role, not {len(readers)}")
+    for role, sts in statements.items():
+        is_reader = role in readers
+        denied: set[str] = set()
+        for st in sts:
+            actions = _actions(st) if isinstance(st, dict) else None
+            if actions is None:
+                found.append(f"{stack}: role {role} has a policy statement that can't be checked")
+                continue
+            if st.get("Effect") == "Deny":
+                # A deny only counts when nothing narrows it: every resource, no condition.
+                if _resources_of(st) == ["*"] and "Condition" not in st:
+                    denied.update(actions)
+                continue
+            if st.get("Effect") != "Allow":
+                found.append(f"{stack}: role {role} has a statement that is neither Allow nor Deny")
+                continue
+            res = [spelled(x) for x in _resources_of(st)]
+            for a in actions:
+                if is_reader:
+                    if a not in READER_ALLOWED:
+                        found.append(f"{stack}: the reader may not be allowed {a}")
+                    elif a == "ssm:GetParameter" and not set(res) <= switch_arns:
+                        found.append(f"{stack}: the reader may read only the two kill switch parameters")
+                    elif a.startswith("logs:") and not set(res) <= log_arns:
+                        found.append(f"{stack}: the reader may log only to its own log group")
+                    elif a.startswith("dynamodb:") and not set(res) <= table_arns:
+                        found.append(f"{stack}: the reader may read only the two bot tables, in this account")
+                    elif a == "cloudwatch:DescribeAlarms" and res != ["*"]:
+                        found.append(f"{stack}: the reader's alarm read can't be checked")
+                elif a in HELPER_OTHER:
+                    if res != ["*"]:
+                        found.append(f"{stack}: role {role} has a CloudFront permission that can't be checked")
+                elif a in HELPER_READ:
+                    if not set(res) <= bucket_arns | assets_arns:
+                        found.append(f"{stack}: role {role} may read S3 outside the page and CDK asset buckets")
+                elif a in HELPER_WRITE:
+                    if not set(res) <= bucket_arns:
+                        found.append(f"{stack}: role {role} may write S3 outside the dashboard's page bucket")
+                else:
+                    found.append(f"{stack}: role {role} may not be allowed {a}")
+        if is_reader and not READER_REQUIRED_DENIES <= denied:
+            found.append(f"{stack}: the reader role is missing its explicit denies on writes, secrets and invokes")
+
+    # Lambdas: each runs with one of this stack's roles; exactly one runs as the reader.
+    reader_fns: set[str] = set()
+    for f in functions:
+        p = props[f]
+        role = _arn_of(p.get("Role"), roles)
+        if role is None:
+            found.append(f"{stack}: Lambda {f} runs with a role outside this stack")
+        elif role in readers:
+            reader_fns.add(f)
+        if any(_ref(x) not in layers for x in p.get("Layers") or []):
+            found.append(f"{stack}: Lambda {f} uses a layer from outside this stack")
+        env = ((p.get("Environment") or {}).get("Variables") or {})
+        if any("SECRET" in k.upper() for k in env) or "secretsmanager" in json.dumps(env):
+            found.append(f"{stack}: Lambda {f} is pointed at a secret")
+    if len(reader_fns) != 1:
+        found.append(f"{stack}: exactly one Lambda should run as the reader, not {len(reader_fns)}")
+    for f in reader_fns:
+        env = ((props[f].get("Environment") or {}).get("Variables") or {})
+        if (env.get("DAILY_TABLE"), env.get("INTRADAY_TABLE")) != tuple(tables):
+            found.append(f"{stack}: the reader isn't pointed at the two bot tables the deploy named")
+    helper_fns = functions - reader_fns
+
+    # The CDK helpers must run this stack's own helper Lambdas on this stack's bucket and CDN.
+    for logical in of("Custom::S3AutoDeleteObjects"):
+        p = props[logical]
+        if set(p) != {"ServiceToken", "BucketName"} or _arn_of(p.get("ServiceToken"), helper_fns) is None \
+                or _ref(p.get("BucketName")) not in buckets:
+            found.append(f"{stack}: the bucket clean-up {logical} doesn't run this stack's helper on its page bucket")
+    deployment_keys = {"ServiceToken", "SourceBucketNames", "SourceObjectKeys", "SourceMarkers",
+                       "SourceMarkersConfig", "DestinationBucketName", "DestinationBucketKeyPrefix",
+                       "WaitForDistributionInvalidation", "Prune", "DistributionId", "DistributionPaths",
+                       "OutputObjectKeys", "Extract", "RetainOnDelete"}
+    for logical in of("Custom::CDKBucketDeployment"):
+        p = props[logical]
+        sources = p.get("SourceBucketNames")
+        if (not set(p) <= deployment_keys or _arn_of(p.get("ServiceToken"), helper_fns) is None
+                or _ref(p.get("DestinationBucketName")) not in buckets
+                or ("DistributionId" in p and _ref(p["DistributionId"]) not in distributions)
+                or not isinstance(sources, list) or not sources
+                or any(spelled(s) != assets_bucket for s in sources)):
+            found.append(f"{stack}: the page upload {logical} doesn't run this stack's helper "
+                         f"from the CDK asset bucket into its page bucket and CDN")
+
+    # The page bucket: private, and its policy grants only CloudFront and this stack's helper roles.
+    for b in buckets:
+        block = props[b].get("PublicAccessBlockConfiguration") or {}
+        if not all(block.get(k) is True for k in
+                   ("BlockPublicAcls", "BlockPublicPolicy", "IgnorePublicAcls", "RestrictPublicBuckets")):
+            found.append(f"{stack}: the page bucket {b} doesn't block all public access")
+    cdn_arns = {f"arn:aws:cloudfront::{account}:distribution/<cdn:{d}>" for d in distributions}
+    helper_roles = roles - set(readers)
+    for logical in of("AWS::S3::BucketPolicy"):
+        p = props[logical]
+        bucket = _ref(p.get("Bucket"))
+        if bucket not in buckets:
+            found.append(f"{stack}: bucket policy {logical} is on a bucket outside this stack")
+            continue
+        own = {f"<bucket:{bucket}>", f"<bucket:{bucket}>/*"}
+        for st in _as_list((p.get("PolicyDocument") or {}).get("Statement") or []):
+            actions = _actions(st) if isinstance(st, dict) else None
+            if actions is None:
+                found.append(f"{stack}: bucket policy {logical} has a statement that can't be checked")
+                continue
+            if st.get("Effect") == "Deny":
+                continue
+            principal = st.get("Principal")
+            res = {spelled(x) for x in _resources_of(st)}
+            condition = st.get("Condition")
+            cdn_only = (
+                principal == {"Service": "cloudfront.amazonaws.com"} and actions == ["s3:GetObject"]
+                and res == {f"<bucket:{bucket}>/*"}
+                and isinstance(condition, dict) and set(condition) == {"StringEquals"}
+                and isinstance(condition["StringEquals"], dict)
+                and set(condition["StringEquals"]) == {"AWS:SourceArn"}
+                and spelled(condition["StringEquals"]["AWS:SourceArn"]) in cdn_arns)
+            role_only = (
+                isinstance(principal, dict) and set(principal) == {"AWS"}
+                and _arn_of(principal["AWS"], helper_roles) is not None
+                and "Condition" not in st and set(actions) <= HELPER_READ | HELPER_WRITE and res <= own)
+            if not (cdn_only or role_only):
+                found.append(f"{stack}: bucket policy {logical} grants access to something other than "
+                             f"CloudFront or this stack's helper roles")
+
+    # Sign-in: one admin-only pool with MFA; its client and domain belong to it.
+    for logical in pools:
+        p = props[logical]
+        if (p.get("AdminCreateUserConfig") or {}).get("AllowAdminCreateUserOnly") is not True \
+                or p.get("MfaConfiguration") != "ON":
+            found.append(f"{stack}: the user pool allows self sign-up or sign-in without MFA")
+    if len(pools) != 1:
+        found.append(f"{stack}: the template should have exactly one user pool")
+    for logical in clients | of("AWS::Cognito::UserPoolDomain"):
+        if _ref(props[logical].get("UserPoolId")) not in pools:
+            found.append(f"{stack}: {logical} belongs to a user pool outside this stack")
+    for logical in pools:
+        admin = (props[logical].get("AdminCreateUserConfig") or {})
+        if not set(admin) <= {"AllowAdminCreateUserOnly", "InviteMessageTemplate", "UnusedAccountValidityDays"}:
+            found.append(f"{stack}: the user pool's sign-up settings can't be checked")
+    # The page's sign-in may send you back only to this stack's CloudFront page, by code grant.
+    pages = {f"https://<cdnhost:{d}>/" for d in distributions}
+    for logical in clients:
+        p = props[logical]
+        urls = [*_as_list(p.get("CallbackURLs") or []), *_as_list(p.get("LogoutURLs") or [])]
+        if (not p.get("CallbackURLs") or any(spelled(u) not in pages for u in urls)
+                or p.get("AllowedOAuthFlows") != ["code"] or p.get("AllowedOAuthFlowsUserPoolClient") is not True
+                or p.get("GenerateSecret") not in (None, False)
+                or p.get("SupportedIdentityProviders") != ["COGNITO"]
+                or not isinstance(p.get("AllowedOAuthScopes"), list)
+                or not set(p["AllowedOAuthScopes"]) <= {"openid", "email", "profile"}):
+            found.append(f"{stack}: the sign-in client {logical} may send you somewhere other than the "
+                         f"dashboard page, or uses a grant other than code")
+    # CloudFront serves only the page bucket, through its origin access control, with no edge code.
+    oacs = of("AWS::CloudFront::OriginAccessControl")
+    for logical in distributions:
+        config = props[logical].get("DistributionConfig") or {}
+        origins = config.get("Origins") if isinstance(config, dict) else None
+        behavior = config.get("DefaultCacheBehavior") if isinstance(config, dict) else None
+        if (not isinstance(config, dict) or not set(config) <= DISTRIBUTION_CONFIG
+                or not isinstance(behavior, dict) or not set(behavior) <= CACHE_BEHAVIOR
+                or not isinstance(origins, list) or not origins
+                or any(not isinstance(o, dict) or set(o) != {"DomainName", "Id", "OriginAccessControlId",
+                                                             "S3OriginConfig"}
+                       or _getatt(o["DomainName"]) not in {(b, "RegionalDomainName") for b in buckets}
+                       or _getatt(o["OriginAccessControlId"]) not in {(a, "Id") for a in oacs}
+                       or o["S3OriginConfig"] != {"OriginAccessIdentity": ""} for o in origins)):
+            found.append(f"{stack}: the CloudFront distribution {logical} serves something other than the "
+                         f"page bucket, or runs code at the edge")
+
+    # The API: one HTTP API whose only door is a JWT check against this stack's pool and client,
+    # and whose only target is the reader.
+    if len(apis) != 1 or len(authorizers) != 1:
+        found.append(f"{stack}: the template should have exactly one API with one sign-in check")
+    pool_issuers = {f"https://cognito-idp.{REGION}.amazonaws.com/<pool:{pool}>" for pool in pools}
+    for logical in apis:
+        if props[logical].get("ProtocolType") != "HTTP":
+            found.append(f"{stack}: the API {logical} isn't an HTTP API")
+    for logical in authorizers:
+        p = props[logical]
+        jwt = p.get("JwtConfiguration") or {}
+        audience = jwt.get("Audience") if isinstance(jwt, dict) else None
+        if (_ref(p.get("ApiId")) not in apis or p.get("AuthorizerType") != "JWT"
+                or p.get("IdentitySource") != ["$request.header.Authorization"]
+                or not isinstance(audience, list) or not audience
+                or any(_ref(x) not in clients for x in audience)
+                or spelled(jwt.get("Issuer")) not in pool_issuers):
+            found.append(f"{stack}: the API's sign-in check {logical} doesn't accept only this stack's "
+                         f"user pool and client")
+    for logical in integrations:
+        p = props[logical]
+        if (_ref(p.get("ApiId")) not in apis or p.get("IntegrationType") != "AWS_PROXY"
+                or _arn_of(p.get("IntegrationUri"), reader_fns) is None):
+            found.append(f"{stack}: API integration {logical} calls something other than the reader")
+    targets = {f"integrations/<integration:{i}>" for i in integrations}
+    for logical in of("AWS::ApiGatewayV2::Route"):
+        p = props[logical]
+        if (not str(p.get("RouteKey", "")).startswith("GET ") or p.get("AuthorizationType") != "JWT"
+                or _ref(p.get("AuthorizerId")) not in authorizers or _ref(p.get("ApiId")) not in apis
+                or spelled(p.get("Target")) not in targets):
+            found.append(f"{stack}: API route {logical} isn't a signed-in GET route to the reader")
+    for logical in of("AWS::ApiGatewayV2::Stage"):
+        if _ref(props[logical].get("ApiId")) not in apis:
+            found.append(f"{stack}: API stage {logical} is on an API outside this stack")
+    source_arn = re.compile(rf"arn:aws:execute-api:{REGION}:{account}:<api:[A-Za-z0-9]+>/[A-Za-z0-9*$/_-]+")
+    for logical in of("AWS::Lambda::Permission"):
+        p = props[logical]
+        fn = _arn_of(p.get("FunctionName"), reader_fns) or (
+            _ref(p.get("FunctionName")) if _ref(p.get("FunctionName")) in reader_fns else None)
+        arn = spelled(p.get("SourceArn"))
+        if (p.get("Principal") != "apigateway.amazonaws.com" or p.get("Action") != "lambda:InvokeFunction"
+                or fn is None or "SourceAccount" in p and p["SourceAccount"] != account
+                or arn is None or not source_arn.fullmatch(arn)):
+            found.append(f"{stack}: Lambda permission {logical} lets something other than this stack's API "
+                         f"call the reader")
+    return found
+
+
 def main(argv: list[str]) -> int:
     args = argv[1:]
     if args and args[0] == "--change-set":
@@ -643,7 +1198,9 @@ def main(argv: list[str]) -> int:
         except (OSError, json.JSONDecodeError) as exc:
             print(f"Automatic deploy stopped: can't read the change set or its template ({exc}).")
             return 1
-        found = change_set_problems(stack, change_set, template, account, previous_template, previous_stack)
+        tables = (os.environ.get("DASHBOARD_DAILY_TABLE", ""), os.environ.get("DASHBOARD_INTRADAY_TABLE", ""))
+        found = change_set_problems(stack, change_set, template, account, previous_template, previous_stack,
+                                    tables if all(tables) else None)
         if found:
             _safe_change_details(change_set)
         what = "change set"

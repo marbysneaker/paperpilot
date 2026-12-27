@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex, nofollow">
+  <title>PaperPilot</title>
+  <link rel="stylesheet" href="style.css">
+  <script type="module" src="app.js"></script>
+</head>
+<body>
+  <header>
+    <h1>PaperPilot</h1>
+    <div class="actions">
+      <button id="refresh" hidden>Refresh</button>
+      <button id="signout" hidden>Sign out</button>
+    </div>
+  </header>
+  <main id="main">
+    <section id="signin" class="card" hidden>
+      <p>Read-only view of the paper bots. Sign in to see today's runs.</p>
+      <button id="signin-btn" class="primary">Sign in</button>
+    </section>
+    <p id="message" class="muted">Loading…</p>
+    <div id="content" hidden>
+      <section class="card" id="today"><h2>Today</h2><div class="chips" id="today-chips"></div></section>
+      <section class="card"><h2>Kill switches</h2><div id="switches"></div></section>
+      <section class="card"><h2>Alarms</h2><div id="alarms"></div></section>
+      <section class="card"><h2>Intraday scanner</h2><div id="intraday"></div></section>
+      <section class="card"><h2>Daily SPY bot</h2><div id="daily"></div></section>
+      <p class="muted" id="generated"></p>
+    </div>
+  </main>
+</body>
+</html>

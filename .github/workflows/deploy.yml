@@ -122,6 +122,10 @@ jobs:
             -c expectedAccount=PA000000000 -c notifyEmail=alerts@example.com
           npx cdk synth --quiet -o "$out/schedules" \
             --app "npx ts-node --prefer-ts-exts bin/paperpilot-intraday.ts"
+          npx cdk synth --quiet -o "$out/dashboard" \
+            --app "npx ts-node --prefer-ts-exts bin/paperpilot-dashboard.ts" \
+            -c dailyTable=PaperPilot-AuditTable-EXAMPLE -c intradayTable=PaperPilotIntradayWorker-StateTable-EXAMPLE \
+            -c authDomainPrefix=paperpilot-example
           mapfile -t templates < <(find "$out" -name '*.template.json')
           files=()
           for t in "${templates[@]}"; do files+=(-f "$t"); done
@@ -198,6 +202,10 @@ jobs:
           AWS_ACCOUNT_ID: ${{ secrets.AWS_ACCOUNT_ID }}
           INTRADAY_EXPECTED_ACCOUNT: ${{ secrets.INTRADAY_EXPECTED_ACCOUNT }}
           DAILY_BUDGET: ${{ vars.DAILY_BUDGET }}
+          DASHBOARD_DAILY_TABLE: ${{ vars.DASHBOARD_DAILY_TABLE }}
+          DASHBOARD_INTRADAY_TABLE: ${{ vars.DASHBOARD_INTRADAY_TABLE }}
+          DASHBOARD_AUTH_PREFIX: ${{ vars.DASHBOARD_AUTH_PREFIX }}
+          DASHBOARD_SIGNED_IN_DAYS: ${{ vars.DASHBOARD_SIGNED_IN_DAYS }}
           DAILY_CADENCE: ${{ vars.DAILY_CADENCE }}
           DAILY_SKIP_RESERVED_CONCURRENCY: ${{ vars.DAILY_SKIP_RESERVED_CONCURRENCY }}
           INTRADAY_BUDGET: ${{ vars.INTRADAY_BUDGET }}

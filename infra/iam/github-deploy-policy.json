@@ -17,7 +17,8 @@
       "Action": "cloudformation:DescribeStacks",
       "Resource": [
         "arn:aws:cloudformation:us-west-2:ACCOUNT_ID:stack/PaperPilot/*",
-        "arn:aws:cloudformation:us-west-2:ACCOUNT_ID:stack/PaperPilotIntradayWorker/*"
+        "arn:aws:cloudformation:us-west-2:ACCOUNT_ID:stack/PaperPilotIntradayWorker/*",
+        "arn:aws:cloudformation:us-west-2:ACCOUNT_ID:stack/PaperPilotDashboard/*"
       ]
     }
   ]
