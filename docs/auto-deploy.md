@@ -71,23 +71,37 @@ trading, use the kill switch as before; deploys don't change it.
 The dashboard can't trade, holds no keys and only reads the bots' records, so its
 stack gets its own check (`_dashboard_template_problems` and friends in
 `scripts/ci_deploy_guard.py`) instead of the bot stacks' code-only rule. The bot
-stacks' rules are unchanged. A dashboard change set runs only if:
+stacks' rules are unchanged. Every reference in the template is checked by its exact
+shape (`{"Ref": id}`, `{"Fn::GetAtt": [id, "Arn"]}`, or a `Fn::Join` spelled out to an
+exact string), never by searching the text, so nothing can ride along beside an allowed
+value. Every update is judged on the whole resulting template, not only on what changed.
+A dashboard change set runs only if:
 
 - every resource is one of the dashboard's kinds (S3 bucket and policy, CloudFront,
   Cognito user pool, client and domain, HTTP API pieces, Lambda, log group, IAM role and
   policy, and the CDK helpers that upload the page and empty the bucket). Any table,
   kill switch, secret, schedule, topic, queue, nested stack or other kind stops it;
 - every IAM role can be used only by Lambda, and its only managed policy is basic logging;
-- the one reader role is allowed nothing but `dynamodb:GetItem`/`Query` on tables,
-  `ssm:GetParameter` on the two kill switch names, `cloudwatch:DescribeAlarms` and
-  logging to its own log group, and keeps its explicit denies on writes, secrets,
-  invokes and schedules;
-- the helper roles touch only S3 (writes only to the dashboard's own bucket) and
-  CloudFront invalidations;
-- the bucket blocks all public access and its policy grants only CloudFront and the
-  stack's own helper roles;
-- every API route is `GET` behind the JWT authorizer, the user pool is admin-only with
-  MFA on, no Lambda points at a secret, and nothing reads a secret at deploy time;
+- the one reader role is allowed nothing but `dynamodb:GetItem`/`Query` on exactly the
+  two tables named in `DASHBOARD_DAILY_TABLE` and `DASHBOARD_INTRADAY_TABLE` in this
+  account, `ssm:GetParameter` on exactly the two kill switches, `cloudwatch:DescribeAlarms`
+  and logging to its own log group. Its denies on writes, secrets, invokes and schedules
+  count only when they cover every resource with no condition. Exactly one Lambda runs
+  as the reader, and it is pointed at those same two tables;
+- the helper roles touch only S3 (writes only to the dashboard's own bucket, reads also
+  from the CDK asset bucket) and CloudFront invalidations;
+- the two CDK helpers run this stack's own helper Lambdas (never the reader or any
+  other function), on this stack's bucket and CloudFront distribution, from the CDK
+  asset bucket;
+- the bucket blocks all public access. Each Allow in its policy is either only
+  CloudFront, reading pages, for this stack's distribution, or only one of this stack's
+  helper roles on this bucket. An extra principal beside either one stops it;
+- there is one HTTP API with one JWT check, whose issuer is this stack's user pool and
+  whose audience is only this stack's client. Every route is `GET`, uses that check and
+  targets an integration that calls only the reader. The reader's invoke permission is
+  for this API in this account only. The user pool is admin-only with MFA on, its client
+  and sign-in domain belong to it, no Lambda points at a secret, and nothing reads a
+  secret at deploy time;
 - the user pool is never deleted or replaced (that would lose your login).
 
 Set up (once, yours, because it changes GitHub and AWS settings):

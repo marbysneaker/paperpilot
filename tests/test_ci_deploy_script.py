@@ -92,9 +92,9 @@ def run(tmp_path, mode, env_over, statuses=None, denied=(), diffs=None, final="C
     return r, log
 
 
-DASH_ENV = {"DEPLOY_STACKS": "PaperPilotDashboard", "DASHBOARD_DAILY_TABLE": "PaperPilot-AuditTable-TEST",
-            "DASHBOARD_INTRADAY_TABLE": "PaperPilotIntradayWorker-StateTable-TEST",
-            "DASHBOARD_AUTH_PREFIX": "paperpilot-test"}
+# The table names match the placeholders the fixture template was synthesized with.
+DASH_ENV = {"DEPLOY_STACKS": "PaperPilotDashboard", "DASHBOARD_DAILY_TABLE": "T1-abc",
+            "DASHBOARD_INTRADAY_TABLE": "T2-abc", "DASHBOARD_AUTH_PREFIX": "paperpilot-test"}
 DASH_DIFF = {"PaperPilotDashboard": (FIXTURES / "cdk_diff" / "dashboard_new_stack.txt").read_text()}
 
 
@@ -105,6 +105,13 @@ def test_new_dashboard_is_created_after_its_change_set_passes(tmp_path):
     assert "bin/paperpilot-dashboard.ts" in log and "authDomainPrefix=paperpilot-test" in log
     assert "execute-change-set --change-set-name arn:aws:cloudformation" in log
     assert "wait stack-create-complete" in log and "get-template --stack-name" not in log
+
+
+def test_dashboard_reading_other_tables_than_the_variables_stops(tmp_path):
+    env = {**DASH_ENV, "DASHBOARD_DAILY_TABLE": "PaperPilot-AuditTable-OTHER"}
+    r, log = run(tmp_path, "deploy", env, diffs=DASH_DIFF)
+    assert r.returncode == 1 and "two bot tables" in r.stdout
+    assert "execute-change-set" not in log
 
 
 def test_dashboard_diff_mode_deploys_nothing(tmp_path):

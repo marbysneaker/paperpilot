@@ -828,6 +828,7 @@ import json
 
 DASH = "PaperPilotDashboard"
 DASH_ACCOUNT = "123456789012"
+DASH_TABLES = ("T1-abc", "T2-abc")  # the placeholder table names in the fixture
 # Synthesized from infra/bin/paperpilot-dashboard.ts (aws-cdk-lib 2.279.0) with placeholder
 # table names and a fake account; the diff is real `cdk diff --template` output against {}.
 DASH_TEMPLATE = json.loads((ROOT / "tests" / "fixtures" / "dashboard" / "template.json").read_text(encoding="utf-8"))
@@ -856,7 +857,8 @@ def dash_change_set(template=None, action="Add", **overrides):
 
 def dash_check(template=None, change_set=None):
     t = template or dash_template()
-    return guard.change_set_problems(DASH, change_set or dash_change_set(t), t, DASH_ACCOUNT)
+    return guard.change_set_problems(DASH, change_set or dash_change_set(t), t, DASH_ACCOUNT,
+                                     dashboard_tables=DASH_TABLES)
 
 
 def resource_of(template, rtype, pick=lambda r: True):
@@ -1006,3 +1008,204 @@ def test_bot_stack_rules_unchanged_for_new_stack():
     # The bot stacks still refuse a first deploy from the pipeline.
     diff = "Stack PaperPilot\nStack PaperPilot does not exist\n"
     assert any("deploy it by hand" in p for p in guard.problems("PaperPilot", diff))
+
+
+# --- review of PR 26: every reference is checked by its exact shape --------------------
+
+READER_FN = "ReaderF7BF189D"
+AUTO_DELETE_FN = "CustomS3AutoDeleteObjectsCustomResourceProviderHandler9D90184F"
+OTHER_LAMBDA = "arn:aws:lambda:us-west-2:123456789012:function:PaperPilot-WeeklyPaperTrade"
+
+
+def GETATT(logical, attr="Arn"):
+    return {"Fn::GetAtt": [logical, attr]}
+
+
+def props_of(t, rtype, pick=lambda r: True):
+    return resource_of(t, rtype, pick)["Properties"]
+
+
+def reader_statements(t):
+    return reader(t)["Properties"]["Policies"][0]["PolicyDocument"]["Statement"]
+
+
+def bucket_statements(t):
+    return props_of(t, "AWS::S3::BucketPolicy")["PolicyDocument"]["Statement"]
+
+
+def _set_table_resource(t, resource):
+    next(s for s in reader_statements(t) if s["Action"] == ["dynamodb:GetItem", "dynamodb:Query"])[
+        "Resource"] = resource
+
+
+CUSTOM_RESOURCE_MUTATIONS = {
+    "clean-up runs the reader": lambda t: props_of(t, "Custom::S3AutoDeleteObjects").update(
+        ServiceToken=GETATT(READER_FN)),
+    "clean-up runs a bot Lambda": lambda t: props_of(t, "Custom::S3AutoDeleteObjects").update(
+        ServiceToken=OTHER_LAMBDA),
+    "clean-up on another bucket": lambda t: props_of(t, "Custom::S3AutoDeleteObjects").update(
+        BucketName="someone-elses-bucket"),
+    "clean-up with extra input": lambda t: props_of(t, "Custom::S3AutoDeleteObjects").update(Extra="x"),
+    "upload runs the reader": lambda t: props_of(t, "Custom::CDKBucketDeployment").update(
+        ServiceToken=GETATT(READER_FN)),
+    "upload runs a bot Lambda": lambda t: props_of(t, "Custom::CDKBucketDeployment").update(
+        ServiceToken=OTHER_LAMBDA),
+    "upload into another bucket": lambda t: props_of(t, "Custom::CDKBucketDeployment").update(
+        DestinationBucketName="someone-elses-bucket"),
+    "upload invalidates another CDN": lambda t: props_of(t, "Custom::CDKBucketDeployment").update(
+        DistributionId="E2OTHERDIST"),
+    "upload from another bucket": lambda t: props_of(t, "Custom::CDKBucketDeployment")[
+        "SourceBucketNames"].append("someone-elses-bucket"),
+    "upload with unknown input": lambda t: props_of(t, "Custom::CDKBucketDeployment").update(
+        DestinationBucketArn="arn:aws:s3:::x"),
+}
+
+
+@pytest.mark.parametrize("name", sorted(CUSTOM_RESOURCE_MUTATIONS))
+def test_dashboard_custom_resources_bound_to_this_stack(name):
+    t = dash_template()
+    CUSTOM_RESOURCE_MUTATIONS[name](t)
+    assert any("clean-up" in p or "page upload" in p for p in dash_check(t)), name
+
+
+READER_MUTATIONS = {
+    "every table": lambda t: _set_table_resource(t, "arn:aws:dynamodb:us-west-2:123456789012:table/*"),
+    "other account": lambda t: _set_table_resource(t, [
+        "arn:aws:dynamodb:us-west-2:999999999999:table/T1-abc",
+        "arn:aws:dynamodb:us-west-2:999999999999:table/T2-abc"]),
+    "a third table": lambda t: _set_table_resource(t, [
+        "arn:aws:dynamodb:us-west-2:123456789012:table/T1-abc",
+        "arn:aws:dynamodb:us-west-2:123456789012:table/T2-abc",
+        "arn:aws:dynamodb:us-west-2:123456789012:table/Other"]),
+    "a table name hidden after a real one": lambda t: _set_table_resource(t, {"Fn::Join": ["", [
+        "arn:aws:dynamodb:us-west-2:123456789012:table/T1-abc", {"Fn::Select": [0, ["x"]]}]]}),
+    "reader env points elsewhere": lambda t: props_of(t, "AWS::Lambda::Function",
+                                                      lambda r: "DAILY_TABLE" in json.dumps(r))[
+        "Environment"]["Variables"].update(DAILY_TABLE="Other"),
+    "logs beyond its log group": lambda t: props_of(t, "AWS::IAM::Policy", lambda r: "logs:" in json.dumps(r))[
+        "PolicyDocument"]["Statement"][0]["Resource"].append(
+        {"Fn::Join": ["", [GETATT("ReaderLogs80F753CE"), "/../other-group"]]}),
+}
+
+
+@pytest.mark.parametrize("name", sorted(READER_MUTATIONS))
+def test_dashboard_reader_reads_only_the_named_tables(name):
+    t = dash_template()
+    READER_MUTATIONS[name](t)
+    assert any("reader" in p for p in dash_check(t)), name
+
+
+def test_dashboard_without_table_names_is_blocked():
+    t = dash_template()
+    found = guard.change_set_problems(DASH, dash_change_set(t), t, DASH_ACCOUNT)
+    assert any("two bot tables" in p for p in found)
+    found = guard.change_set_problems(DASH, dash_change_set(t), t, DASH_ACCOUNT, dashboard_tables=("A-1", "B-2"))
+    assert any("two bot tables" in p for p in found)
+
+
+@pytest.mark.parametrize("narrow", [{"Resource": "arn:aws:dynamodb:us-west-2:123456789012:table/Nope"},
+                                    {"Condition": {"Bool": {"aws:ViaAWSService": "true"}}}])
+def test_dashboard_reader_denies_must_be_unconditional_on_everything(narrow):
+    t = dash_template()
+    next(s for s in reader_statements(t) if s["Effect"] == "Deny").update(narrow)
+    assert any("explicit denies" in p for p in dash_check(t))
+
+
+API_MUTATIONS = {
+    "issuer is another pool": lambda t: props_of(t, "AWS::ApiGatewayV2::Authorizer")["JwtConfiguration"].update(
+        Issuer="https://cognito-idp.us-west-2.amazonaws.com/us-west-2_Other"),
+    "issuer in another region": lambda t: props_of(t, "AWS::ApiGatewayV2::Authorizer")["JwtConfiguration"].update(
+        Issuer={"Fn::Join": ["", ["https://cognito-idp.us-east-1.amazonaws.com/", {"Ref": "Users0A0EEA89"}]]}),
+    "audience has another client": lambda t: props_of(t, "AWS::ApiGatewayV2::Authorizer")["JwtConfiguration"][
+        "Audience"].append("otherclientid"),
+    "a second authorizer": lambda t: t["Resources"].update(Extra={
+        "Type": "AWS::ApiGatewayV2::Authorizer", "Properties": dict(
+            props_of(t, "AWS::ApiGatewayV2::Authorizer"))}),
+    "route uses another authorizer": lambda t: props_of(t, "AWS::ApiGatewayV2::Route").update(
+        AuthorizerId="abc123"),
+    "route to another target": lambda t: props_of(t, "AWS::ApiGatewayV2::Route").update(
+        Target="integrations/abc123"),
+    "integration calls a helper": lambda t: props_of(t, "AWS::ApiGatewayV2::Integration").update(
+        IntegrationUri=GETATT(AUTO_DELETE_FN)),
+    "integration calls a bot Lambda": lambda t: props_of(t, "AWS::ApiGatewayV2::Integration").update(
+        IntegrationUri=OTHER_LAMBDA),
+    "permission without a source": lambda t: props_of(t, "AWS::Lambda::Permission").pop("SourceArn"),
+    "permission for any API": lambda t: props_of(t, "AWS::Lambda::Permission").update(
+        SourceArn="arn:aws:execute-api:us-west-2:123456789012:*/*/*/api/dashboard"),
+    "permission for another account": lambda t: props_of(t, "AWS::Lambda::Permission").update(
+        SourceArn={"Fn::Join": ["", ["arn:aws:execute-api:us-west-2:999999999999:", {"Ref": "ApiF70053CD"},
+                                     "/*/*/api/dashboard"]]}),
+    "permission on a helper": lambda t: props_of(t, "AWS::Lambda::Permission").update(
+        FunctionName=GETATT(AUTO_DELETE_FN)),
+    "client of another pool": lambda t: props_of(t, "AWS::Cognito::UserPoolClient").update(
+        UserPoolId="us-west-2_Other"),
+}
+
+
+@pytest.mark.parametrize("name", sorted(API_MUTATIONS))
+def test_dashboard_api_bound_to_this_pool_client_and_reader(name):
+    t = dash_template()
+    API_MUTATIONS[name](t)
+    assert dash_check(t) != [], name
+
+
+def _role_statement(t):
+    return next(s for s in bucket_statements(t) if s["Effect"] == "Allow" and "AWS" in s.get("Principal", {}))
+
+
+def _cdn_statement(t):
+    return next(s for s in bucket_statements(t) if s.get("Principal") == {"Service": "cloudfront.amazonaws.com"})
+
+
+BUCKET_POLICY_MUTATIONS = {
+    "anyone beside the helper role": lambda t: _role_statement(t).update(
+        Principal={"AWS": [_role_statement(t)["Principal"]["AWS"], "*"]}),
+    "another account beside the helper role": lambda t: _role_statement(t).update(
+        Principal={"AWS": _role_statement(t)["Principal"]["AWS"], "Service": "lambda.amazonaws.com"}),
+    "the reader role": lambda t: _role_statement(t).update(Principal={"AWS": GETATT("ReaderRole6150FC74")}),
+    "a role on another bucket": lambda t: _role_statement(t).update(Resource="arn:aws:s3:::someone-elses-bucket/*"),
+    "CloudFront without the distribution": lambda t: _cdn_statement(t).pop("Condition"),
+    "CloudFront for another distribution": lambda t: _cdn_statement(t)["Condition"]["StringEquals"].update(
+        {"AWS:SourceArn": "arn:aws:cloudfront::999999999999:distribution/EOTHER"}),
+    "CloudFront with any condition beside it": lambda t: _cdn_statement(t)["Condition"].update(
+        StringLike={"aws:Referer": "*"}),
+    "CloudFront and anyone": lambda t: _cdn_statement(t).update(
+        Principal={"Service": "cloudfront.amazonaws.com", "AWS": "*"}),
+    "a write hidden behind a reference": lambda t: _role_statement(t).update(Resource={"Fn::Select": [
+        0, [GETATT("SiteE53D7754"), "arn:aws:s3:::someone-elses-bucket/*"]]}),
+}
+
+
+@pytest.mark.parametrize("name", sorted(BUCKET_POLICY_MUTATIONS))
+def test_dashboard_bucket_policy_principals_are_exact(name):
+    t = dash_template()
+    BUCKET_POLICY_MUTATIONS[name](t)
+    assert any("grants access" in p for p in dash_check(t)), name
+
+
+def test_dashboard_helper_write_hidden_behind_a_reference_is_blocked():
+    t = dash_template()
+    pol = next(r for k, r in t["Resources"].items() if r["Type"] == "AWS::IAM::Policy" and "BucketDeployment" in k)
+    pol["Properties"]["PolicyDocument"]["Statement"].append({"Effect": "Allow", "Action": "s3:PutObject", "Resource": {
+        "Fn::Select": [0, [GETATT("SiteE53D7754"), "arn:aws:s3:::someone-elses-bucket/*"]]}})
+    assert any("outside the dashboard's page bucket" in p for p in dash_check(t))
+
+
+def test_dashboard_check_needs_the_account():
+    t = dash_template()
+    found = guard._dashboard_template_problems(DASH, t, None, DASH_TABLES)
+    assert any("account" in p for p in found)
+
+
+def test_dashboard_guard_reads_table_names_from_the_deploy(tmp_path, monkeypatch, capsys):
+    t = dash_template()
+    (tmp_path / "cs.json").write_text(json.dumps(dash_change_set(t)), encoding="utf-8")
+    (tmp_path / "t.json").write_text(json.dumps(t), encoding="utf-8")
+    argv = ["guard", "--change-set", DASH, str(tmp_path / "cs.json"), str(tmp_path / "t.json"),
+            "--account", DASH_ACCOUNT]
+    monkeypatch.delenv("DASHBOARD_DAILY_TABLE", raising=False)
+    monkeypatch.delenv("DASHBOARD_INTRADAY_TABLE", raising=False)
+    assert guard.main(argv) == 1
+    monkeypatch.setenv("DASHBOARD_DAILY_TABLE", DASH_TABLES[0])
+    monkeypatch.setenv("DASHBOARD_INTRADAY_TABLE", DASH_TABLES[1])
+    assert guard.main(argv) == 0
