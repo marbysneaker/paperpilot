@@ -1,0 +1,226 @@
+# Automatic deploys after a merge to main
+
+`.github/workflows/deploy.yml` runs the Python and infra tests and the security
+scans on every pull request and every push to `main`. After a merge to `main` it can also update the
+**existing** AWS stacks in **us-west-2**, so nobody has to run `cdk deploy` by hand.
+Your review of each pull request stays the check before anything goes live.
+
+Nothing touches AWS until you set the repository variable `AUTO_DEPLOY`:
+
+| `AUTO_DEPLOY` | what a merge to main does |
+|---|---|
+| unset or `off` | tests only, no AWS access |
+| `diff` | tests, then shows what a deploy would change, and deploys nothing |
+| `deploy` | tests, diff and its check, then a change set per stack, a check of that change set, and only that change set runs |
+
+## What it deploys, and what it never does
+
+- Deploys `PaperPilot` (daily bot) and `PaperPilotIntradayWorker` by default
+  (`DEPLOY_STACKS` variable to change the list). Only stacks that already exist:
+  the first deploy of any stack stays a manual step.
+- Never deploys `PaperPilotIntradaySchedules`: an update can switch enabled
+  schedules back to disabled. Deploy it by hand, as in `docs/pp6-intraday-schedules.md`.
+  A new worker version is published on each worker deploy, but the schedules keep
+  invoking the version pinned in their `PaperWorkerVersion` parameter until you update it.
+- Never deletes a stack, never runs `aws lambda invoke`, never writes either kill switch.
+- Deploys automatically only when a stack's change holds nothing but:
+  - a new copy of a known Lambda's code (`PaperPilot/WeeklyPaperTrade` or
+    `PaperPilotIntradayWorker/Worker`; only `Code` and the asset `Metadata` change);
+  - on the worker stack only, its new published version as one matched pair: one new
+    `Worker/CurrentVersion` added and one old one removed **and kept** (`orphan` /
+    `Retain`, never deleted), its `EventInvokeConfig` moving its `Qualifier` from the
+    old version to the new one, and the `PaperWorkerVersion` output following it.
+  Any other change stops the deploy and fails the run, and needs a reviewed deploy by
+  hand. That includes any other Lambda setting, such as an environment variable (kill
+  switch parameter, secret name, broker address, budget, loss limit, account) or
+  reserved concurrency; any kill switch, secret or schedule; any IAM change; a version
+  on the daily stack, an unpaired or deleted version, or a qualifier change without a
+  new version; any other added, removed or replaced resource; and an empty section or
+  an empty, unreadable or cut-off diff.
+- Two checks, same rules (`scripts/ci_deploy_guard.py`): first on the `cdk diff` text,
+  then on the CloudFormation change set itself (`describe-change-set` JSON) and that
+  change set's template. The change set check also requires its ID and stack ID to be
+  in this account and region, and the template's new version and retry setting to
+  point at the worker function and that version. The workflow then executes the
+  change set **by its ID**, so what runs is exactly what was checked; if it's gone,
+  the run fails. It never runs a fresh `cdk deploy`. The diff tests use real `cdk diff` output from
+  these stacks; the change-set tests are written to the documented API shape.
+- The Lambda packages aren't byte-for-byte reproducible, so most deploys update the
+  Lambda code even when the Python didn't change, and each worker deploy publishes a
+  new worker version that the schedules don't use until you update their pin.
+- Signs in only through the deploy-only role (no stored keys), only in the AWS account
+  in the `AWS_ACCOUNT_ID` secret, and refuses root credentials.
+- Runs one deploy at a time.
+
+Changes to IAM permissions in a merged pull request stop at the guard, so they
+are always a deploy by hand. Anyone who can push to
+`main` can change these AWS resources: turn on branch protection for `main`
+(Settings → Branches) so changes go through a reviewed pull request.
+
+To stop automatic deploys at any time, set `AUTO_DEPLOY` to `off`. To stop
+trading, use the kill switch as before; deploys don't change it.
+
+## Security scans
+
+The `security` job runs on every pull request and every push to `main`. A deploy only
+starts when the tests and every scan passed, so a failing scan blocks the deploy.
+The job has read-only access to the repo, no AWS access and no secrets, and it
+doesn't comment on pull requests.
+
+| scanner | what it checks | fails the run on | warning only |
+|---|---|---|---|
+| Gitleaks 8.30.1 | keys, tokens and passwords in the code and the whole git history | any finding (printed redacted) | none |
+| Bandit 1.9.4 | risky patterns in the Python code (`paperpilot/`, `scripts/`) | high severity | medium and low |
+| pip-audit 2.10.1 | known vulnerabilities in the Python packages the project installs | any known vulnerability, because its data has no severity levels | none |
+| npm audit | known vulnerabilities in the infra packages (`infra/package-lock.json`) | high and critical | moderate and low |
+| Checkov 3.4.17 | risky settings in the CloudFormation templates synthesized from the CDK app (all three stacks) | the high-impact checks listed below | every other failed check |
+
+Checkov's own severity levels need a paid Prisma Cloud key, so the workflow names the
+checks that fail the run instead (`CHECKOV_HARD_FAIL` in the workflow): public S3
+access (CKV_AWS_20, 53 to 57), hard-coded secrets (CKV_AWS_45, 46), roles anyone can
+assume (CKV_AWS_60, 61), admin or `*` policies (CKV_AWS_62, 63), credentials exposure
+(CKV_AWS_107), unconstrained permissions management (CKV_AWS_109) and privilege
+escalation (CKV_AWS_110). To make another check blocking, add its ID there.
+
+One resource skips one check: the intraday worker skips CKV_AWS_45 (secrets in a
+Lambda's environment) through `checkov` metadata in its own template, set in
+`infra/lib/intraday-worker-stack.ts`. On GitHub's runner the check failed for that
+function, while the same templates pass on a local computer with the same Checkov
+version, and none of its environment values reads as a secret to Checkov's own
+detector. The worker's environment holds names, limits and the paper account number;
+the keys stay in Secrets Manager. CKV_AWS_45 still blocks every other function.
+
+Findings when this was set up (Dec 25, 2026), none blocking:
+- Bandit: 0 high, 2 medium (B310 `urlopen` in `paperpilot/alpaca.py` and
+  `scripts/download_spy.py`; both call fixed https hosts: Alpaca's paper endpoint, Yahoo and Stooq), 5 low (B311 `random` for
+  synthetic test data, B110 `try/except/pass` around a failure email). No suppressions.
+- npm audit: 0 vulnerabilities. pip-audit: none in tzdata and pytest.
+- Checkov: 74 checks passed and 15 failed, none of them blocking. All 15 are hardening
+  suggestions: customer-managed KMS keys for the DynamoDB tables, the Alpaca secret,
+  the log groups, the SNS topics and the Lambda environment (CKV_AWS_119, 149, 158, 26,
+  173); the schedules' delivery-failure queue encryption (CKV_AWS_27); Lambdas inside a
+  VPC (CKV_AWS_117); and a Lambda dead-letter queue (CKV_AWS_116; failures already go
+  to SNS). AWS-managed encryption is on by default for these services, and each
+  customer-managed key costs about $1 a month, so they stay warnings. No suppressions.
+- Gitleaks wasn't run on my computer. A search of the whole history for AWS, Alpaca,
+  GitHub and private-key patterns found only the test fixture `PKTESTKEYID000000000`.
+  If Gitleaks flags a fake test value, allowlist that exact value in a `.gitleaks.toml`
+  rather than turning the scan off.
+
+All outside actions are pinned to commit SHAs (the version is in a comment next to
+each), and the Gitleaks download is checked against its published SHA-256.
+
+## Setup (once)
+
+You need your AWS account ID (12 digits, top right menu of the AWS console).
+Replace `ACCOUNT_ID` with it in both files under `infra/iam/` as you paste them.
+Don't put the account ID, keys or the paper account number in chats or issues.
+
+### Deploy-only role (GitHub signs in with a short-lived token)
+
+No access key exists, so there's nothing to leak or rotate. Done on Dec 26 (marby and
+Dot): the OIDC provider, the `PaperPilotGitHubDeploy` role and policy, and the
+`AWS_DEPLOY_ROLE_ARN` secret. For reference:
+
+1. **IAM → Identity providers → Add provider.** Type: OpenID Connect.
+   Provider URL `https://token.actions.githubusercontent.com`, audience `sts.amazonaws.com`.
+2. **IAM → Policies → Create policy → JSON.** Paste `infra/iam/github-deploy-policy.json`,
+   then replace every `ACCOUNT_ID` in it (8 places) with your 12-digit account ID.
+   It only lets GitHub use the three CDK roles a deploy needs (deploy, file publishing
+   and lookup) that `cdk bootstrap` made in us-west-2, and check that the two stacks
+   exist. The workflow reads, checks and runs change sets through the CDK deploy role.
+3. **IAM → Roles → Create role → Custom trust policy.** Paste
+   `infra/iam/github-oidc-trust-policy.json`. It only trusts this repository's `main`
+   branch. Attach the policy and copy the role's ARN.
+4. **GitHub → repo Settings → Secrets and variables → Actions → New repository secret:**
+   `AWS_DEPLOY_ROLE_ARN` = the role ARN.
+
+The workflow no longer accepts access keys. If an `AWS_ACCESS_KEY_ID` or
+`AWS_SECRET_ACCESS_KEY` secret exists, delete it, and delete that IAM user's key.
+**Never use the root account's keys**: the workflow refuses them.
+
+### Secrets and variables the deploy needs
+
+Settings → Secrets and variables → Actions.
+
+| name | kind | value |
+|---|---|---|
+| `AWS_DEPLOY_ROLE_ARN` | secret | the deploy-only role's ARN. Required. |
+| `AWS_ACCOUNT_ID` | secret | your 12-digit AWS account ID. Required: sign-in fails in any other account. |
+| `NOTIFY_EMAIL` | secret | the alert email you deployed with (`-c notifyEmail=...`). Required: without it a deploy would remove the email alerts. |
+| `INTRADAY_EXPECTED_ACCOUNT` | secret | the $500 Alpaca paper account number (`PA...`), as in `-c expectedAccount=...`. Required for the worker. |
+| `AUTO_DEPLOY` | variable | `off`, `diff` or `deploy` (see above) |
+| `DAILY_SKIP_RESERVED_CONCURRENCY` | variable | `true` only if the daily stack was deployed with `-c skipReservedConcurrency=true` |
+| `INTRADAY_SKIP_RESERVED_CONCURRENCY` | variable | `true` if the worker was deployed with `-c skipReservedConcurrency=true` (the PP-5 deploy steps used it) |
+| `DAILY_BUDGET`, `DAILY_CADENCE` | variables | only if you deployed with `-c budget=...` or `-c cadence=...` |
+| `INTRADAY_BUDGET`, `INTRADAY_LOSS_LIMIT` | variables | only if you deployed with those flags |
+| `DEPLOY_STACKS` | variable | optional, e.g. `PaperPilot` for the daily bot only |
+
+These must match the flags you used when you deployed by hand, or the first
+deploy would change those settings. The `diff` step below catches a mismatch.
+
+### First run: diff only
+
+1. Set `AUTO_DEPLOY` to `diff`.
+2. Merge, or run it now: **Actions → Test and deploy → Run workflow** on `main`.
+3. Open the run's "Diff, check and deploy" step. Expect "There were no
+   differences", or only Lambda code changes (the code was packaged on Windows
+   before, so line endings and the bundled `tzdata` version can differ; that's harmless).
+   If it shows reserved concurrency, the email subscription, budget or cadence
+   changing, fix the variables above and run it again.
+4. When the diff looks right, set `AUTO_DEPLOY` to `deploy`. From then on every
+   merge to `main` deploys by itself.
+
+### After it works: remove the root access keys
+
+Past deploys used the root account's access key. Once a deploy from GitHub has
+worked:
+
+1. On your PC, switch the AWS CLI to a non-root identity for anything you still do
+   by hand (an admin IAM user or IAM Identity Center), and check with
+   `aws sts get-caller-identity` that the ARN doesn't end in `:root`.
+2. AWS console → account menu (top right) → **Security credentials → Access keys**:
+   deactivate the root access key, check nothing breaks, then delete it.
+
+The kill switches, the Alpaca keys secret and the stacks are unaffected by this.
+
+## Before turning on deploy mode
+
+The deploy check now covers the gaps Dot and Grok Bot found on Dec 25 and Dec 26, the
+account is pinned, stored keys are gone, and only a checked change set runs. These
+steps are still open, and they're yours, because they change AWS or GitHub settings:
+
+1. **Add the `AWS_ACCOUNT_ID` secret.** Without it the deploy job stops before signing in.
+2. **Narrow what CloudFormation can do. Not yet: the policy file is a draft.** The CDK
+   execution role that runs every change set still has `AdministratorAccess` (the
+   `cdk bootstrap` default). `infra/iam/cdk-execution-policy.json` is a **draft, not
+   reviewed: don't apply it until Dot and Grok Bot have approved it.** It allows only
+   what a code-only deploy needs: new code for the two functions, publishing the worker
+   version and moving its retry setting, and reading the code from the CDK assets
+   bucket. It denies all IAM, Secrets Manager (including reading the Alpaca keys),
+   schedules, kill switch writes, Lambda invokes and settings, and table, alert and
+   log changes.
+
+   The catch: `cdk bootstrap` has one execution role for every CDK deploy in the
+   account and region. With this policy on it, hand deploys could only change code
+   too, so any other change (a new alarm, a setting, the schedules stack) would mean
+   switching the role back to a broader policy for that deploy and then back again.
+   Once approved, the steps, with an admin IAM user (not root):
+   1. Replace every `ACCOUNT_ID` in the file with your account ID.
+   2. `aws iam create-policy --policy-name PaperPilotCdkCodeOnly --policy-document file://infra/iam/cdk-execution-policy.json`
+   3. `cd infra && npx cdk bootstrap aws://ACCOUNT_ID/us-west-2 --cloudformation-execution-policies arn:aws:iam::ACCOUNT_ID:policy/PaperPilotCdkCodeOnly`
+   4. Run one code-only deploy by hand and check that it succeeds. If CloudFormation
+      reports a missing permission, add only that action, and get it reviewed.
+3. **Branch protection on `main`**, checked again now that the repo is private: a
+   required review and the `test` and `security` checks required.
+4. **Before the first automatic deploy**: run it once with `AUTO_DEPLOY=diff`, check
+   that the paper account is flat with no open orders, keep the daily kill switch on,
+   and keep the intraday schedules on their pinned worker version.
+
+## Later
+
+- The dashboard stack (branch `claude/dashboard-v1`) isn't in the list. After it's
+  merged and deployed once by hand, add it to `scripts/ci_deploy.sh` and to the
+  `CheckThePaperPilotStacksExist` statement of the policy.
+- To update a pinned action, replace both the SHA and the version comment, and
+  take the SHA from the action's own release tag.

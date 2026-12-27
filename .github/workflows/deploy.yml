@@ -1,0 +1,206 @@
+# Tests and security-scans every pull request and push to main. After a merge to main it can also
+# update the existing AWS stacks, but only once the repository variable
+# AUTO_DEPLOY is set (see docs/auto-deploy.md):
+#   unset or "off"  tests only, no AWS access at all
+#   "diff"          tests, then show what a deploy would change; deploys nothing
+#   "deploy"        tests, diff, safety check on the diff, then deploy
+# A deploy only runs when the tests and every security scan passed.
+# Outside actions are pinned to commit SHAs; scanner versions are pinned too.
+name: Test and deploy
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.13"
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: infra/package-lock.json
+      - name: Python tests
+        run: |
+          python -m pip install -e ".[test]"
+          python -m pytest -q
+      - name: Infra tests
+        working-directory: infra
+        run: |
+          npm ci
+          npm test
+
+  # Security scans. Read-only: no AWS access, no write permissions, no PR comments.
+  # Fails on: any Gitleaks finding, a high Bandit finding, any known vulnerable Python
+  # package (pip-audit has no severity levels), a high or critical npm advisory, or a
+  # failed high-impact Checkov check. Everything else is printed as a warning.
+  security:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    env:
+      GITLEAKS_VERSION: "8.30.1"
+      GITLEAKS_SHA256: "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb"
+      # High-impact Checkov checks that fail the run: public S3 access, secrets in
+      # Lambda environments or EC2 user data, open trust policies, admin or "*" policies,
+      # credentials exposure, unconstrained permissions management and privilege
+      # escalation. The intraday worker alone skips CKV_AWS_45, in its own template
+      # metadata (infra/lib/intraday-worker-stack.ts), for a false positive.
+      CHECKOV_HARD_FAIL: >-
+        CKV_AWS_20,CKV_AWS_57,CKV_AWS_53,CKV_AWS_54,CKV_AWS_55,CKV_AWS_56,CKV_AWS_45,CKV_AWS_46,CKV_AWS_60,CKV_AWS_61,CKV_AWS_62,CKV_AWS_63,CKV_AWS_107,CKV_AWS_109,CKV_AWS_110
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          fetch-depth: 0             # Gitleaks scans the whole history
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.13"
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: infra/package-lock.json
+
+      - name: Install scanners (pinned, in their own environment)
+        run: |
+          python -m venv "$RUNNER_TEMP/scan"
+          "$RUNNER_TEMP/scan/bin/pip" install --quiet bandit==1.9.4 pip-audit==2.10.1 checkov==3.4.17
+          curl -sSfL -o "$RUNNER_TEMP/gitleaks.tar.gz" \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          echo "${GITLEAKS_SHA256}  $RUNNER_TEMP/gitleaks.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/gitleaks.tar.gz" -C "$RUNNER_TEMP" gitleaks
+
+      - name: Gitleaks (leaked keys and passwords, whole history)
+        run: |
+          # --redact keeps any secret it finds out of the log.
+          "$RUNNER_TEMP/gitleaks" git --redact --no-banner --exit-code 1 .
+
+      - name: Bandit (Python code)
+        run: |
+          echo "All findings (medium and low are warnings only):"
+          "$RUNNER_TEMP/scan/bin/bandit" -r paperpilot scripts -q --exit-zero
+          echo "Gate: high severity fails the run."
+          "$RUNNER_TEMP/scan/bin/bandit" -r paperpilot scripts -q --severity-level high
+
+      - name: pip-audit (Python packages)
+        run: |
+          python -m venv "$RUNNER_TEMP/app"
+          "$RUNNER_TEMP/app/bin/pip" install --quiet -e ".[test]"
+          "$RUNNER_TEMP/app/bin/pip" freeze --exclude-editable > "$RUNNER_TEMP/requirements-audit.txt"
+          "$RUNNER_TEMP/scan/bin/pip-audit" --no-deps --disable-pip -r "$RUNNER_TEMP/requirements-audit.txt"
+
+      - name: npm audit (infra packages)
+        working-directory: infra
+        run: |
+          echo "All advisories (moderate and low are warnings only):"
+          npm audit || true
+          echo "Gate: high and critical fail the run."
+          npm audit --audit-level=high
+
+      - name: Checkov (CloudFormation from the CDK app)
+        working-directory: infra
+        run: |
+          npm ci
+          out="$RUNNER_TEMP/cdk"
+          # Placeholder values only: synth needs them, nothing is deployed.
+          npx cdk synth --quiet -o "$out/daily" -c notifyEmail=alerts@example.com
+          npx cdk synth --quiet -o "$out/worker" \
+            --app "npx ts-node --prefer-ts-exts bin/paperpilot-intraday-worker.ts" \
+            -c expectedAccount=PA000000000 -c notifyEmail=alerts@example.com
+          npx cdk synth --quiet -o "$out/schedules" \
+            --app "npx ts-node --prefer-ts-exts bin/paperpilot-intraday.ts"
+          mapfile -t templates < <(find "$out" -name '*.template.json')
+          files=()
+          for t in "${templates[@]}"; do files+=(-f "$t"); done
+          echo "All checks (failures outside the blocking list are warnings only):"
+          "$RUNNER_TEMP/scan/bin/checkov" "${files[@]}" --framework cloudformation \
+            --skip-download --compact --soft-fail
+          echo "Gate: the blocking checks, with the template lines for any failure."
+          "$RUNNER_TEMP/scan/bin/checkov" "${files[@]}" --framework cloudformation \
+            --skip-download --check "$CHECKOV_HARD_FAIL"
+
+  deploy:
+    needs: [test, security]
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      github.event_name != 'pull_request' &&
+      (vars.AUTO_DEPLOY == 'diff' || vars.AUTO_DEPLOY == 'deploy')
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # One deploy at a time; a newer merge waits instead of cancelling one mid-way.
+    concurrency:
+      group: aws-deploy
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write   # lets GitHub sign in to the deploy-only AWS role (no stored keys)
+    env:
+      AWS_REGION: us-west-2
+      CDK_DEFAULT_REGION: us-west-2
+      HAS_ROLE: ${{ secrets.AWS_DEPLOY_ROLE_ARN != '' }}
+      HAS_ACCOUNT: ${{ secrets.AWS_ACCOUNT_ID != '' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.13"
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: infra/package-lock.json
+
+      - name: Check that AWS sign-in is set up
+        if: env.HAS_ROLE != 'true' || env.HAS_ACCOUNT != 'true'
+        run: |
+          echo "AUTO_DEPLOY is set, but the AWS_DEPLOY_ROLE_ARN or AWS_ACCOUNT_ID secret is missing. See docs/auto-deploy.md." >&2
+          exit 1
+
+      # GitHub signs in to the deploy-only role with a short-lived token: no stored keys.
+      # allowed-account-ids makes the sign-in fail in any other AWS account.
+      - name: AWS sign-in (deploy role)
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739  # v6.3.3
+        with:
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+          role-session-name: paperpilot-deploy-${{ github.run_id }}
+          aws-region: us-west-2
+          allowed-account-ids: ${{ secrets.AWS_ACCOUNT_ID }}
+
+      - name: Refuse root credentials
+        run: |
+          arn="$(aws sts get-caller-identity --query Arn --output text)"
+          case "$arn" in
+            *:root) echo "These are the AWS root account's credentials. Use the deploy-only role instead." >&2; exit 1 ;;
+          esac
+
+      - name: Install CDK app
+        working-directory: infra
+        run: npm ci
+
+      - name: Diff, check and deploy
+        working-directory: infra
+        env:
+          DEPLOY_STACKS: ${{ vars.DEPLOY_STACKS }}
+          NOTIFY_EMAIL: ${{ secrets.NOTIFY_EMAIL }}
+          AWS_ACCOUNT_ID: ${{ secrets.AWS_ACCOUNT_ID }}
+          INTRADAY_EXPECTED_ACCOUNT: ${{ secrets.INTRADAY_EXPECTED_ACCOUNT }}
+          DAILY_BUDGET: ${{ vars.DAILY_BUDGET }}
+          DAILY_CADENCE: ${{ vars.DAILY_CADENCE }}
+          DAILY_SKIP_RESERVED_CONCURRENCY: ${{ vars.DAILY_SKIP_RESERVED_CONCURRENCY }}
+          INTRADAY_BUDGET: ${{ vars.INTRADAY_BUDGET }}
+          INTRADAY_LOSS_LIMIT: ${{ vars.INTRADAY_LOSS_LIMIT }}
+          INTRADAY_SKIP_RESERVED_CONCURRENCY: ${{ vars.INTRADAY_SKIP_RESERVED_CONCURRENCY }}
+        run: bash ../scripts/ci_deploy.sh "${{ vars.AUTO_DEPLOY }}"

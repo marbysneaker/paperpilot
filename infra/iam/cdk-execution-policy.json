@@ -1,0 +1,102 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "ReadTheTwoFunctions",
+      "Effect": "Allow",
+      "Action": [
+        "lambda:GetFunction",
+        "lambda:GetFunctionConfiguration",
+        "lambda:GetFunctionCodeSigningConfig",
+        "lambda:ListVersionsByFunction",
+        "lambda:ListTags"
+      ],
+      "Resource": [
+        "arn:aws:lambda:us-west-2:ACCOUNT_ID:function:PaperPilot-WeeklyPaperTrade*",
+        "arn:aws:lambda:us-west-2:ACCOUNT_ID:function:PaperPilot-WeeklyPaperTrade*:*",
+        "arn:aws:lambda:us-west-2:ACCOUNT_ID:function:paperpilot-intraday-paper",
+        "arn:aws:lambda:us-west-2:ACCOUNT_ID:function:paperpilot-intraday-paper:*"
+      ]
+    },
+    {
+      "Sid": "NewCodeForTheTwoFunctions",
+      "Effect": "Allow",
+      "Action": [
+        "lambda:UpdateFunctionCode"
+      ],
+      "Resource": [
+        "arn:aws:lambda:us-west-2:ACCOUNT_ID:function:PaperPilot-WeeklyPaperTrade*",
+        "arn:aws:lambda:us-west-2:ACCOUNT_ID:function:paperpilot-intraday-paper"
+      ]
+    },
+    {
+      "Sid": "PublishTheWorkerVersion",
+      "Effect": "Allow",
+      "Action": [
+        "lambda:PublishVersion"
+      ],
+      "Resource": [
+        "arn:aws:lambda:us-west-2:ACCOUNT_ID:function:paperpilot-intraday-paper",
+        "arn:aws:lambda:us-west-2:ACCOUNT_ID:function:paperpilot-intraday-paper:*"
+      ]
+    },
+    {
+      "Sid": "MoveTheWorkerRetrySettingToTheNewVersion",
+      "Effect": "Allow",
+      "Action": [
+        "lambda:GetFunctionEventInvokeConfig",
+        "lambda:PutFunctionEventInvokeConfig",
+        "lambda:UpdateFunctionEventInvokeConfig",
+        "lambda:DeleteFunctionEventInvokeConfig"
+      ],
+      "Resource": [
+        "arn:aws:lambda:us-west-2:ACCOUNT_ID:function:paperpilot-intraday-paper",
+        "arn:aws:lambda:us-west-2:ACCOUNT_ID:function:paperpilot-intraday-paper:*"
+      ]
+    },
+    {
+      "Sid": "ReadLambdaCodeFromCdkAssets",
+      "Effect": "Allow",
+      "Action": [
+        "s3:GetObject",
+        "s3:GetObjectVersion"
+      ],
+      "Resource": "arn:aws:s3:::cdk-hnb659fds-assets-ACCOUNT_ID-us-west-2/*"
+    },
+    {
+      "Sid": "NeverAnythingElse",
+      "Effect": "Deny",
+      "Action": [
+        "iam:*",
+        "sts:*",
+        "secretsmanager:*",
+        "scheduler:*",
+        "ssm:PutParameter",
+        "ssm:DeleteParameter",
+        "ssm:DeleteParameters",
+        "ssm:LabelParameterVersion",
+        "lambda:InvokeFunction",
+        "lambda:InvokeAsync",
+        "lambda:InvokeWithResponseStream",
+        "lambda:DeleteFunction",
+        "lambda:CreateFunction",
+        "lambda:UpdateFunctionConfiguration",
+        "lambda:AddPermission",
+        "lambda:RemovePermission",
+        "lambda:PutFunctionConcurrency",
+        "lambda:DeleteFunctionConcurrency",
+        "lambda:CreateFunctionUrlConfig",
+        "lambda:UpdateFunctionUrlConfig",
+        "lambda:CreateEventSourceMapping",
+        "lambda:UpdateEventSourceMapping",
+        "dynamodb:*",
+        "sns:*",
+        "sqs:*",
+        "events:*",
+        "cloudwatch:DeleteAlarms",
+        "logs:DeleteLogGroup"
+      ],
+      "Resource": "*"
+    }
+  ]
+}
