@@ -92,9 +92,11 @@ stacks' rules are unchanged. A dashboard change set runs only if:
 
 Set up (once, yours, because it changes GitHub and AWS settings):
 
-1. In IAM, update the `PaperPilotGitHubDeploy` role's policy from
-   `infra/iam/github-deploy-policy.json`: its `CheckThePaperPilotStacksExist` statement
-   now also names `PaperPilotDashboard`. Without it the run stops with AccessDenied.
+1. In IAM, add `arn:aws:cloudformation:us-west-2:ACCOUNT_ID:stack/PaperPilotDashboard/*`
+   to the statement of the `PaperPilotGitHubDeploy` role's policy that lists the PaperPilot
+   stacks (`CheckThePaperPilotStacksExist` in `infra/iam/github-deploy-policy.json`; the live
+   policy calls it `ReadPaperPilotStacks`). Without it the run stops with AccessDenied.
+   Done Dec 27.
 2. Add these repository **variables** (not secrets; none of them is a secret):
 
    | name | value |
