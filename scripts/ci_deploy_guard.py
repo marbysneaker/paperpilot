@@ -34,6 +34,7 @@ empty, unreadable, truncated or mismatched diff or change set.
 from __future__ import annotations
 
 import json
+import os
 import re
 import sys
 from pathlib import Path
@@ -215,8 +216,19 @@ def problems(stack: str, diff: str) -> list[str]:
     if any(re.search(r"does not exist|doesn't exist|no stack named", line, re.IGNORECASE) for line in lines):
         return [f"{stack}: the stack isn't deployed here yet; deploy it by hand the first time"]
     headers = [i for i, line in enumerate(lines) if line.startswith("Stack ")]
-    if len(headers) != 1 or lines[headers[0]] != f"Stack {stack}":
+    if len(headers) != 1:
         return [f"{stack}: the diff isn't cdk diff output for this one stack"]
+    # Real cdk diff names the environment after the stack: "Stack PaperPilot (aws://123456789012/us-west-2)".
+    m = re.fullmatch(rf"Stack {re.escape(stack)}(?: \(aws://(?P<account>\d{{12}})/(?P<region>[a-z0-9-]+)\))?",
+                     lines[headers[0]])
+    if m is None:
+        return [f"{stack}: the diff isn't cdk diff output for this one stack"]
+    if m.group("region") is not None:
+        expected = os.environ.get("AWS_ACCOUNT_ID", "").strip()
+        if m.group("region") != REGION:
+            return [f"{stack}: the diff is for region {m.group('region')}, not {REGION}"]
+        if expected and m.group("account") != expected:
+            return [f"{stack}: the diff is for another AWS account than AWS_ACCOUNT_ID"]
 
     # Lines before the "Stack" header are build output (bundling, pip, construct
     # warnings); cdk lists every change after the header.

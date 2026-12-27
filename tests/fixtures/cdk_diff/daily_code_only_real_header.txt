@@ -1,0 +1,17 @@
+Bundling asset PaperPilot/WeeklyPaperTrade/Code/Stage...
+start: Building PaperPilot Template
+success: Built PaperPilot Template
+start: Publishing PaperPilot Template (123456789012-us-west-2-c4178be6)
+success: Published PaperPilot Template (123456789012-us-west-2-c4178be6)
+Hold on while we create a read-only change set to get a diff with accurate replacement information (use --method=template to use a less accurate but faster template-only diff)
+Stack PaperPilot (aws://123456789012/us-west-2)
+Resources
+[~] AWS::Lambda::Function PaperPilot/WeeklyPaperTrade WeeklyPaperTrade22736586
+ └─ [~] Code
+     └─ [~] .S3Key:
+         ├─ [-] 7b90a1f69fea4b3ef8cc955320f69f7ae74dd4e5e7689b26bf1d8d632af511b8.zip
+         └─ [+] 57d017e7e7e2301181b00ae9cad2388ee20c83a5e9716a8ae50c6159c07d4605.zip
+
+
+✨  Number of stacks with differences: 1
+

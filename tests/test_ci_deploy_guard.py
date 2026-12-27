@@ -468,3 +468,32 @@ def test_main_change_set_mode(tmp_path):
     assert guard.main(["x", "--change-set", W, str(cs), str(tpl), "--account", "999999999999"]) == 1
     assert guard.main(["x", "--change-set", W, str(bad), str(tpl), "--account", ACCT]) == 1
     assert guard.main(["x", "--change-set", W, str(cs), str(tpl)]) == 2
+
+
+# Real cdk diff (aws-cdk 2.1151.0) names the environment after the stack; the Dec 27 diff run
+# (main f820edb) was refused only because the header check expected the bare "Stack PaperPilot".
+def test_real_cdk_header_with_environment_is_accepted(monkeypatch):
+    monkeypatch.delenv("AWS_ACCOUNT_ID", raising=False)
+    assert guard.problems("PaperPilot", fixture("daily_code_only_real_header.txt")) == []
+    monkeypatch.setenv("AWS_ACCOUNT_ID", "123456789012")
+    assert guard.problems("PaperPilot", fixture("daily_code_only_real_header.txt")) == []
+
+
+def test_real_cdk_header_for_another_account_or_region_is_blocked(monkeypatch):
+    text = fixture("daily_code_only_real_header.txt")
+    monkeypatch.setenv("AWS_ACCOUNT_ID", "210987654321")
+    assert guard.problems("PaperPilot", text)
+    monkeypatch.delenv("AWS_ACCOUNT_ID")
+    assert guard.problems("PaperPilot", text.replace("/us-west-2)", "/us-east-1)"))
+
+
+def test_real_cdk_header_must_name_this_stack_exactly(monkeypatch):
+    monkeypatch.delenv("AWS_ACCOUNT_ID", raising=False)
+    text = fixture("daily_code_only_real_header.txt")
+    for header in ("Stack PaperPilotX (aws://123456789012/us-west-2)",
+                   "Stack PaperPilot (aws://12345/us-west-2)",
+                   "Stack PaperPilot (aws://123456789012/us-west-2) extra",
+                   "Stack PaperPilot (unknown-account/us-west-2)"):
+        assert guard.problems("PaperPilot", text.replace("Stack PaperPilot (aws://123456789012/us-west-2)", header))
+    # still exactly one stack header
+    assert guard.problems("PaperPilot", text + "Stack PaperPilot (aws://123456789012/us-west-2)\n")
