@@ -144,11 +144,15 @@ for stack in $STACKS; do
     cat "$OUT_DIR/$stack.changeset.err" >&2
     exit 1
   fi
-  cfn describe-change-set --change-set-name "$cs_id" --output json > "$OUT_DIR/$stack.changeset.json"
+  cfn describe-change-set --change-set-name "$cs_id" --include-property-values --output json > "$OUT_DIR/$stack.changeset.json"
+  cfn get-template --stack-name "$stack" --template-stage Original \
+    --query TemplateBody --output json > "$OUT_DIR/$stack.previous-template.json"
+  cfn describe-stacks --stack-name "$stack" --query 'Stacks[0]' --output json > "$OUT_DIR/$stack.previous-stack.json"
   cfn get-template --change-set-name "$cs_id" --template-stage Original \
     --query TemplateBody --output json > "$OUT_DIR/$stack.template.json"
   if ! python3 "$GUARD" --change-set "$stack" "$OUT_DIR/$stack.changeset.json" \
-      "$OUT_DIR/$stack.template.json" --account "$ACCOUNT"; then
+      "$OUT_DIR/$stack.template.json" --account "$ACCOUNT" \
+      --previous "$OUT_DIR/$stack.previous-template.json" "$OUT_DIR/$stack.previous-stack.json"; then
     cfn delete-change-set --change-set-name "$cs_id" || true
     exit 1
   fi

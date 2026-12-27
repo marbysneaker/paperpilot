@@ -606,3 +606,144 @@ def test_main_change_set_mode(tmp_path):
     assert guard.main(["x", "--change-set", W, str(cs), str(tpl), "--account", "999999999999"]) == 1
     assert guard.main(["x", "--change-set", W, str(bad), str(tpl), "--account", ACCT]) == 1
     assert guard.main(["x", "--change-set", W, str(cs), str(tpl)]) == 2
+
+# --- dependency-only modification reports (run #18) --------------------------
+
+def daily_dependency_fixture():
+    import copy
+    fn = "WeeklyPaperTrade22736586"
+    arn = {"Fn::GetAtt": [fn, "Arn"]}
+    old = {"Resources": {
+        fn: {"Type": "AWS::Lambda::Function", "Properties": {"Code": {"S3Key": "old"}, "Runtime": "python3.13"}},
+        "CDKMetadata": {"Type": "AWS::CDK::Metadata", "Properties": {"Analytics": "old"}},
+    }}
+    changes = [code_change(fn)]
+    for logical, (rtype, prop) in guard.DAILY_DEPENDENTS.items():
+        value = {"Arn": arn} if prop == "Target" else {"Statement": [{"Resource": [arn], "Action": "lambda:InvokeFunction"}]}
+        props = {prop: value}
+        if rtype == "AWS::Scheduler::Schedule":
+            props.update(State="ENABLED", ScheduleExpression="cron(15 17 ? * MON-FRI *)")
+        old["Resources"][logical] = {"Type": rtype, "Properties": props}
+        changes.append({"Action": "Modify", "ResourceType": rtype, "LogicalResourceId": logical,
+                        "Replacement": "False", "Scope": ["Properties"],
+                        "Details": [{"ChangeSource": "ResourceAttribute", "Evaluation": "Dynamic",
+                                     "CausingEntity": fn + ".Arn",
+                                     "Target": {"Attribute": "Properties", "Name": prop,
+                                                "RequiresRecreation": "Never"}}]})
+    changes.append({"Action": "Modify", "LogicalResourceId": "CDKMetadata",
+                    "ResourceType": "AWS::CDK::Metadata", "Replacement": "False",
+                    "Scope": ["Properties"],
+                    "Details": [{"ChangeSource": "DirectModification", "Evaluation": "Static",
+                                 "Target": {"Attribute": "Properties", "Name": "Analytics",
+                                            "RequiresRecreation": "Never"}}]})
+    new = copy.deepcopy(old)
+    new["Resources"][fn]["Properties"]["Code"]["S3Key"] = "new"
+    new["Resources"]["CDKMetadata"]["Properties"]["Analytics"] = "new"
+    cs = change_set("PaperPilot", changes)
+    cs["Parameters"] = [{"ParameterKey": "BootstrapVersion", "ParameterValue": "bootstrap", "ResolvedValue": "30"}]
+    previous = {"StackId": cs["StackId"], "Parameters": copy.deepcopy(cs["Parameters"])}
+    return cs, old, new, previous
+
+
+def dependency_check(cs, old, new, previous):
+    return guard.change_set_problems("PaperPilot", cs, new, ACCT, old, previous)
+
+
+def test_daily_dependency_only_arn_and_cdk_metadata_are_safe():
+    assert dependency_check(*daily_dependency_fixture()) == []
+
+
+@pytest.mark.parametrize("field,value", [
+    ("ChangeSource", "DirectModification"),
+    ("Evaluation", "Static"),
+    ("CausingEntity", "OtherLambda.Arn"),
+    ("CausingEntity", "WeeklyPaperTrade22736586.Version"),
+])
+def test_daily_dependency_unknown_cause_is_blocked(field, value):
+    cs, old, new, previous = daily_dependency_fixture()
+    cs["Changes"][1]["ResourceChange"]["Details"][0][field] = value
+    assert dependency_check(cs, old, new, previous)
+
+
+@pytest.mark.parametrize("field,value", [
+    ("Name", "State"),
+    ("RequiresRecreation", "Always"),
+    ("Attribute", "Metadata"),
+])
+def test_daily_dependency_unknown_target_is_blocked(field, value):
+    cs, old, new, previous = daily_dependency_fixture()
+    cs["Changes"][1]["ResourceChange"]["Details"][0]["Target"][field] = value
+    assert dependency_check(cs, old, new, previous)
+
+
+def test_daily_dependency_actual_changed_value_blocked():
+    cs, old, new, previous = daily_dependency_fixture()
+    target = cs["Changes"][1]["ResourceChange"]["Details"][0]["Target"]
+    target.update(BeforeValue="old", AfterValue="new")
+    assert dependency_check(cs, old, new, previous)
+
+
+@pytest.mark.parametrize("logical,property,value", [
+    ("AfterCloseSchedule", "State", "DISABLED"),
+    ("PreOpenCheckSchedule", "ScheduleExpression", "rate(1 minute)"),
+    ("PreOpenRetrySchedule", "Target", {"Arn": "some-other-function"}),
+    ("SchedulerRoleDefaultPolicy66F774B8", "PolicyDocument", {"Statement": [{"Action": "*"}]}),
+    ("WeeklyPaperTrade22736586", "Environment", {"Variables": {"BUDGET": "100000"}}),
+])
+def test_daily_dependency_actual_template_change_is_blocked(logical, property, value):
+    cs, old, new, previous = daily_dependency_fixture()
+    new["Resources"][logical]["Properties"][property] = value
+    assert dependency_check(cs, old, new, previous)
+
+
+def test_daily_dependency_parameter_change_is_blocked():
+    cs, old, new, previous = daily_dependency_fixture()
+    cs["Parameters"][0]["ResolvedValue"] = "31"
+    assert dependency_check(cs, old, new, previous)
+
+
+def test_daily_dependency_missing_prior_template_or_stack_is_blocked():
+    cs, old, new, previous = daily_dependency_fixture()
+    assert dependency_check(cs, None, new, previous)
+    assert dependency_check(cs, old, new, None)
+
+
+def test_daily_dependency_lambda_replacement_is_blocked():
+    cs, old, new, previous = daily_dependency_fixture()
+    cs["Changes"][0]["ResourceChange"]["Replacement"] = "True"
+    assert dependency_check(cs, old, new, previous)
+
+
+def test_daily_dependency_scheduler_replacement_is_blocked():
+    cs, old, new, previous = daily_dependency_fixture()
+    cs["Changes"][1]["ResourceChange"]["Replacement"] = "Conditional"
+    assert dependency_check(cs, old, new, previous)
+
+
+def test_cdk_metadata_other_property_change_is_blocked():
+    cs, old, new, previous = daily_dependency_fixture()
+    new["Resources"]["CDKMetadata"]["Properties"]["Unexpected"] = True
+    assert dependency_check(cs, old, new, previous)
+
+
+def test_dependency_diagnostic_does_not_print_property_values(capsys):
+    cs, old, new, previous = daily_dependency_fixture()
+    cs["Changes"][1]["ResourceChange"]["Details"][0]["Target"]["BeforeValue"] = "DO_NOT_LOG_VALUE"
+    cs["Parameters"][0]["ParameterValue"] = "DO_NOT_LOG_PARAM"
+    guard._safe_change_details(cs)
+    output = capsys.readouterr().out
+    assert "ResourceAttribute" in output and "AfterCloseSchedule" in output
+    assert "DO_NOT_LOG" not in output
+
+
+def test_cli_checks_previous_template_and_stack(tmp_path):
+    import json
+    cs, old, new, previous = daily_dependency_fixture()
+    paths = [tmp_path / f"{i}.json" for i in range(4)]
+    for p, obj in zip(paths, [cs, new, old, previous]):
+        p.write_text(json.dumps(obj), encoding="utf-8")
+    args = ["x", "--change-set", "PaperPilot", str(paths[0]), str(paths[1]), "--account", ACCT,
+            "--previous", str(paths[2]), str(paths[3])]
+    assert guard.main(args) == 0
+    assert guard.main(args[:-2]) == 2
+    assert guard.main(args[:-3]) == 1

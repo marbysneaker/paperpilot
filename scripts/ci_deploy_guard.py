@@ -14,6 +14,8 @@ executes exactly that change set.
 
 Allowed automatically, and nothing else:
 - No changes.
+- CDK-only analytics metadata changes and proven unchanged daily Lambda ARN references,
+  checked against the deployed template and parameters, not actual scheduler or IAM edits.
 - A new copy of a known Lambda's code: `PaperPilot/WeeklyPaperTrade` or
   `PaperPilotIntradayWorker/Worker`, with only `Code` (and the asset `Metadata`)
   changing. Any other property, such as `Environment` (kill switch parameter,
@@ -269,8 +271,205 @@ def _targets(details: list) -> tuple[set, set, set]:
     return attrs, names, causes
 
 
+
+# CloudFormation reports dependent resources even when their template expression
+# is unchanged. Only these exact daily resources depend on the unqualified ARN
+# of the in-place Lambda code update. Never whitelist an actual schedule or IAM
+# edit, a parameter change, a replacement, or an unknown dependency.
+DAILY_FN = "WeeklyPaperTrade22736586"
+DAILY_DEPENDENTS = {
+    "AfterCloseSchedule": ("AWS::Scheduler::Schedule", "Target"),
+    "PreOpenCheckSchedule": ("AWS::Scheduler::Schedule", "Target"),
+    "PreOpenRetrySchedule": ("AWS::Scheduler::Schedule", "Target"),
+    "SchedulerRoleDefaultPolicy66F774B8": ("AWS::IAM::Policy", "PolicyDocument"),
+}
+ASSET_METADATA = {"aws:asset:path", "aws:asset:property", "aws:asset:is-bundled"}
+
+
+def _parameter_values(items: object) -> dict | None:
+    if not isinstance(items, list):
+        return None
+    values = {}
+    for item in items:
+        if not isinstance(item, dict):
+            return None
+        key, value = item.get("ParameterKey"), item.get("ParameterValue")
+        if not isinstance(key, str) or key in values or not isinstance(value, str):
+            return None
+        values[key] = (value, item.get("ResolvedValue"))
+    return values
+
+
+def _same_parameters(change_set: dict, previous_stack: object) -> bool:
+    if not isinstance(previous_stack, dict):
+        return False
+    if previous_stack.get("StackId") != change_set.get("StackId"):
+        return False
+    old = _parameter_values(previous_stack.get("Parameters", []))
+    new = _parameter_values(change_set.get("Parameters", []))
+    return old is not None and new is not None and old == new
+
+
+def _metadata_only(old: object, new: object) -> bool:
+    """The CDK analytics resource is not an application setting."""
+    if not isinstance(old, dict) or not isinstance(new, dict):
+        return False
+    if old.get("Type") != "AWS::CDK::Metadata" or new.get("Type") != "AWS::CDK::Metadata":
+        return False
+    old_props, new_props = old.get("Properties"), new.get("Properties")
+    if not isinstance(old_props, dict) or not isinstance(new_props, dict):
+        return False
+    if set(old_props) != {"Analytics"} or set(new_props) != {"Analytics"}:
+        return False
+    if not all(isinstance(p["Analytics"], str) and p["Analytics"] for p in (old_props, new_props)):
+        return False
+    return {k: v for k, v in old.items() if k != "Properties"} == {
+        k: v for k, v in new.items() if k != "Properties"}
+
+
+def _cdk_analytics_change(rc: dict, previous: dict, proposed: dict) -> bool:
+    if rc.get("LogicalResourceId") != "CDKMetadata" or rc.get("ResourceType") != "AWS::CDK::Metadata":
+        return False
+    if rc.get("Action") != "Modify" or rc.get("Replacement") != "False":
+        return False
+    if rc.get("Scope") != ["Properties"]:
+        return False
+    details = rc.get("Details")
+    return (isinstance(details, list) and bool(details)
+            and all(isinstance(d, dict) and isinstance(d.get("Target"), dict)
+                    and d["Target"].get("Attribute") == "Properties"
+                    and d["Target"].get("Name") == "Analytics"
+                    and d["Target"].get("RequiresRecreation") == "Never"
+                    and d.get("ChangeSource") == "DirectModification"
+                    and d.get("Evaluation") == "Static" for d in details)
+            and _metadata_only(previous.get("CDKMetadata"), proposed.get("CDKMetadata")))
+
+
+def _daily_without_code_or_analytics(template: dict) -> dict:
+    # Work on a copy; the actual template is still used by the existing checks.
+    result = json.loads(json.dumps(template))
+    resources = result["Resources"]
+    fn = resources.get(DAILY_FN, {})
+    props = fn.get("Properties", {})
+    props.pop("Code", None)
+    metadata = fn.get("Metadata")
+    if isinstance(metadata, dict):
+        for key in ASSET_METADATA:
+            metadata.pop(key, None)
+        if not metadata:
+            fn.pop("Metadata", None)
+    cdk_metadata = resources.get("CDKMetadata")
+    if isinstance(cdk_metadata, dict) and isinstance(cdk_metadata.get("Properties"), dict):
+        cdk_metadata["Properties"].pop("Analytics", None)
+    return result
+
+
+def _contains_arn_reference(value: object) -> bool:
+    if value == {"Fn::GetAtt": [DAILY_FN, "Arn"]}:
+        return True
+    if isinstance(value, dict):
+        return any(_contains_arn_reference(v) for v in value.values())
+    if isinstance(value, list):
+        return any(_contains_arn_reference(v) for v in value)
+    return False
+
+
+def _daily_dependency_change(rc: dict, change_set: dict, previous_template: object,
+                             template: object, previous_stack: object) -> bool:
+    logical = rc.get("LogicalResourceId")
+    if logical not in DAILY_DEPENDENTS:
+        return False
+    rtype, prop = DAILY_DEPENDENTS[logical]
+    if (rc.get("ResourceType") != rtype or rc.get("Action") != "Modify"
+            or rc.get("Replacement") != "False" or rc.get("Scope") != ["Properties"]):
+        return False
+    if not isinstance(previous_template, dict) or not isinstance(template, dict):
+        return False
+    old, new = previous_template.get("Resources"), template.get("Resources")
+    if not isinstance(old, dict) or not isinstance(new, dict):
+        return False
+    if not _same_parameters(change_set, previous_stack):
+        return False
+    resource = old.get(logical)
+    if not isinstance(resource, dict) or resource != new.get(logical) or resource.get("Type") != rtype:
+        return False
+    if not _contains_arn_reference((resource.get("Properties") or {}).get(prop)):
+        return False
+    old_fn, new_fn = old.get(DAILY_FN), new.get(DAILY_FN)
+    if not isinstance(old_fn, dict) or not isinstance(new_fn, dict):
+        return False
+    if old_fn.get("Type") != "AWS::Lambda::Function" or new_fn.get("Type") != "AWS::Lambda::Function":
+        return False
+    if not isinstance(old_fn.get("Properties"), dict) or not isinstance(new_fn.get("Properties"), dict):
+        return False
+    if old_fn["Properties"].get("Code") == new_fn["Properties"].get("Code"):
+        return False
+    if old.get("CDKMetadata") != new.get("CDKMetadata") and not _metadata_only(
+            old.get("CDKMetadata"), new.get("CDKMetadata")):
+        return False
+    # Every other resource, output, condition, mapping, parameter definition,
+    # role, schedule expression, state, target and policy must be unchanged.
+    if _daily_without_code_or_analytics(previous_template) != _daily_without_code_or_analytics(template):
+        return False
+    # Independently require a single in-place Lambda change in this very set.
+    fn_changes = [i.get("ResourceChange") for i in change_set["Changes"] if isinstance(i, dict)
+                  and isinstance(i.get("ResourceChange"), dict)
+                  and i["ResourceChange"].get("LogicalResourceId") == DAILY_FN]
+    if len(fn_changes) != 1:
+        return False
+    fn_change = fn_changes[0]
+    attrs, names, _ = _targets(fn_change.get("Details") or [])
+    if (fn_change.get("Action") != "Modify" or fn_change.get("ResourceType") != "AWS::Lambda::Function"
+            or fn_change.get("Replacement") != "False" or "Code" not in names
+            or attrs - {"Properties", "Metadata"} or names - {"Code"}
+            or set(fn_change.get("Scope") or []) - {"Properties", "Metadata"}):
+        return False
+    details = rc.get("Details")
+    if not isinstance(details, list) or not details:
+        return False
+    for detail in details:
+        if not isinstance(detail, dict) or not isinstance(detail.get("Target"), dict):
+            return False
+        target = detail["Target"]
+        if (detail.get("ChangeSource") != "ResourceAttribute" or detail.get("Evaluation") != "Dynamic"
+                or detail.get("CausingEntity") != f"{DAILY_FN}.Arn"
+                or target.get("Attribute") != "Properties" or target.get("Name") != prop
+                or target.get("RequiresRecreation") != "Never"):
+            return False
+        # If CloudFormation supplied both values, a difference is not a no-op.
+        if "BeforeValue" in target and "AfterValue" in target and target["BeforeValue"] != target["AfterValue"]:
+            return False
+    return True
+
+
+def _safe_change_details(change_set: object) -> None:
+    """Print field names and classifications, never property/parameter values."""
+    if not isinstance(change_set, dict) or not isinstance(change_set.get("Changes"), list):
+        return
+    for item in change_set["Changes"]:
+        rc = item.get("ResourceChange") if isinstance(item, dict) else None
+        if not isinstance(rc, dict):
+            continue
+        summary = {"resource": rc.get("LogicalResourceId"), "type": rc.get("ResourceType"),
+                   "action": rc.get("Action"), "replacement": rc.get("Replacement"),
+                   "scope": rc.get("Scope"), "details": []}
+        for d in rc.get("Details") or []:
+            if not isinstance(d, dict) or not isinstance(d.get("Target"), dict):
+                continue
+            t = d["Target"]
+            summary["details"].append({k: v for k, v in {
+                "source": d.get("ChangeSource"), "evaluation": d.get("Evaluation"),
+                "cause": d.get("CausingEntity"), "attribute": t.get("Attribute"),
+                "name": t.get("Name"), "recreation": t.get("RequiresRecreation"),
+                "values_equal": ("BeforeValue" in t and "AfterValue" in t
+                                 and t["BeforeValue"] == t["AfterValue"]) }.items()
+                if v is not None})
+        print("Change-set detail:", json.dumps(summary, sort_keys=True))
+
+
 def change_set_problems(stack: str, change_set: object, template: object = None,
-                        account: str | None = None) -> list[str]:
+                        account: str | None = None, previous_template: object = None,
+                        previous_stack: object = None) -> list[str]:
     """Check `aws cloudformation describe-change-set` output: the change set that will run.
 
     With `template` (the change set's own template) and `account`, also check that the
@@ -326,6 +525,15 @@ def change_set_problems(stack: str, change_set: object, template: object = None,
         label = f"{action} {rtype} {logical}"
         details = rc.get("Details") or []
         scope = set(rc.get("Scope") or [])
+        old_resources = previous_template.get("Resources") if isinstance(previous_template, dict) else None
+        new_resources = template.get("Resources") if isinstance(template, dict) else None
+        if (isinstance(old_resources, dict) and isinstance(new_resources, dict)
+                and _cdk_analytics_change(rc, old_resources, new_resources)
+                and _same_parameters(change_set, previous_stack)):
+            continue
+        if stack == "PaperPilot" and _daily_dependency_change(
+                rc, change_set, previous_template, template, previous_stack):
+            continue
         if rtype in PROTECTED_TYPES:
             found.append(f"{stack}: changes {PROTECTED_TYPES[rtype]}: {label}")
         elif rtype == "AWS::Lambda::Version" and action in ("Add", "Remove"):
@@ -399,6 +607,13 @@ def main(argv: list[str]) -> int:
     args = argv[1:]
     if args and args[0] == "--change-set":
         rest = args[1:]
+        previous_template_path = previous_stack_path = None
+        if "--previous" in rest:
+            i = rest.index("--previous")
+            if i + 2 >= len(rest):
+                return 2
+            previous_template_path, previous_stack_path = rest[i + 1:i + 3]
+            rest = rest[:i] + rest[i + 3:]
         account = None
         if "--account" in rest:
             i = rest.index("--account")
@@ -416,10 +631,18 @@ def main(argv: list[str]) -> int:
             # serialize that string before we read it. Unwrap JSON at most once.
             if isinstance(template, str):
                 template = json.loads(template)
+            previous_template = previous_stack = None
+            if previous_template_path is not None:
+                previous_template = json.loads(Path(previous_template_path).read_text(encoding="utf-8"))
+                if isinstance(previous_template, str):
+                    previous_template = json.loads(previous_template)
+                previous_stack = json.loads(Path(previous_stack_path).read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError) as exc:
             print(f"Automatic deploy stopped: can't read the change set or its template ({exc}).")
             return 1
-        found = change_set_problems(stack, change_set, template, account)
+        found = change_set_problems(stack, change_set, template, account, previous_template, previous_stack)
+        if found:
+            _safe_change_details(change_set)
         what = "change set"
     else:
         account = None
