@@ -2,7 +2,7 @@
 """Decide whether a deploy is safe to run without a person reviewing it.
 
 Usage:
-  python scripts/ci_deploy_guard.py STACK DIFF_FILE           # cdk diff --no-color output
+  python scripts/ci_deploy_guard.py STACK DIFF_FILE [--account ACCOUNT_ID]  # cdk diff --no-color output
   python scripts/ci_deploy_guard.py --change-set STACK CHANGE_SET_JSON TEMPLATE_JSON --account ACCOUNT_ID
       # CHANGE_SET_JSON: aws cloudformation describe-change-set, by the change set's ID
       # TEMPLATE_JSON: that change set's template (get-template --change-set-name ID)
@@ -204,7 +204,7 @@ def _diff_problems(stack: str, rules: dict, sections: dict[str, list[str]]) -> l
     return found
 
 
-def problems(stack: str, diff: str) -> list[str]:
+def problems(stack: str, diff: str, account: str | None = None) -> list[str]:
     """Check `cdk diff --no-color` output for one stack."""
     rules = STACKS.get(stack)
     if rules is None:
@@ -215,7 +215,12 @@ def problems(stack: str, diff: str) -> list[str]:
     if any(re.search(r"does not exist|doesn't exist|no stack named", line, re.IGNORECASE) for line in lines):
         return [f"{stack}: the stack isn't deployed here yet; deploy it by hand the first time"]
     headers = [i for i, line in enumerate(lines) if line.startswith("Stack ")]
-    if len(headers) != 1 or lines[headers[0]] != f"Stack {stack}":
+    expected_headers = {f"Stack {stack}"}
+    # Live CDK diff includes the target environment; fixtures and template-only
+    # diffs may omit it. Never accept a qualified header without an exact account.
+    if account and re.fullmatch(r"\d{12}", account):
+        expected_headers.add(f"Stack {stack} (aws://{account}/{REGION})")
+    if len(headers) != 1 or lines[headers[0]] not in expected_headers:
         return [f"{stack}: the diff isn't cdk diff output for this one stack"]
 
     # Lines before the "Stack" header are build output (bundling, pip, construct
@@ -397,8 +402,12 @@ def main(argv: list[str]) -> int:
         found = change_set_problems(stack, change_set, template, account)
         what = "change set"
     else:
+        account = None
+        if len(args) == 4 and args[2] == "--account" and re.fullmatch(r"\d{12}", args[3]):
+            account = args[3]
+            args = args[:2]
         if len(args) != 2:
-            print("usage: ci_deploy_guard.py STACK DIFF_FILE", file=sys.stderr)
+            print("usage: ci_deploy_guard.py STACK DIFF_FILE [--account ACCOUNT_ID]", file=sys.stderr)
             return 2
         stack, path = args
         try:
@@ -406,7 +415,7 @@ def main(argv: list[str]) -> int:
         except OSError as exc:
             print(f"Automatic deploy stopped: can't read the diff ({exc}).")
             return 1
-        found = problems(stack, text)
+        found = problems(stack, text, account)
         what = "diff"
     if found:
         print("Automatic deploy stopped. These changes need a reviewed deploy by hand:")
