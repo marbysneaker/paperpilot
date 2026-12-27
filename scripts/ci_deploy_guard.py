@@ -296,8 +296,16 @@ def change_set_problems(stack: str, change_set: object, template: object = None,
                 f"(status {change_set.get('Status')}, execution {change_set.get('ExecutionStatus')})"]
     if change_set.get("NextToken"):
         return [f"{stack}: the change set has more pages than were checked"]
-    if change_set.get("IncludeNestedStacks") or change_set.get("ParentChangeSetId"):
+    # CDK prepares ordinary UPDATE change sets with IncludeNestedStacks=True.
+    # That request option is not evidence of a nested resource. Reject actual
+    # nested/child change-set links and require a flat, fully checked template.
+    include_nested = change_set.get("IncludeNestedStacks")
+    if include_nested is not None and not isinstance(include_nested, bool):
+        return [f"{stack}: malformed IncludeNestedStacks metadata"]
+    if change_set.get("ParentChangeSetId") or change_set.get("RootChangeSetId") not in (None, "", cs_id):
         return [f"{stack}: nested stacks aren't allowed"]
+    if template is None:
+        return [f"{stack}: the change set's template is required to rule out nested stacks"]
     changes = change_set.get("Changes")
     if not isinstance(changes, list) or not changes:
         return [f"{stack}: the change set lists no changes"]
@@ -310,6 +318,9 @@ def change_set_problems(stack: str, change_set: object, template: object = None,
         rc = item.get("ResourceChange") if isinstance(item, dict) else None
         if not isinstance(item, dict) or item.get("Type") != "Resource" or not isinstance(rc, dict):
             found.append(f"{stack}: unrecognised change set entry"[:300])
+            continue
+        if rc.get("ChangeSetId") or item.get("ChangeSetId"):
+            found.append(f"{stack}: nested child change-set links are not allowed")
             continue
         action, rtype, logical = rc.get("Action"), rc.get("ResourceType"), rc.get("LogicalResourceId")
         label = f"{action} {rtype} {logical}"
@@ -359,6 +370,11 @@ def template_problems(stack: str, rules: dict, template: object, pair: tuple[str
     if not isinstance(template, dict) or not isinstance(template.get("Resources"), dict):
         return [f"{stack}: the change set's template can't be read"]
     resources = template["Resources"]
+    if template.get("Transform") or any(not isinstance(r, dict) or not isinstance(r.get("Type"), str)
+                                        for r in resources.values()):
+        return [f"{stack}: the change set template contains a transform or unreadable resource"]
+    if any(r["Type"] == "AWS::CloudFormation::Stack" for r in resources.values()):
+        return [f"{stack}: nested stacks aren't allowed in the change set template"]
     versions = [k for k, r in resources.items() if isinstance(r, dict) and r.get("Type") == "AWS::Lambda::Version"]
     if "version_id" not in rules:
         return [f"{stack}: the template has a Lambda version, which this stack never has"] if versions else []
@@ -396,6 +412,10 @@ def main(argv: list[str]) -> int:
         try:
             change_set = json.loads(Path(cs_path).read_text(encoding="utf-8"))
             template = json.loads(Path(tpl_path).read_text(encoding="utf-8"))
+            # GetTemplate TemplateBody is a string; AWS CLI --output json may
+            # serialize that string before we read it. Unwrap JSON at most once.
+            if isinstance(template, str):
+                template = json.loads(template)
         except (OSError, json.JSONDecodeError) as exc:
             print(f"Automatic deploy stopped: can't read the change set or its template ({exc}).")
             return 1

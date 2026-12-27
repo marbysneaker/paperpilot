@@ -514,12 +514,84 @@ def test_change_set_malformed_is_blocked(bad):
     {"Status": "FAILED", "ExecutionStatus": "UNAVAILABLE"},
     {"Changes": []},
     {"NextToken": "more"},
-    {"IncludeNestedStacks": True},
+    {"IncludeNestedStacks": "true"},
 ])
 def test_change_set_state_is_checked(over):
     cs = change_set("PaperPilot", [code_change("WeeklyPaperTrade22736586")])
     cs.update(over)
     assert guard.change_set_problems("PaperPilot", cs, DAILY_TEMPLATE, ACCT)
+
+
+# --- live CDK prepare-change-set metadata (regression for run #16) -------------
+
+def test_cdk_include_nested_true_flat_daily_change_set_is_safe():
+    cs = change_set("PaperPilot", [code_change("WeeklyPaperTrade22736586")])
+    cs["IncludeNestedStacks"] = True
+    cs["RootChangeSetId"] = cs["ChangeSetId"]
+    assert guard.change_set_problems("PaperPilot", cs, DAILY_TEMPLATE, ACCT) == []
+
+
+def test_cdk_include_nested_true_flat_worker_change_set_is_safe():
+    cs = change_set(W, worker_release())
+    cs["IncludeNestedStacks"] = True
+    assert guard.change_set_problems(W, cs, worker_template(), ACCT) == []
+
+
+@pytest.mark.parametrize("field", ["ParentChangeSetId", "RootChangeSetId"])
+def test_cdk_nested_parent_or_foreign_root_is_blocked(field):
+    cs = change_set("PaperPilot", [code_change("WeeklyPaperTrade22736586")])
+    cs["IncludeNestedStacks"] = True
+    cs[field] = f"arn:aws:cloudformation:us-west-2:{ACCT}:changeSet/foreign/{UUID}"
+    assert guard.change_set_problems("PaperPilot", cs, DAILY_TEMPLATE, ACCT)
+
+
+def test_cdk_nested_child_change_set_link_is_blocked():
+    c = code_change("WeeklyPaperTrade22736586")
+    c["ChangeSetId"] = f"arn:aws:cloudformation:us-west-2:{ACCT}:changeSet/child/{UUID}"
+    cs = change_set("PaperPilot", [c])
+    cs["IncludeNestedStacks"] = True
+    assert guard.change_set_problems("PaperPilot", cs, DAILY_TEMPLATE, ACCT)
+
+
+@pytest.mark.parametrize("include_nested", [False, True])
+def test_cdk_nested_resource_in_template_is_blocked_even_if_unchanged(include_nested):
+    cs = change_set("PaperPilot", [code_change("WeeklyPaperTrade22736586")])
+    cs["IncludeNestedStacks"] = include_nested
+    tpl = {"Resources": {**DAILY_TEMPLATE["Resources"],
+                         "Nested": {"Type": "AWS::CloudFormation::Stack", "Properties": {}}}}
+    assert any("nested stacks" in p for p in guard.change_set_problems("PaperPilot", cs, tpl, ACCT))
+
+
+def test_cdk_nested_resource_change_is_blocked_even_if_removed_from_template():
+    c = {"Action": "Remove", "ResourceType": "AWS::CloudFormation::Stack",
+         "LogicalResourceId": "Nested", "PolicyAction": "Delete"}
+    cs = change_set("PaperPilot", [code_change("WeeklyPaperTrade22736586"), c])
+    cs["IncludeNestedStacks"] = True
+    assert guard.change_set_problems("PaperPilot", cs, DAILY_TEMPLATE, ACCT)
+
+
+@pytest.mark.parametrize("tpl", [None, {"Resources": "bad"}, {"Resources": {"Bad": {}}},
+                                  {"Transform": "AWS::Serverless-2016-10-31", "Resources": {}}])
+def test_cdk_include_nested_true_requires_inspectable_flat_template(tpl):
+    cs = change_set("PaperPilot", [code_change("WeeklyPaperTrade22736586")])
+    cs["IncludeNestedStacks"] = True
+    assert guard.change_set_problems("PaperPilot", cs, tpl, ACCT)
+
+
+def test_cdk_get_template_body_json_string_at_cli(tmp_path):
+    import json
+    cs = change_set(W, worker_release())
+    cs["IncludeNestedStacks"] = True
+    cs_path = tmp_path / "cs.json"
+    cs_path.write_text(json.dumps(cs), encoding="utf-8")
+    tpl_path = tmp_path / "tpl.json"
+    args = ["x", "--change-set", W, str(cs_path), str(tpl_path), "--account", ACCT]
+    tpl_path.write_text(json.dumps(json.dumps(worker_template())), encoding="utf-8")
+    assert guard.main(args) == 0
+    tpl_path.write_text(json.dumps("not a JSON template"), encoding="utf-8")
+    assert guard.main(args) == 1
+    tpl_path.write_text(json.dumps(json.dumps(json.dumps(worker_template()))), encoding="utf-8")
+    assert guard.main(args) == 1
 
 
 def test_main_change_set_mode(tmp_path):
