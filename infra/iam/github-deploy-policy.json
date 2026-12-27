@@ -1,0 +1,24 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "UseOnlyTheCdkRolesTheDeployNeeds",
+      "Effect": "Allow",
+      "Action": "sts:AssumeRole",
+      "Resource": [
+        "arn:aws:iam::ACCOUNT_ID:role/cdk-hnb659fds-deploy-role-ACCOUNT_ID-us-west-2",
+        "arn:aws:iam::ACCOUNT_ID:role/cdk-hnb659fds-file-publishing-role-ACCOUNT_ID-us-west-2",
+        "arn:aws:iam::ACCOUNT_ID:role/cdk-hnb659fds-lookup-role-ACCOUNT_ID-us-west-2"
+      ]
+    },
+    {
+      "Sid": "CheckThePaperPilotStacksExist",
+      "Effect": "Allow",
+      "Action": "cloudformation:DescribeStacks",
+      "Resource": [
+        "arn:aws:cloudformation:us-west-2:ACCOUNT_ID:stack/PaperPilot/*",
+        "arn:aws:cloudformation:us-west-2:ACCOUNT_ID:stack/PaperPilotIntradayWorker/*"
+      ]
+    }
+  ]
+}

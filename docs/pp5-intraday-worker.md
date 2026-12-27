@@ -38,6 +38,53 @@ worker doesn't chase the move: no entry that day, and an alert.
 Sizing is `backtest.size_position`, applied to the marketable limit price, which is the worst-case entry: shares = min(settled cash within $500, risk-limited
 so a stop at the opening-range low loses ≤ $25 after costs). Fractional shares, floored to 6 decimal places.
 
+## Fallback pick: a paper trade on more days (Dec 25, 2026)
+
+The strict scan (relative opening volume >= 1.5x and a gap >= 0) finds nothing on most days, so the paper bot
+traded about once a week at best. For paper we want more data, so with the fallback on:
+
+- On a day the strict scan picks nothing, the worker re-ranks the same watchlist with the looser
+  `strategy.fallback_scan`: no minimum relative volume and no minimum gap. The history, price and average
+  dollar-volume filters and the ranking (highest relative opening volume) are unchanged. It takes the top
+  tradable, fractionable symbol.
+- A strict pick always wins. The strict rules themselves are unchanged.
+- Everything after the pick is the same for both: the entry still needs a completed minute that closes above
+  the opening-range high before 12:00, the same sizing ($500 budget, $25 planned loss), the stop at the range low,
+  one trade a day, the 15:55 time exit, the flat check and the kill switch.
+- Tagging: the day's `STATE` item has `pick_type` `"strict"` or `"fallback"` (and `fallback_candidates` on fallback
+  days), every `order_submitted` audit and `INTRAORDER` record carries the same `pick_type`, and email lines for
+  fallback trades start with `[FALLBACK]`. Days before this change have no `pick_type`; read them as strict.
+
+**It guarantees neither a pick nor a trade.** If no symbol is eligible (complete opening range, enough history,
+price and dollar-volume filters, tradable and fractionable at Alpaca), there is no pick and no trade that day. A
+fallback pick still trades only if its price breaks above the opening range before noon, like a strict pick.
+
+Switch (opt-in, off by default everywhere): the Lambda variable `FALLBACK_PICK` (`on` / `off`; any other value
+refuses to start). Without it the worker is strict only. The CDK stack adds `FALLBACK_PICK=on` only when deployed
+with `-c fallbackPick=on`; by default (or `-c fallbackPick=off`) it adds no variable, so a code-only deploy leaves the
+worker's configuration unchanged. Any other `fallbackPick` value refuses to synth.
+
+Turning it on is a configuration change, not a code-only deploy: the auto-deploy guard (PR 21) blocks any Lambda
+environment change, so it goes out as a separate, supervised, reviewed deploy. The PP-6 schedules also invoke a
+pinned numeric worker version, so new worker code runs only after `PaperWorkerVersion` is moved to the new version
+(which, per PP-6, returns all nine schedules to disabled until they are re-enabled).
+
+Before relying on it, compare strict-only and fallback on the same held-out IEX sessions (same $500 and $25 planned
+loss, base and doubled costs):
+
+```sh
+python -m scripts.download_minute_bars --symbols SPY,QQQ,AAPL,MSFT,NVDA,AMZN,META,GOOGL,TSLA,AMD \
+  --start 2025-01-01 --end 2026-12-24 --feed iex --adjustment split --out-dir data/minute-iex
+mkdir -p reports && python -m paperpilot.intraday data/minute-iex --fallback --test-start 2026-01-02 --json > reports/fallback-iex.json
+```
+
+The `scanner ORB` and `scanner+fallback` accounts run on identical sessions and costs; `by_pick_type` splits the
+fallback account into strict and fallback picks, trades, wins and P&L.
+
+Backtest: `python -m paperpilot.intraday <dir> --fallback` adds a `scanner+fallback` account next to the strict
+`scanner ORB` and reports strict and fallback picks, trades, wins and P&L separately (`by_pick_type` in `--json`).
+Run it on real IEX bars to see how often the fallback trades and whether its trades help or hurt before relying on it.
+
 ## Orders and failures
 
 Client IDs: `paperpilot-intra-<date>-<symbol>-entry|stop|exit|flatten`. Each is looked up before it is submitted, so
@@ -109,6 +156,7 @@ duplicate or overlapping runs can't double an order.
 cd infra && npm ci && npm test
 npx cdk deploy --app "npx ts-node --prefer-ts-exts bin/paperpilot-intraday-worker.ts" PaperPilotIntradayWorker \
   -c expectedAccount=PA... -c notifyEmail=you@example.com -c skipReservedConcurrency=true
+# strict only by default; -c fallbackPick=on adds the fallback pick (a configuration change: deploy it supervised)
 ```
 
 It reuses the daily stack's `paperpilot/alpaca-paper` secret (same paper account). The outputs `PaperWorkerName` and

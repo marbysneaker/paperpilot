@@ -1,0 +1,19 @@
+AI agent detected
+Bundling asset PaperPilot/WeeklyPaperTrade/Code/Stage...
+[33mWARNING: Running pip as the 'root' user can result in broken permissions and conflicting behaviour with the system package manager. It is recommended to use a virtual environment instead: https://pip.pypa.io/warnings/venv[0m[33m
+[0mStack PaperPilot
+Resources
+[~] AWS::Lambda::Function PaperPilot/WeeklyPaperTrade WeeklyPaperTrade22736586
+ ├─ [~] Code
+ │   └─ [~] .S3Key:
+ │       ├─ [-] 9b42d680208a840dff79381428b147f308f765f149b586f98e72526765c846c4.zip
+ │       └─ [+] 7f8c12020b0ad87ba40fba7f370c8aa278f40f46913a274ecb6a3289e6b117a3.zip
+ └─ [~] Metadata
+     └─ [~] .aws:asset:path:
+         ├─ [-] asset.9b42d680208a840dff79381428b147f308f765f149b586f98e72526765c846c4
+         └─ [+] asset.7f8c12020b0ad87ba40fba7f370c8aa278f40f46913a274ecb6a3289e6b117a3
+
+
+
+✨  Number of stacks with differences: 1
+

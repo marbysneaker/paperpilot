@@ -14,6 +14,11 @@ doubled-cost stress test, consistent dividend treatment, and a separate held-out
 test period. The backtest itself uses no credentials and makes no broker
 calls. See [docs/brd.md](docs/brd.md).
 
+Before opening or merging a pull request, read
+[CONTRIBUTING.md](CONTRIBUTING.md): the writer merges after one approval of the
+exact head commit, and anything touching money, keys or kill switches also
+needs marby's approval.
+
 ## Quick start
 
 ```bash
@@ -69,6 +74,7 @@ one-minute bars. Nothing here places orders; the deployed bot is unchanged.
 python -m paperpilot.intraday --synthetic          # demo on generated, clearly labelled SYNTHETIC bars
 python -m paperpilot.intraday data/minute          # real bars: one <SYMBOL>.csv per symbol (see below)
 python -m paperpilot.intraday --loss-limit 10 --target-r 2 --json
+python -m paperpilot.intraday data/minute --fallback   # also test the looser fallback pick (strict vs fallback reported apart)
 ```
 
 - **Rule:** the opening range is the first 15 minutes (09:30 to 09:45 New
@@ -318,6 +324,12 @@ evening run fails, the 07:15 retry tries again automatically. A manual invoke
 before the next 09:30 New York open is a real run (see step 3); reruns cannot
 duplicate an order.
 
+### Automatic deploys from GitHub
+
+`.github/workflows/deploy.yml` tests and security-scans every pull request and, once you set it up, updates the existing
+stacks after each merge to `main`, with a deploy-only role (no root keys). It never deploys the intraday
+schedules, never deletes a stack and never writes a kill switch. Setup and limits: [docs/auto-deploy.md](docs/auto-deploy.md).
+
 ### Switching an existing weekly deployment to daily
 
 ```bash
@@ -347,7 +359,7 @@ kept (delete them in the console if you want them gone).
 
 ## Live intraday paper worker (PP-5)
 
-The `paperpilot-intraday-paper` Lambda runs the intraday breakout on Alpaca **paper** when the PP-6 schedules invoke it, with a $500 budget and a $25 daily loss limit. Its kill switch starts on. See [docs/pp5-intraday-worker.md](docs/pp5-intraday-worker.md) for the event contract, the entry rule (identical to the backtest), failure handling and deploy steps. Nothing is deployed or enabled by merging it.
+The `paperpilot-intraday-paper` Lambda runs the intraday breakout on Alpaca **paper** when the PP-6 schedules invoke it, with a $500 budget and a $25 daily loss limit. Its kill switch starts on. An optional, off-by-default "fallback" pick (`-c fallbackPick=on`) takes a looser, tagged pick on days the strict scan finds nothing. See [docs/pp5-intraday-worker.md](docs/pp5-intraday-worker.md) for the event contract, the entry rule (identical to the backtest), the fallback pick, failure handling and deploy steps. Nothing is deployed or enabled by merging it.
 
 A private, read-only dashboard for the owner's phone (issue #17) lives in `paperpilot/dashboard`, `web/dashboard` and `infra/lib/dashboard-stack.ts`. It only reads the bots' tables, kill switches and alarms; see [docs/pp17-dashboard.md](docs/pp17-dashboard.md). Nothing is deployed by merging it.
 

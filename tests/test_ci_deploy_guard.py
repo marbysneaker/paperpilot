@@ -1,0 +1,821 @@
+from __future__ import annotations
+
+import importlib.util
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parent.parent
+_spec = importlib.util.spec_from_file_location("ci_deploy_guard", ROOT / "scripts" / "ci_deploy_guard.py")
+guard = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(guard)
+
+# Real `cdk diff --no-color` output (aws-cdk 2.1151.0), made with `cdk diff --template`
+# against templates synthesized from this repo, including the build output around it.
+FIXTURES = ROOT / "tests" / "fixtures" / "cdk_diff"
+
+
+def fixture(name: str) -> str:
+    return (FIXTURES / name).read_text(encoding="utf-8")
+
+
+def lambda_diff(stack: str, prop_block: str) -> str:
+    return (f"Stack {stack}\nResources\n"
+            "[~] AWS::Lambda::Function PaperPilot/WeeklyPaperTrade WeeklyPaperTrade22736586\n"
+            f"{prop_block}\n\n"
+            "✨  Number of stacks with differences: 1\n")
+
+
+# --- allowed -------------------------------------------------------------------
+
+def test_no_differences_is_safe():
+    diff = "Stack PaperPilot\nThere were no differences\n\n✨  Number of stacks with differences: 0\n"
+    assert guard.problems("PaperPilot", diff) == []
+
+
+def test_real_code_only_update_is_safe():
+    # Includes pip's coloured warning and bundling lines before the header.
+    assert guard.problems("PaperPilot", fixture("daily_code_only.txt")) == []
+
+
+def test_real_worker_new_version_is_safe():
+    # New version, old one retained (orphan), EventInvokeConfig follows the version, output changes.
+    assert guard.problems("PaperPilotIntradayWorker", fixture("worker_new_version.txt")) == []
+
+
+# --- live CDK environment-qualified headers (regression for run #13) -------------
+
+LIVE_ACCOUNT = "123456789012"
+
+
+def live_diff(stack: str = "PaperPilot", account: str = LIVE_ACCOUNT,
+              region: str = "us-west-2") -> str:
+    # Sanitized from the actual workflow output; never commit the real account ID.
+    return (
+        "Bundling asset PaperPilot/WeeklyPaperTrade/Code/Stage...\n"
+        "Hold on while we create a read-only change set to get a diff with accurate replacement information\n"
+        f"Stack {stack} (aws://{account}/{region})\n"
+        "Resources\n"
+        "[~] AWS::Lambda::Function PaperPilot/WeeklyPaperTrade WeeklyPaperTrade22736586\n"
+        " └─ [~] Code\n"
+        "     └─ [~] .S3Key:\n"
+        "         ├─ [-] old.zip\n"
+        "         └─ [+] new.zip\n\n"
+        "✨  Number of stacks with differences: 1\n"
+    )
+
+
+def test_live_qualified_code_diff_passes():
+    assert guard.problems("PaperPilot", live_diff(), LIVE_ACCOUNT) == []
+
+
+def test_live_qualified_worker_diff_passes():
+    diff = fixture("worker_new_version.txt").replace(
+        "Stack PaperPilotIntradayWorker",
+        f"Stack PaperPilotIntradayWorker (aws://{LIVE_ACCOUNT}/us-west-2)", 1)
+    assert guard.problems("PaperPilotIntradayWorker", diff, LIVE_ACCOUNT) == []
+
+
+@pytest.mark.parametrize("stack, account, region", [
+    ("PaperPilotIntradayWorker", LIVE_ACCOUNT, "us-west-2"),
+    ("PaperPilot", "999999999999", "us-west-2"),
+    ("PaperPilot", LIVE_ACCOUNT, "us-east-1"),
+    ("PaperPilot", "unknown-account", "us-west-2"),
+])
+def test_live_qualified_wrong_environment_or_stack_is_blocked(stack, account, region):
+    assert guard.problems("PaperPilot", live_diff(stack, account, region), LIVE_ACCOUNT)
+
+
+def test_live_qualified_header_requires_expected_account():
+    assert guard.problems("PaperPilot", live_diff())
+
+
+def test_live_qualified_multiple_headers_are_blocked():
+    diff = live_diff() + f"Stack PaperPilot (aws://{LIVE_ACCOUNT}/us-west-2)\nThere were no differences\n"
+    assert guard.problems("PaperPilot", diff, LIVE_ACCOUNT)
+
+
+def test_live_qualified_forbidden_property_still_blocked():
+    diff = live_diff().replace(" └─ [~] Code", " └─ [~] Environment")
+    assert any("Environment" in p for p in guard.problems("PaperPilot", diff, LIVE_ACCOUNT))
+
+
+def test_live_qualified_cli(tmp_path):
+    path = tmp_path / "diff.txt"
+    path.write_text(live_diff(), encoding="utf-8")
+    assert guard.main(["x", "PaperPilot", str(path), "--account", LIVE_ACCOUNT]) == 0
+    assert guard.main(["x", "PaperPilot", str(path), "--account", "999999999999"]) == 1
+    assert guard.main(["x", "PaperPilot", str(path)]) == 1
+    assert guard.main(["x", "PaperPilot", str(path), "--account", "bad"]) == 2
+
+
+# --- Lambda settings that redirect or loosen the bots ----------------------------
+
+def test_real_env_and_concurrency_change_is_blocked():
+    found = guard.problems("PaperPilot", fixture("daily_env_and_concurrency.txt"))
+    assert len(found) == 1
+    assert "Environment" in found[0] and "ReservedConcurrentExecutions" in found[0]
+
+
+def test_real_reserved_concurrency_removal_is_blocked():
+    found = guard.problems("PaperPilotIntradayWorker", fixture("worker_concurrency_off.txt"))
+    assert any("ReservedConcurrentExecutions" in f for f in found)
+
+
+@pytest.mark.parametrize("var, old, new", [
+    ("KILL_SWITCH_PARAM", "/paperpilot/kill-switch", "/paperpilot/other"),
+    ("SECRET_ID", "paperpilot/alpaca-paper", "paperpilot/other"),
+    ("APCA_API_BASE_URL", "https://paper-api.alpaca.markets", "https://api.alpaca.markets"),
+    ("BUDGET", "500", "5000"),
+    ("LOSS_LIMIT", "25", "250"),
+    ("EXPECTED_ACCOUNT", "PA000000000", "PA999999999"),
+])
+def test_lambda_environment_change_is_blocked(var, old, new):
+    block = (" ├─ [~] Code\n │   └─ [~] .S3Key:\n │       ├─ [-] a.zip\n │       └─ [+] b.zip\n"
+             f" └─ [~] Environment\n     └─ [~] .Variables:\n         └─ [~] .{var}:\n"
+             f"             ├─ [-] {old}\n             └─ [+] {new}")
+    found = guard.problems("PaperPilot", lambda_diff("PaperPilot", block))
+    assert len(found) == 1 and "Environment" in found[0]
+
+
+@pytest.mark.parametrize("prop", ["Role", "Timeout", "Runtime", "Handler", "Architectures"])
+def test_other_lambda_setting_is_blocked(prop):
+    block = f" └─ [~] {prop}\n     ├─ [-] x\n     └─ [+] y"
+    assert prop in guard.problems("PaperPilot", lambda_diff("PaperPilot", block))[0]
+
+
+def test_lambda_with_no_properties_is_blocked():
+    diff = ("Stack PaperPilot\nResources\n"
+            "[~] AWS::Lambda::Function PaperPilot/WeeklyPaperTrade WeeklyPaperTrade22736586\n")
+    assert guard.problems("PaperPilot", diff)
+
+
+# --- protected and unlisted resources --------------------------------------------
+
+@pytest.mark.parametrize("rtype, words", [
+    ("AWS::SSM::Parameter", "kill switch"),
+    ("AWS::SecretsManager::Secret", "Alpaca keys"),
+    ("AWS::Scheduler::Schedule", "schedule"),
+])
+@pytest.mark.parametrize("op", ["+", "~", "-"])
+def test_protected_resource_is_blocked(rtype, words, op):
+    diff = f"Stack PaperPilot\nResources\n[{op}] {rtype} PaperPilot/X XABCD\n"
+    found = guard.problems("PaperPilot", diff)
+    assert len(found) == 1 and words in found[0]
+
+
+def test_coloured_kill_switch_line_is_still_blocked():
+    diff = "Stack PaperPilot\nResources\n\x1b[33m[~]\x1b[39m AWS::SSM::Parameter PaperPilot/KillSwitch KillSwitchABCD\n"
+    assert "kill switch" in guard.problems("PaperPilot", diff)[0]
+
+
+@pytest.mark.parametrize("line", [
+    "[-] AWS::SNS::Subscription PaperPilot/Notifications/sub NotificationsSubABCD destroy",
+    "[+] AWS::IAM::Policy PaperPilot/Extra ExtraABCD",
+    "[~] AWS::IAM::Role PaperPilot/Role RoleABCD",
+    "[~] AWS::DynamoDB::Table PaperPilot/AuditTable AuditTableABCD replace",
+    "[~] AWS::CloudWatch::Alarm PaperPilot/Alarm AlarmABCD",
+])
+def test_resource_not_on_allowlist_is_blocked(line):
+    assert guard.problems("PaperPilot", f"Stack PaperPilot\nResources\n{line}\n")
+
+
+def test_event_invoke_config_retry_change_is_blocked():
+    diff = ("Stack PaperPilotIntradayWorker\nResources\n"
+            "[~] AWS::Lambda::EventInvokeConfig W/Cfg CfgABCD\n"
+            " └─ [~] MaximumRetryAttempts\n     ├─ [-] 0\n     └─ [+] 2\n")
+    assert guard.problems("PaperPilotIntradayWorker", diff)
+
+
+def test_iam_statement_section_is_blocked():
+    diff = "Stack PaperPilot\nIAM Statement Changes\n┌───┬───┐\n│ + │ x │\n└───┴───┘\n"
+    assert "IAM Statement Changes" in guard.problems("PaperPilot", diff)[0]
+
+
+def test_parameters_section_is_blocked():
+    diff = "Stack PaperPilot\nParameters\n[+] Parameter Foo Foo: {\"Type\":\"String\"}\n"
+    assert guard.problems("PaperPilot", diff)
+
+
+# --- unreadable or mismatched output fails closed ---------------------------------
+
+@pytest.mark.parametrize("text", ["", "   \n\n", "random text\n", "Error: something broke\n"])
+def test_empty_or_unrecognised_output_is_blocked(text):
+    assert guard.problems("PaperPilot", text)
+
+
+def test_header_without_result_is_blocked():
+    assert guard.problems("PaperPilot", "Stack PaperPilot\n")
+
+
+def test_unrecognised_line_after_header_is_blocked():
+    diff = "Stack PaperPilot\nThere were no differences\nSomething unexpected\n"
+    assert guard.problems("PaperPilot", diff)
+
+
+def test_other_stack_is_blocked():
+    diff = "Stack PaperPilotIntradayWorker\nThere were no differences\n"
+    assert guard.problems("PaperPilot", diff)
+
+
+def test_two_stacks_are_blocked():
+    diff = "Stack PaperPilot\nThere were no differences\nStack PaperPilotX\nThere were no differences\n"
+    assert guard.problems("PaperPilot", diff)
+
+
+def test_missing_stack_is_blocked():
+    assert guard.problems("PaperPilot", "Stack PaperPilot does not exist\n")
+
+
+def test_main_exit_codes(tmp_path):
+    ok = tmp_path / "ok.txt"
+    ok.write_text("Stack PaperPilot\nThere were no differences\n", encoding="utf-8")
+    bad = tmp_path / "bad.txt"
+    bad.write_text("Stack PaperPilot\nResources\n[~] AWS::SSM::Parameter K KABCD\n", encoding="utf-8")
+    empty = tmp_path / "empty.txt"
+    empty.write_text("", encoding="utf-8")
+    assert guard.main(["x", "PaperPilot", str(ok)]) == 0
+    assert guard.main(["x", "PaperPilot", str(bad)]) == 1
+    assert guard.main(["x", "PaperPilot", str(empty)]) == 1
+    assert guard.main(["x", "PaperPilot", str(tmp_path / "missing.txt")]) == 1
+
+
+# --- worker version pairing (Dot's and Grok Bot's Dec 26 review) -------------------
+
+OLD = "WorkerCurrentVersion8AEC97EC59f29284f665ddad9e2a4d355dbcac50"
+NEW = "WorkerCurrentVersion8AEC97EC893677ca153ca0a1c692ca310f0ee171"
+W = "PaperPilotIntradayWorker"
+
+
+def worker_fixture(**swap: str) -> str:
+    text = fixture("worker_new_version.txt")
+    for old, new in swap.items():
+        text = text.replace(old.replace("__", " "), new)
+    return text
+
+
+def test_deleted_worker_version_is_blocked():
+    text = worker_fixture(**{f"{OLD}__orphan": f"{OLD} destroy"})
+    assert any("deletes a worker version" in f for f in guard.problems(W, text))
+
+
+def test_removed_version_without_new_one_is_blocked():
+    lines = [line for line in fixture("worker_new_version.txt").splitlines()
+             if not line.startswith("[+] AWS::Lambda::Version")]
+    found = guard.problems(W, "\n".join(lines))
+    assert any("one new version and one kept old version" in f for f in found)
+
+
+def test_new_version_without_removed_one_is_blocked():
+    lines = [line for line in fixture("worker_new_version.txt").splitlines()
+             if not line.startswith("[-] AWS::Lambda::Version")]
+    assert guard.problems(W, "\n".join(lines))
+
+
+def test_two_new_versions_are_blocked():
+    text = fixture("worker_new_version.txt").replace(
+        f"[+] AWS::Lambda::Version {W}/Worker/CurrentVersion {NEW}",
+        f"[+] AWS::Lambda::Version {W}/Worker/CurrentVersion {NEW}\n"
+        f"[+] AWS::Lambda::Version {W}/Worker/CurrentVersion WorkerCurrentVersion8AEC97EC{'a' * 32}")
+    assert guard.problems(W, text)
+
+
+def test_version_of_another_function_is_blocked():
+    text = worker_fixture(**{f"{W}/Worker/CurrentVersion__{NEW}": f"{W}/Other/CurrentVersion OtherCurrentVersionABC"})
+    assert any("isn't the worker's current version" in f for f in guard.problems(W, text))
+
+
+def test_version_on_daily_stack_is_blocked():
+    diff = ("Stack PaperPilot\nResources\n"
+            "[+] AWS::Lambda::Version PaperPilot/WeeklyPaperTrade/CurrentVersion WeeklyPaperTradeCurrentVersionABC\n")
+    assert any("never makes" in f for f in guard.problems("PaperPilot", diff))
+
+
+def test_qualifier_change_without_new_version_is_blocked():
+    lines = [line for line in fixture("worker_new_version.txt").splitlines()
+             if not line.startswith(("[+] AWS::Lambda::Version", "[-] AWS::Lambda::Version"))]
+    found = guard.problems(W, "\n".join(lines))
+    assert any("without a new worker version" in f for f in found)
+
+
+def test_qualifier_change_on_daily_stack_is_blocked():
+    diff = ("Stack PaperPilot\nResources\n"
+            "[~] AWS::Lambda::EventInvokeConfig PaperPilot/Cfg CfgABCD replace\n"
+            " └─ [~] Qualifier (requires replacement)\n")
+    assert guard.problems("PaperPilot", diff)
+
+
+def test_qualifier_pointing_elsewhere_is_blocked():
+    text = fixture("worker_new_version.txt").replace(
+        f'[+]   "{NEW}",', '[+]   "WorkerCurrentVersion8AEC97ECffffffffffffffffffffffffffffffff",')
+    assert any("don't move to the new version" in f for f in guard.problems(W, text))
+
+
+def test_version_output_pointing_elsewhere_is_blocked():
+    text = fixture("worker_new_version.txt").replace(
+        f'to {{"Value":{{"Fn::GetAtt":["{NEW}"', '"Value":{"Fn::GetAtt":["SomethingElse"')
+    assert guard.problems(W, text)
+
+
+def test_other_output_change_is_blocked():
+    diff = "Stack PaperPilot\nOutputs\n[~] Output KillSwitchParameter KillSwitchParameter: a to b\n"
+    assert any("output that isn't on the allowlist" in f for f in guard.problems("PaperPilot", diff))
+
+
+@pytest.mark.parametrize("section", ["Resources", "Outputs"])
+def test_empty_section_is_blocked(section):
+    assert any("looks cut off" in f for f in guard.problems("PaperPilot", f"Stack PaperPilot\n{section}\n"))
+
+
+def test_other_function_on_stack_is_blocked():
+    block = " └─ [~] Code\n     └─ [~] .S3Key:"
+    diff = ("Stack PaperPilot\nResources\n"
+            "[~] AWS::Lambda::Function PaperPilot/Helper Helper1234\n" + block + "\n")
+    assert any("isn't on the allowlist" in f for f in guard.problems("PaperPilot", diff))
+
+
+def test_unknown_stack_is_blocked():
+    assert guard.problems("PaperPilotIntradaySchedules", "Stack PaperPilotIntradaySchedules\nThere were no differences\n")
+
+
+# --- change sets: what the workflow actually executes --------------------------------
+# Hand-written to the shape `aws cloudformation describe-change-set` documents.
+
+ACCT = "123456789012"
+UUID = "0f1e2d3c-4b5a-6978-8a9b-0c1d2e3f4a5b"
+
+
+def change_set(stack: str, changes: list, account: str = ACCT, name: str = "paperpilot-ci-1-1") -> dict:
+    return {"StackName": stack, "Status": "CREATE_COMPLETE", "ExecutionStatus": "AVAILABLE",
+            "ChangeSetId": f"arn:aws:cloudformation:us-west-2:{account}:changeSet/{name}/{UUID}",
+            "StackId": f"arn:aws:cloudformation:us-west-2:{account}:stack/{stack}/{UUID}",
+            "Changes": [{"Type": "Resource", "ResourceChange": c} for c in changes]}
+
+
+def code_change(logical: str, extra_names=()) -> dict:
+    details = [{"Target": {"Attribute": "Properties", "Name": "Code", "RequiresRecreation": "Never"},
+                "Evaluation": "Static", "ChangeSource": "DirectModification"}]
+    details += [{"Target": {"Attribute": "Properties", "Name": n, "RequiresRecreation": "Never"},
+                 "Evaluation": "Static", "ChangeSource": "DirectModification"} for n in extra_names]
+    return {"Action": "Modify", "LogicalResourceId": logical, "ResourceType": "AWS::Lambda::Function",
+            "Replacement": "False", "Scope": ["Properties", "Metadata"], "Details": details}
+
+
+def version(action: str, logical: str, policy: str | None = None) -> dict:
+    c = {"Action": action, "LogicalResourceId": logical, "ResourceType": "AWS::Lambda::Version",
+         "Scope": [], "Details": []}
+    if policy:
+        c["PolicyAction"] = policy
+    return c
+
+
+def qualifier_change(cause: str = NEW) -> dict:
+    return {"Action": "Modify", "LogicalResourceId": "WorkerCurrentVersionEventInvokeConfig213850B8",
+            "ResourceType": "AWS::Lambda::EventInvokeConfig", "Replacement": "True", "Scope": ["Properties"],
+            "Details": [{"Target": {"Attribute": "Properties", "Name": "Qualifier", "RequiresRecreation": "Always"},
+                         "Evaluation": "Dynamic", "ChangeSource": "ResourceAttribute",
+                         "CausingEntity": f"{cause}.Version"}]}
+
+
+def worker_release(**over) -> list:
+    return [over.get("code", code_change("Worker11F36D0F")),
+            over.get("new", version("Add", NEW)),
+            over.get("old", version("Remove", OLD, "Retain")),
+            over.get("cfg", qualifier_change())]
+
+
+def worker_template(version_id: str = NEW, version_fn: str = "Worker11F36D0F",
+                    cfg_fn: str = "Worker11F36D0F", qualifier_of: str | None = None, extra_versions=()) -> dict:
+    res = {
+        "Worker11F36D0F": {"Type": "AWS::Lambda::Function", "Properties": {}},
+        version_id: {"Type": "AWS::Lambda::Version", "Properties": {"FunctionName": {"Ref": version_fn}}},
+        "WorkerCurrentVersionEventInvokeConfig213850B8": {
+            "Type": "AWS::Lambda::EventInvokeConfig",
+            "Properties": {"FunctionName": {"Ref": cfg_fn},
+                           "Qualifier": {"Fn::GetAtt": [qualifier_of or version_id, "Version"]}}},
+    }
+    for v in extra_versions:
+        res[v] = {"Type": "AWS::Lambda::Version", "Properties": {"FunctionName": {"Ref": "Worker11F36D0F"}}}
+    return {"Resources": res}
+
+
+DAILY_TEMPLATE = {"Resources": {"WeeklyPaperTrade22736586": {"Type": "AWS::Lambda::Function", "Properties": {}}}}
+
+
+def check(stack, changes, template, **kw):
+    return guard.change_set_problems(stack, change_set(stack, changes, **kw), template, ACCT)
+
+
+def test_change_set_code_update_is_safe():
+    assert check("PaperPilot", [code_change("WeeklyPaperTrade22736586")], DAILY_TEMPLATE) == []
+
+
+def test_change_set_worker_release_is_safe():
+    assert check(W, worker_release(), worker_template()) == []
+
+
+@pytest.mark.parametrize("extra", ["Environment", "ReservedConcurrentExecutions", "Role"])
+def test_change_set_lambda_setting_is_blocked(extra):
+    found = check("PaperPilot", [code_change("WeeklyPaperTrade22736586", [extra])], DAILY_TEMPLATE)
+    assert extra in found[0]
+
+
+def test_change_set_deleted_version_is_blocked():
+    found = check(W, worker_release(old=version("Remove", OLD, "Delete")), worker_template())
+    assert any("deletes a worker version" in f for f in found)
+
+
+def test_change_set_unpaired_version_is_blocked():
+    assert check(W, [code_change("Worker11F36D0F"), version("Remove", OLD, "Retain"), qualifier_change()],
+                 worker_template())
+
+
+def test_change_set_wrong_qualifier_is_blocked():
+    found = check(W, worker_release(cfg=qualifier_change(cause="WorkerCurrentVersion8AEC97EC" + "f" * 32)),
+                  worker_template())
+    assert any("don't move to the new version" in f for f in found)
+
+
+def test_change_set_qualifier_without_version_is_blocked():
+    found = check(W, [code_change("Worker11F36D0F"), qualifier_change()], worker_template())
+    assert any("without a new worker version" in f for f in found)
+
+
+def test_change_set_version_on_daily_stack_is_blocked():
+    assert check("PaperPilot", [version("Add", "WeeklyPaperTradeCurrentVersionABC")], DAILY_TEMPLATE)
+
+
+@pytest.mark.parametrize("rtype", ["AWS::SSM::Parameter", "AWS::SecretsManager::Secret", "AWS::Scheduler::Schedule",
+                                   "AWS::IAM::Policy", "AWS::DynamoDB::Table"])
+def test_change_set_other_resource_is_blocked(rtype):
+    assert check("PaperPilot", [{"Action": "Modify", "LogicalResourceId": "X", "ResourceType": rtype,
+                                 "Replacement": "False", "Scope": ["Properties"], "Details": []}], DAILY_TEMPLATE)
+
+
+def test_change_set_replaced_lambda_is_blocked():
+    c = code_change("WeeklyPaperTrade22736586")
+    c["Replacement"] = "Conditional"
+    assert check("PaperPilot", [c], DAILY_TEMPLATE)
+
+
+# --- change set identity: run by ID, in this account and region (Dec 26 re-review) ---
+
+def test_change_set_in_other_account_is_blocked():
+    found = check("PaperPilot", [code_change("WeeklyPaperTrade22736586")], DAILY_TEMPLATE, account="999999999999")
+    assert any("this account and region" in f for f in found)
+
+
+@pytest.mark.parametrize("field, value", [
+    ("ChangeSetId", "paperpilot-ci-1-1"),
+    ("ChangeSetId", f"arn:aws:cloudformation:us-east-1:{ACCT}:changeSet/paperpilot-ci-1-1/{UUID}"),
+    ("StackId", f"arn:aws:cloudformation:us-west-2:{ACCT}:stack/PaperPilotIntradayWorker/{UUID}"),
+    ("StackId", None),
+])
+def test_change_set_id_or_stack_id_mismatch_is_blocked(field, value):
+    cs = change_set("PaperPilot", [code_change("WeeklyPaperTrade22736586")])
+    cs[field] = value
+    assert guard.change_set_problems("PaperPilot", cs, DAILY_TEMPLATE, ACCT)
+
+
+# --- the change set's template: the new version belongs to the worker ---------------
+
+@pytest.mark.parametrize("tpl, words", [
+    (worker_template(version_fn="SomeOtherFunction"), "isn't a version of the worker"),
+    (worker_template(cfg_fn="SomeOtherFunction"), "aren't on the worker function"),
+    (worker_template(qualifier_of=OLD), "don't point at the current worker version"),
+    (worker_template(version_id="WorkerCurrentVersion8AEC97EC" + "a" * 32), "isn't the one the change set adds"),
+    (worker_template(extra_versions=[OLD]), "exactly one worker version"),
+    ({"Resources": "x"}, "can't be read"),
+    (None, None),
+])
+def test_template_mismatch_is_blocked(tpl, words):
+    if tpl is None:
+        found = guard.change_set_problems(W, change_set(W, worker_release()), "not a template", ACCT)
+        assert found
+        return
+    found = check(W, worker_release(), tpl)
+    assert any(words in f for f in found), found
+
+
+def test_daily_template_with_a_version_is_blocked():
+    tpl = {"Resources": {"V": {"Type": "AWS::Lambda::Version", "Properties": {}}}}
+    assert check("PaperPilot", [code_change("WeeklyPaperTrade22736586")], tpl)
+
+
+@pytest.mark.parametrize("bad", [
+    None, [], {}, {"StackName": "PaperPilot"},
+    {"StackName": "Other", "Status": "CREATE_COMPLETE", "ExecutionStatus": "AVAILABLE", "Changes": []},
+])
+def test_change_set_malformed_is_blocked(bad):
+    assert guard.change_set_problems("PaperPilot", bad, DAILY_TEMPLATE, ACCT)
+
+
+@pytest.mark.parametrize("over", [
+    {"Status": "FAILED", "ExecutionStatus": "UNAVAILABLE"},
+    {"Changes": []},
+    {"NextToken": "more"},
+    {"IncludeNestedStacks": "true"},
+])
+def test_change_set_state_is_checked(over):
+    cs = change_set("PaperPilot", [code_change("WeeklyPaperTrade22736586")])
+    cs.update(over)
+    assert guard.change_set_problems("PaperPilot", cs, DAILY_TEMPLATE, ACCT)
+
+
+# --- live CDK prepare-change-set metadata (regression for run #16) -------------
+
+def test_cdk_include_nested_true_flat_daily_change_set_is_safe():
+    cs = change_set("PaperPilot", [code_change("WeeklyPaperTrade22736586")])
+    cs["IncludeNestedStacks"] = True
+    cs["RootChangeSetId"] = cs["ChangeSetId"]
+    assert guard.change_set_problems("PaperPilot", cs, DAILY_TEMPLATE, ACCT) == []
+
+
+def test_cdk_include_nested_true_flat_worker_change_set_is_safe():
+    cs = change_set(W, worker_release())
+    cs["IncludeNestedStacks"] = True
+    assert guard.change_set_problems(W, cs, worker_template(), ACCT) == []
+
+
+@pytest.mark.parametrize("field", ["ParentChangeSetId", "RootChangeSetId"])
+def test_cdk_nested_parent_or_foreign_root_is_blocked(field):
+    cs = change_set("PaperPilot", [code_change("WeeklyPaperTrade22736586")])
+    cs["IncludeNestedStacks"] = True
+    cs[field] = f"arn:aws:cloudformation:us-west-2:{ACCT}:changeSet/foreign/{UUID}"
+    assert guard.change_set_problems("PaperPilot", cs, DAILY_TEMPLATE, ACCT)
+
+
+def test_cdk_nested_child_change_set_link_is_blocked():
+    c = code_change("WeeklyPaperTrade22736586")
+    c["ChangeSetId"] = f"arn:aws:cloudformation:us-west-2:{ACCT}:changeSet/child/{UUID}"
+    cs = change_set("PaperPilot", [c])
+    cs["IncludeNestedStacks"] = True
+    assert guard.change_set_problems("PaperPilot", cs, DAILY_TEMPLATE, ACCT)
+
+
+@pytest.mark.parametrize("include_nested", [False, True])
+def test_cdk_nested_resource_in_template_is_blocked_even_if_unchanged(include_nested):
+    cs = change_set("PaperPilot", [code_change("WeeklyPaperTrade22736586")])
+    cs["IncludeNestedStacks"] = include_nested
+    tpl = {"Resources": {**DAILY_TEMPLATE["Resources"],
+                         "Nested": {"Type": "AWS::CloudFormation::Stack", "Properties": {}}}}
+    assert any("nested stacks" in p for p in guard.change_set_problems("PaperPilot", cs, tpl, ACCT))
+
+
+def test_cdk_nested_resource_change_is_blocked_even_if_removed_from_template():
+    c = {"Action": "Remove", "ResourceType": "AWS::CloudFormation::Stack",
+         "LogicalResourceId": "Nested", "PolicyAction": "Delete"}
+    cs = change_set("PaperPilot", [code_change("WeeklyPaperTrade22736586"), c])
+    cs["IncludeNestedStacks"] = True
+    assert guard.change_set_problems("PaperPilot", cs, DAILY_TEMPLATE, ACCT)
+
+
+@pytest.mark.parametrize("tpl", [None, {"Resources": "bad"}, {"Resources": {"Bad": {}}},
+                                  {"Transform": "AWS::Serverless-2016-10-31", "Resources": {}}])
+def test_cdk_include_nested_true_requires_inspectable_flat_template(tpl):
+    cs = change_set("PaperPilot", [code_change("WeeklyPaperTrade22736586")])
+    cs["IncludeNestedStacks"] = True
+    assert guard.change_set_problems("PaperPilot", cs, tpl, ACCT)
+
+
+def test_cdk_get_template_body_json_string_at_cli(tmp_path):
+    import json
+    cs = change_set(W, worker_release())
+    cs["IncludeNestedStacks"] = True
+    cs_path = tmp_path / "cs.json"
+    cs_path.write_text(json.dumps(cs), encoding="utf-8")
+    tpl_path = tmp_path / "tpl.json"
+    args = ["x", "--change-set", W, str(cs_path), str(tpl_path), "--account", ACCT]
+    tpl_path.write_text(json.dumps(json.dumps(worker_template())), encoding="utf-8")
+    assert guard.main(args) == 0
+    tpl_path.write_text(json.dumps("not a JSON template"), encoding="utf-8")
+    assert guard.main(args) == 1
+    tpl_path.write_text(json.dumps(json.dumps(json.dumps(worker_template()))), encoding="utf-8")
+    assert guard.main(args) == 1
+
+
+def test_main_change_set_mode(tmp_path):
+    import json
+    cs = tmp_path / "cs.json"
+    cs.write_text(json.dumps(change_set(W, worker_release())), encoding="utf-8")
+    tpl = tmp_path / "tpl.json"
+    tpl.write_text(json.dumps(worker_template()), encoding="utf-8")
+    bad = tmp_path / "bad.json"
+    bad.write_text("not json", encoding="utf-8")
+    assert guard.main(["x", "--change-set", W, str(cs), str(tpl), "--account", ACCT]) == 0
+    assert guard.main(["x", "--change-set", W, str(cs), str(tpl), "--account", "999999999999"]) == 1
+    assert guard.main(["x", "--change-set", W, str(bad), str(tpl), "--account", ACCT]) == 1
+    assert guard.main(["x", "--change-set", W, str(cs), str(tpl)]) == 2
+
+# --- dependency-only modification reports (run #18) --------------------------
+
+def daily_dependency_fixture():
+    import copy
+    fn = "WeeklyPaperTrade22736586"
+    arn = {"Fn::GetAtt": [fn, "Arn"]}
+    old = {"Resources": {
+        fn: {"Type": "AWS::Lambda::Function", "Properties": {"Code": {"S3Key": "old"}, "Runtime": "python3.13"}},
+        "CDKMetadata": {"Type": "AWS::CDK::Metadata", "Properties": {"Analytics": "old"}},
+    }}
+    changes = [code_change(fn)]
+    for logical, (rtype, prop) in guard.DAILY_DEPENDENTS.items():
+        value = {"Arn": arn} if prop == "Target" else {"Statement": [{"Resource": [arn], "Action": "lambda:InvokeFunction"}]}
+        props = {prop: value}
+        if rtype == "AWS::Scheduler::Schedule":
+            props.update(State="ENABLED", ScheduleExpression="cron(15 17 ? * MON-FRI *)")
+        old["Resources"][logical] = {"Type": rtype, "Properties": props}
+        changes.append({"Action": "Modify", "ResourceType": rtype, "LogicalResourceId": logical,
+                        "Replacement": "False", "Scope": ["Properties"],
+                        "Details": [{"ChangeSource": "ResourceAttribute", "Evaluation": "Dynamic",
+                                     "CausingEntity": fn + ".Arn",
+                                     "Target": {"Attribute": "Properties", "Name": prop,
+                                                "RequiresRecreation": "Never"}}]})
+    changes.append({"Action": "Modify", "LogicalResourceId": "CDKMetadata",
+                    "ResourceType": "AWS::CDK::Metadata", "Replacement": "False",
+                    "Scope": ["Properties"],
+                    "Details": [{"ChangeSource": "DirectModification", "Evaluation": "Static",
+                                 "Target": {"Attribute": "Properties", "Name": "Analytics",
+                                            "RequiresRecreation": "Never"}}]})
+    new = copy.deepcopy(old)
+    new["Resources"][fn]["Properties"]["Code"]["S3Key"] = "new"
+    new["Resources"]["CDKMetadata"]["Properties"]["Analytics"] = "new"
+    cs = change_set("PaperPilot", changes)
+    cs["Parameters"] = [{"ParameterKey": "BootstrapVersion", "ParameterValue": "bootstrap", "ResolvedValue": "30"}]
+    previous = {"StackId": cs["StackId"], "Parameters": copy.deepcopy(cs["Parameters"])}
+    return cs, old, new, previous
+
+
+def dependency_check(cs, old, new, previous):
+    return guard.change_set_problems("PaperPilot", cs, new, ACCT, old, previous)
+
+
+def test_daily_dependency_only_arn_and_cdk_metadata_are_safe():
+    assert dependency_check(*daily_dependency_fixture()) == []
+
+
+@pytest.mark.parametrize("field,value", [
+    ("ChangeSource", "DirectModification"),
+    ("Evaluation", "Static"),
+    ("CausingEntity", "OtherLambda.Arn"),
+    ("CausingEntity", "WeeklyPaperTrade22736586.Version"),
+])
+def test_daily_dependency_unknown_cause_is_blocked(field, value):
+    cs, old, new, previous = daily_dependency_fixture()
+    cs["Changes"][1]["ResourceChange"]["Details"][0][field] = value
+    assert dependency_check(cs, old, new, previous)
+
+
+@pytest.mark.parametrize("field,value", [
+    ("Name", "State"),
+    ("RequiresRecreation", "Always"),
+    ("Attribute", "Metadata"),
+])
+def test_daily_dependency_unknown_target_is_blocked(field, value):
+    cs, old, new, previous = daily_dependency_fixture()
+    cs["Changes"][1]["ResourceChange"]["Details"][0]["Target"][field] = value
+    assert dependency_check(cs, old, new, previous)
+
+
+def test_daily_dependency_actual_changed_value_blocked():
+    cs, old, new, previous = daily_dependency_fixture()
+    target = cs["Changes"][1]["ResourceChange"]["Details"][0]["Target"]
+    target.update(BeforeValue="old", AfterValue="new")
+    assert dependency_check(cs, old, new, previous)
+
+
+@pytest.mark.parametrize("logical,property,value", [
+    ("AfterCloseSchedule", "State", "DISABLED"),
+    ("PreOpenCheckSchedule", "ScheduleExpression", "rate(1 minute)"),
+    ("PreOpenRetrySchedule", "Target", {"Arn": "some-other-function"}),
+    ("SchedulerRoleDefaultPolicy66F774B8", "PolicyDocument", {"Statement": [{"Action": "*"}]}),
+    ("WeeklyPaperTrade22736586", "Environment", {"Variables": {"BUDGET": "100000"}}),
+])
+def test_daily_dependency_actual_template_change_is_blocked(logical, property, value):
+    cs, old, new, previous = daily_dependency_fixture()
+    new["Resources"][logical]["Properties"][property] = value
+    assert dependency_check(cs, old, new, previous)
+
+
+def test_daily_dependency_parameter_change_is_blocked():
+    cs, old, new, previous = daily_dependency_fixture()
+    cs["Parameters"][0]["ResolvedValue"] = "31"
+    assert dependency_check(cs, old, new, previous)
+
+
+def test_daily_dependency_missing_prior_template_or_stack_is_blocked():
+    cs, old, new, previous = daily_dependency_fixture()
+    assert dependency_check(cs, None, new, previous)
+    assert dependency_check(cs, old, new, None)
+
+
+def test_daily_dependency_lambda_replacement_is_blocked():
+    cs, old, new, previous = daily_dependency_fixture()
+    cs["Changes"][0]["ResourceChange"]["Replacement"] = "True"
+    assert dependency_check(cs, old, new, previous)
+
+
+def test_daily_dependency_scheduler_replacement_is_blocked():
+    cs, old, new, previous = daily_dependency_fixture()
+    cs["Changes"][1]["ResourceChange"]["Replacement"] = "Conditional"
+    assert dependency_check(cs, old, new, previous)
+
+
+def test_cdk_metadata_other_property_change_is_blocked():
+    cs, old, new, previous = daily_dependency_fixture()
+    new["Resources"]["CDKMetadata"]["Properties"]["Unexpected"] = True
+    assert dependency_check(cs, old, new, previous)
+
+
+def test_dependency_diagnostic_does_not_print_property_values(capsys):
+    cs, old, new, previous = daily_dependency_fixture()
+    cs["Changes"][1]["ResourceChange"]["Details"][0]["Target"]["BeforeValue"] = "DO_NOT_LOG_VALUE"
+    cs["Parameters"][0]["ParameterValue"] = "DO_NOT_LOG_PARAM"
+    guard._safe_change_details(cs)
+    output = capsys.readouterr().out
+    assert "ResourceAttribute" in output and "AfterCloseSchedule" in output
+    assert "DO_NOT_LOG" not in output
+
+
+def test_cli_checks_previous_template_and_stack(tmp_path):
+    import json
+    cs, old, new, previous = daily_dependency_fixture()
+    paths = [tmp_path / f"{i}.json" for i in range(4)]
+    for p, obj in zip(paths, [cs, new, old, previous]):
+        p.write_text(json.dumps(obj), encoding="utf-8")
+    args = ["x", "--change-set", "PaperPilot", str(paths[0]), str(paths[1]), "--account", ACCT,
+            "--previous", str(paths[2]), str(paths[3])]
+    assert guard.main(args) == 0
+    assert guard.main(args[:-2]) == 2
+    assert guard.main(args[:-3]) == 1
+
+
+# --- AWS's observed CDKMetadata conditional replacement (run #20) ------------
+
+def _conditional_analytics_change(cs):
+    rc = next(i["ResourceChange"] for i in cs["Changes"]
+              if i["ResourceChange"]["LogicalResourceId"] == "CDKMetadata")
+    rc["Replacement"] = "Conditional"
+    rc["Details"][0]["Target"]["RequiresRecreation"] = "Conditionally"
+    return rc
+
+
+def test_run20_daily_analytics_conditional_replacement_is_safe():
+    cs, old, new, previous = daily_dependency_fixture()
+    _conditional_analytics_change(cs)
+    # Run #20 contained just Lambda code and the telemetry resource.
+    cs["Changes"] = [i for i in cs["Changes"] if i["ResourceChange"]["LogicalResourceId"]
+                     in ("CDKMetadata", "WeeklyPaperTrade22736586")]
+    assert dependency_check(cs, old, new, previous) == []
+
+
+def test_worker_analytics_conditional_replacement_is_safe():
+    cs, old, new, previous = daily_dependency_fixture()
+    meta = _conditional_analytics_change(cs)
+    old_worker = worker_template(version_id=OLD)
+    new_worker = worker_template()
+    old_worker["Resources"]["CDKMetadata"] = old["Resources"]["CDKMetadata"]
+    new_worker["Resources"]["CDKMetadata"] = new["Resources"]["CDKMetadata"]
+    worker_cs = change_set(W, worker_release() + [meta])
+    worker_cs["Parameters"] = cs["Parameters"]
+    previous["StackId"] = worker_cs["StackId"]
+    assert guard.change_set_problems(W, worker_cs, new_worker, ACCT, old_worker, previous) == []
+
+
+@pytest.mark.parametrize("replacement,recreation", [
+    ("True", "Always"), ("Conditional", "Never"), ("False", "Conditionally"),
+    ("Conditional", "Always"), (None, "Conditionally"),
+])
+def test_analytics_unrecognised_replacement_pairs_remain_blocked(replacement, recreation):
+    cs, old, new, previous = daily_dependency_fixture()
+    rc = _conditional_analytics_change(cs)
+    rc["Replacement"] = replacement
+    rc["Details"][0]["Target"]["RequiresRecreation"] = recreation
+    assert dependency_check(cs, old, new, previous)
+
+
+def test_analytics_conditional_replacement_on_other_resource_blocked():
+    cs, old, new, previous = daily_dependency_fixture()
+    rc = _conditional_analytics_change(cs)
+    rc["LogicalResourceId"] = "OtherMetadata"
+    assert dependency_check(cs, old, new, previous)
+
+
+def test_analytics_conditional_replacement_with_non_analytics_property_blocked():
+    cs, old, new, previous = daily_dependency_fixture()
+    rc = _conditional_analytics_change(cs)
+    rc["Details"][0]["Target"]["Name"] = "Unexpected"
+    assert dependency_check(cs, old, new, previous)
+
+
+def test_analytics_conditional_replacement_not_allowed_if_template_changed_elsewhere_in_resource():
+    cs, old, new, previous = daily_dependency_fixture()
+    _conditional_analytics_change(cs)
+    new["Resources"]["CDKMetadata"]["Condition"] = "Unexpected"
+    assert dependency_check(cs, old, new, previous)
+
+
+def test_analytics_conditional_replacement_does_not_allow_lambda_replacement():
+    cs, old, new, previous = daily_dependency_fixture()
+    _conditional_analytics_change(cs)
+    cs["Changes"][0]["ResourceChange"]["Replacement"] = "Conditional"
+    assert dependency_check(cs, old, new, previous)

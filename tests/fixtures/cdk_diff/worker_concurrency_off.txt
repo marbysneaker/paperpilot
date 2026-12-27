@@ -1,0 +1,39 @@
+AI agent detected
+Bundling asset PaperPilotIntradayWorker/Worker/Code/Stage...
+[33mWARNING: Running pip as the 'root' user can result in broken permissions and conflicting behaviour with the system package manager. It is recommended to use a virtual environment instead: https://pip.pypa.io/warnings/venv[0m[33m
+[0mlib/intraday-worker-stack.ts:102:35
+WARNING Reserved concurrency is OFF; the DynamoDB session lock serialises overlapping minutes. (Construct Annotations)
+   PaperPilotIntradayWorker/Worker
+   Acknowledge with 'Annotation::paperpilot:no-reserved-concurrency'
+Stack PaperPilotIntradayWorker
+Resources
+[-] AWS::Lambda::Version PaperPilotIntradayWorker/Worker/CurrentVersion WorkerCurrentVersion8AEC97EC59f29284f665ddad9e2a4d355dbcac50 orphan
+[+] AWS::Lambda::Version PaperPilotIntradayWorker/Worker/CurrentVersion WorkerCurrentVersion8AEC97EC4630902457b98088f8aa280145c4d63e
+[~] AWS::Lambda::Function PaperPilotIntradayWorker/Worker Worker11F36D0F
+ ├─ [~] Code
+ │   └─ [~] .S3Key:
+ │       ├─ [-] 7b0cd4893c744fac97362b63cad06cf9d41fe5cc7c9cd97f91401278bd9ff484.zip
+ │       └─ [+] 0f1883586b8c4284cd9c3fb5525132655cfe04c6a8446e52c2e0a4431bb89d55.zip
+ ├─ [-] ReservedConcurrentExecutions
+ │   └─ 1
+ └─ [~] Metadata
+     └─ [~] .aws:asset:path:
+         ├─ [-] asset.7b0cd4893c744fac97362b63cad06cf9d41fe5cc7c9cd97f91401278bd9ff484
+         └─ [+] asset.0f1883586b8c4284cd9c3fb5525132655cfe04c6a8446e52c2e0a4431bb89d55
+[~] AWS::Lambda::EventInvokeConfig PaperPilotIntradayWorker/Worker/CurrentVersion/EventInvokeConfig WorkerCurrentVersionEventInvokeConfig213850B8 replace
+ └─ [~] Qualifier (requires replacement)
+     └─ [~] .Fn::GetAtt:
+         └─ @@ -1,4 +1,4 @@
+            [ ] [
+            [-]   "WorkerCurrentVersion8AEC97EC59f29284f665ddad9e2a4d355dbcac50",
+            [+]   "WorkerCurrentVersion8AEC97EC4630902457b98088f8aa280145c4d63e",
+            [ ]   "Version"
+            [ ] ]
+
+Outputs
+[~] Output PaperWorkerVersion PaperWorkerVersion: {"Value":{"Fn::GetAtt":["WorkerCurrentVersion8AEC97EC59f29284f665ddad9e2a4d355dbcac50","Version"]}} to {"Value":{"Fn::GetAtt":["WorkerCurrentVersion8AEC97EC4630902457b98088f8aa280145c4d63e","Version"]}}
+
+
+
+✨  Number of stacks with differences: 1
+
