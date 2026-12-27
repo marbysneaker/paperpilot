@@ -55,8 +55,9 @@ traded about once a week at best. For paper we want more data, so with the fallb
   days), every `order_submitted` audit and `INTRAORDER` record carries the same `pick_type`, and email lines for
   fallback trades start with `[FALLBACK]`. Days before this change have no `pick_type`; read them as strict.
 
-**It does not guarantee a trade every day.** It guarantees a pick on every day with complete data. A fallback pick
-still trades only if its price breaks above the opening range before noon, like a strict pick.
+**It guarantees neither a pick nor a trade.** If no symbol is eligible (complete opening range, enough history,
+price and dollar-volume filters, tradable and fractionable at Alpaca), there is no pick and no trade that day. A
+fallback pick still trades only if its price breaks above the opening range before noon, like a strict pick.
 
 Switch (opt-in, off by default everywhere): the Lambda variable `FALLBACK_PICK` (`on` / `off`; any other value
 refuses to start). Without it the worker is strict only. The CDK stack adds `FALLBACK_PICK=on` only when deployed
