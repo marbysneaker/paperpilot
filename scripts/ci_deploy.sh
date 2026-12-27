@@ -93,7 +93,7 @@ for stack in $STACKS; do
     echo "cdk diff failed for $stack (exit $rc)." >&2
     exit 1
   fi
-  python3 "$GUARD" "$stack" "$OUT_DIR/$stack.txt"
+  python3 "$GUARD" "$stack" "$OUT_DIR/$stack.txt" --account "${AWS_ACCOUNT_ID:?AWS_ACCOUNT_ID is required}"
 done
 
 if [[ "$MODE" == "diff" ]]; then

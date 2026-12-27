@@ -43,6 +43,72 @@ def test_real_worker_new_version_is_safe():
     assert guard.problems("PaperPilotIntradayWorker", fixture("worker_new_version.txt")) == []
 
 
+# --- live CDK environment-qualified headers (regression for run #13) -------------
+
+LIVE_ACCOUNT = "123456789012"
+
+
+def live_diff(stack: str = "PaperPilot", account: str = LIVE_ACCOUNT,
+              region: str = "us-west-2") -> str:
+    # Sanitized from the actual workflow output; never commit the real account ID.
+    return (
+        "Bundling asset PaperPilot/WeeklyPaperTrade/Code/Stage...\n"
+        "Hold on while we create a read-only change set to get a diff with accurate replacement information\n"
+        f"Stack {stack} (aws://{account}/{region})\n"
+        "Resources\n"
+        "[~] AWS::Lambda::Function PaperPilot/WeeklyPaperTrade WeeklyPaperTrade22736586\n"
+        " └─ [~] Code\n"
+        "     └─ [~] .S3Key:\n"
+        "         ├─ [-] old.zip\n"
+        "         └─ [+] new.zip\n\n"
+        "✨  Number of stacks with differences: 1\n"
+    )
+
+
+def test_live_qualified_code_diff_passes():
+    assert guard.problems("PaperPilot", live_diff(), LIVE_ACCOUNT) == []
+
+
+def test_live_qualified_worker_diff_passes():
+    diff = fixture("worker_new_version.txt").replace(
+        "Stack PaperPilotIntradayWorker",
+        f"Stack PaperPilotIntradayWorker (aws://{LIVE_ACCOUNT}/us-west-2)", 1)
+    assert guard.problems("PaperPilotIntradayWorker", diff, LIVE_ACCOUNT) == []
+
+
+@pytest.mark.parametrize("stack, account, region", [
+    ("PaperPilotIntradayWorker", LIVE_ACCOUNT, "us-west-2"),
+    ("PaperPilot", "999999999999", "us-west-2"),
+    ("PaperPilot", LIVE_ACCOUNT, "us-east-1"),
+    ("PaperPilot", "unknown-account", "us-west-2"),
+])
+def test_live_qualified_wrong_environment_or_stack_is_blocked(stack, account, region):
+    assert guard.problems("PaperPilot", live_diff(stack, account, region), LIVE_ACCOUNT)
+
+
+def test_live_qualified_header_requires_expected_account():
+    assert guard.problems("PaperPilot", live_diff())
+
+
+def test_live_qualified_multiple_headers_are_blocked():
+    diff = live_diff() + f"Stack PaperPilot (aws://{LIVE_ACCOUNT}/us-west-2)\nThere were no differences\n"
+    assert guard.problems("PaperPilot", diff, LIVE_ACCOUNT)
+
+
+def test_live_qualified_forbidden_property_still_blocked():
+    diff = live_diff().replace(" └─ [~] Code", " └─ [~] Environment")
+    assert any("Environment" in p for p in guard.problems("PaperPilot", diff, LIVE_ACCOUNT))
+
+
+def test_live_qualified_cli(tmp_path):
+    path = tmp_path / "diff.txt"
+    path.write_text(live_diff(), encoding="utf-8")
+    assert guard.main(["x", "PaperPilot", str(path), "--account", LIVE_ACCOUNT]) == 0
+    assert guard.main(["x", "PaperPilot", str(path), "--account", "999999999999"]) == 1
+    assert guard.main(["x", "PaperPilot", str(path)]) == 1
+    assert guard.main(["x", "PaperPilot", str(path), "--account", "bad"]) == 2
+
+
 # --- Lambda settings that redirect or loosen the bots ----------------------------
 
 def test_real_env_and_concurrency_change_is_blocked():
