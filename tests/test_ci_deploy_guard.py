@@ -819,3 +819,190 @@ def test_analytics_conditional_replacement_does_not_allow_lambda_replacement():
     _conditional_analytics_change(cs)
     cs["Changes"][0]["ResourceChange"]["Replacement"] = "Conditional"
     assert dependency_check(cs, old, new, previous)
+
+
+# --- dashboard stack (issue #17): created and updated by the pipeline -------------------
+
+import copy
+import json
+
+DASH = "PaperPilotDashboard"
+DASH_ACCOUNT = "123456789012"
+# Synthesized from infra/bin/paperpilot-dashboard.ts (aws-cdk-lib 2.279.0) with placeholder
+# table names and a fake account; the diff is real `cdk diff --template` output against {}.
+DASH_TEMPLATE = json.loads((ROOT / "tests" / "fixtures" / "dashboard" / "template.json").read_text(encoding="utf-8"))
+
+
+def dash_template():
+    return copy.deepcopy(DASH_TEMPLATE)
+
+
+def dash_change_set(template=None, action="Add", **overrides):
+    resources = (template or DASH_TEMPLATE)["Resources"]
+    cs = {
+        "StackName": DASH,
+        "ChangeSetId": f"arn:aws:cloudformation:us-west-2:{DASH_ACCOUNT}:changeSet/paperpilot-ci-1-1/"
+                       "11111111-2222-3333-4444-555555555555",
+        "StackId": f"arn:aws:cloudformation:us-west-2:{DASH_ACCOUNT}:stack/{DASH}/"
+                   "66666666-7777-8888-9999-000000000000",
+        "Status": "CREATE_COMPLETE", "ExecutionStatus": "AVAILABLE", "IncludeNestedStacks": True,
+        "Changes": [{"Type": "Resource", "ResourceChange": {
+            "Action": action, "LogicalResourceId": k, "ResourceType": r["Type"], "Replacement": "False",
+            "Scope": [], "Details": []}} for k, r in resources.items()],
+    }
+    cs.update(overrides)
+    return cs
+
+
+def dash_check(template=None, change_set=None):
+    t = template or dash_template()
+    return guard.change_set_problems(DASH, change_set or dash_change_set(t), t, DASH_ACCOUNT)
+
+
+def resource_of(template, rtype, pick=lambda r: True):
+    return next(r for r in template["Resources"].values() if r["Type"] == rtype and pick(r))
+
+
+def reader(template):
+    return resource_of(template, "AWS::IAM::Role",
+                       lambda r: r["Properties"].get("Description") == "PaperPilot dashboard: read-only")
+
+
+def test_dashboard_new_stack_diff_is_safe():
+    assert guard.problems(DASH, fixture("dashboard_new_stack.txt")) == []
+
+
+def test_dashboard_new_stack_change_set_is_safe():
+    assert dash_check() == []
+
+
+def test_dashboard_update_change_set_is_safe():
+    t = dash_template()
+    assert dash_check(t, dash_change_set(t, action="Modify")) == []
+
+
+def test_dashboard_diff_with_bot_resource_is_blocked():
+    diff = fixture("dashboard_new_stack.txt").replace(
+        "[+] AWS::Logs::LogGroup PaperPilotDashboard/ReaderLogs ReaderLogs80F753CE",
+        "[+] AWS::SSM::Parameter PaperPilotDashboard/Switch Switch1234")
+    assert any("kill switch" in p for p in guard.problems(DASH, diff))
+
+
+def test_dashboard_diff_with_other_resource_kind_is_blocked():
+    diff = fixture("dashboard_new_stack.txt").replace(
+        "[+] AWS::Logs::LogGroup PaperPilotDashboard/ReaderLogs ReaderLogs80F753CE",
+        "[+] AWS::DynamoDB::Table PaperPilotDashboard/Table Table1234")
+    assert any("never has" in p for p in guard.problems(DASH, diff))
+
+
+def test_dashboard_diff_deleting_user_pool_is_blocked():
+    diff = fixture("dashboard_new_stack.txt").replace(
+        "[+] AWS::Cognito::UserPool PaperPilotDashboard/Users Users0A0EEA89",
+        "[-] AWS::Cognito::UserPool PaperPilotDashboard/Users Users0A0EEA89")
+    assert any("user pool" in p for p in guard.problems(DASH, diff))
+
+
+def test_dashboard_diff_other_output_is_blocked():
+    diff = fixture("dashboard_new_stack.txt").replace("[+] Output ApiUrl ApiUrl:", "[+] Output Secret Secret:")
+    assert any("output" in p for p in guard.problems(DASH, diff))
+
+
+@pytest.mark.parametrize("rtype", ["AWS::SSM::Parameter", "AWS::SecretsManager::Secret", "AWS::Scheduler::Schedule",
+                                   "AWS::DynamoDB::Table", "AWS::SNS::Topic", "AWS::IAM::User",
+                                   "AWS::CloudFormation::Stack"])
+def test_dashboard_change_set_bot_or_unknown_resource_is_blocked(rtype):
+    t = dash_template()
+    t["Resources"]["Extra"] = {"Type": rtype, "Properties": {}}
+    assert dash_check(t) != []
+
+
+@pytest.mark.parametrize("change", [{"Action": "Remove"}, {"Action": "Modify", "Replacement": "True"},
+                                    {"Action": "Modify", "Replacement": "Conditional"}])
+def test_dashboard_user_pool_delete_or_replace_is_blocked(change):
+    t = dash_template()
+    cs = dash_change_set(t, action="Modify")
+    for item in cs["Changes"]:
+        if item["ResourceChange"]["ResourceType"] == "AWS::Cognito::UserPool":
+            item["ResourceChange"].update(change)
+    assert any("user pool" in p for p in dash_check(t, cs))
+
+
+@pytest.mark.parametrize("action", ["dynamodb:PutItem", "ssm:PutParameter", "secretsmanager:GetSecretValue",
+                                    "lambda:InvokeFunction", "scheduler:UpdateSchedule", "iam:PassRole", "*"])
+def test_dashboard_reader_write_or_secret_permission_is_blocked(action):
+    t = dash_template()
+    reader(t)["Properties"]["Policies"][0]["PolicyDocument"]["Statement"].append(
+        {"Effect": "Allow", "Action": action, "Resource": "*"})
+    assert any("may not be allowed" in p for p in dash_check(t))
+
+
+def test_dashboard_reader_reading_another_parameter_is_blocked():
+    t = dash_template()
+    for st in reader(t)["Properties"]["Policies"][0]["PolicyDocument"]["Statement"]:
+        if st["Action"] == "ssm:GetParameter":
+            st["Resource"] = "arn:aws:ssm:us-west-2:123456789012:parameter/paperpilot/other"
+    assert any("kill switch" in p for p in dash_check(t))
+
+
+def test_dashboard_reader_without_denies_is_blocked():
+    t = dash_template()
+    sts = reader(t)["Properties"]["Policies"][0]["PolicyDocument"]["Statement"]
+    sts[:] = [s for s in sts if s["Effect"] != "Deny"]
+    assert any("explicit denies" in p for p in dash_check(t))
+
+
+def test_dashboard_helper_writing_outside_its_bucket_is_blocked():
+    t = dash_template()
+    pol = next(r for k, r in t["Resources"].items()
+               if r["Type"] == "AWS::IAM::Policy" and "BucketDeployment" in k)
+    pol["Properties"]["PolicyDocument"]["Statement"].append(
+        {"Effect": "Allow", "Action": "s3:PutObject", "Resource": "arn:aws:s3:::someone-elses-bucket/*"})
+    assert any("outside the dashboard's page bucket" in p for p in dash_check(t))
+
+
+def test_dashboard_role_trusted_by_others_is_blocked():
+    t = dash_template()
+    reader(t)["Properties"]["AssumeRolePolicyDocument"]["Statement"][0]["Principal"] = {"AWS": "*"}
+    assert any("other than Lambda" in p for p in dash_check(t))
+
+
+def test_dashboard_admin_managed_policy_is_blocked():
+    t = dash_template()
+    reader(t)["Properties"]["ManagedPolicyArns"] = ["arn:aws:iam::aws:policy/AdministratorAccess"]
+    assert any("managed policy" in p for p in dash_check(t))
+
+
+def test_dashboard_public_bucket_or_policy_is_blocked():
+    t = dash_template()
+    resource_of(t, "AWS::S3::Bucket")["Properties"]["PublicAccessBlockConfiguration"]["BlockPublicPolicy"] = False
+    resource_of(t, "AWS::S3::BucketPolicy")["Properties"]["PolicyDocument"]["Statement"].append(
+        {"Effect": "Allow", "Principal": {"AWS": "*"}, "Action": "s3:GetObject", "Resource": "*"})
+    found = dash_check(t)
+    assert any("public access" in p for p in found) and any("grants access" in p for p in found)
+
+
+def test_dashboard_write_route_or_open_sign_up_is_blocked():
+    t = dash_template()
+    route = resource_of(t, "AWS::ApiGatewayV2::Route")
+    route["Properties"]["RouteKey"] = "POST /api/kill-switch"
+    resource_of(t, "AWS::Cognito::UserPool")["Properties"]["MfaConfiguration"] = "OFF"
+    found = dash_check(t)
+    assert any("signed-in GET" in p for p in found) and any("MFA" in p for p in found)
+
+
+def test_dashboard_secret_reference_is_blocked():
+    t = dash_template()
+    resource_of(t, "AWS::Lambda::Function", lambda r: "Environment" in r["Properties"])[
+        "Properties"]["Environment"]["Variables"]["KEY"] = "{{resolve:secretsmanager:paperpilot/alpaca-paper}}"
+    assert any("secret" in p for p in dash_check(t))
+
+
+def test_dashboard_change_set_in_other_account_is_blocked():
+    t = dash_template()
+    assert guard.change_set_problems(DASH, dash_change_set(t), t, "999999999999") != []
+
+
+def test_bot_stack_rules_unchanged_for_new_stack():
+    # The bot stacks still refuse a first deploy from the pipeline.
+    diff = "Stack PaperPilot\nStack PaperPilot does not exist\n"
+    assert any("deploy it by hand" in p for p in guard.problems("PaperPilot", diff))

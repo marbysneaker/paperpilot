@@ -17,7 +17,12 @@ Nothing touches AWS until you set the repository variable `AUTO_DEPLOY`:
 
 - Deploys `PaperPilot` (daily bot) and `PaperPilotIntradayWorker` by default
   (`DEPLOY_STACKS` variable to change the list). Only stacks that already exist:
-  the first deploy of any stack stays a manual step.
+  the first deploy of a bot stack stays a manual step.
+- Also deploys `PaperPilotDashboard`, the read-only dashboard (issue #17), once the
+  `DASHBOARD_*` variables below are set. This is the one stack the pipeline may
+  **create**: with `AUTO_DEPLOY=deploy`, the first merge after those variables are set
+  creates the page bucket, CloudFront, the Cognito sign-in, the HTTP API, its Lambdas
+  and their IAM roles. Later merges update it. See "The dashboard stack" below.
 - Never deploys `PaperPilotIntradaySchedules`: an update can switch enabled
   schedules back to disabled. Deploy it by hand, as in `docs/pp6-intraday-schedules.md`.
   A new worker version is published on each worker deploy, but the schedules keep
@@ -52,13 +57,68 @@ Nothing touches AWS until you set the repository variable `AUTO_DEPLOY`:
   in the `AWS_ACCOUNT_ID` secret, and refuses root credentials.
 - Runs one deploy at a time.
 
-Changes to IAM permissions in a merged pull request stop at the guard, so they
-are always a deploy by hand. Anyone who can push to
+Changes to IAM permissions on the bot stacks stop at the guard, so they
+are always a deploy by hand. The dashboard's own roles are the exception, under the
+rules in the next section. Anyone who can push to
 `main` can change these AWS resources: turn on branch protection for `main`
 (Settings → Branches) so changes go through a reviewed pull request.
 
 To stop automatic deploys at any time, set `AUTO_DEPLOY` to `off`. To stop
 trading, use the kill switch as before; deploys don't change it.
+
+## The dashboard stack
+
+The dashboard can't trade, holds no keys and only reads the bots' records, so its
+stack gets its own check (`_dashboard_template_problems` and friends in
+`scripts/ci_deploy_guard.py`) instead of the bot stacks' code-only rule. The bot
+stacks' rules are unchanged. A dashboard change set runs only if:
+
+- every resource is one of the dashboard's kinds (S3 bucket and policy, CloudFront,
+  Cognito user pool, client and domain, HTTP API pieces, Lambda, log group, IAM role and
+  policy, and the CDK helpers that upload the page and empty the bucket). Any table,
+  kill switch, secret, schedule, topic, queue, nested stack or other kind stops it;
+- every IAM role can be used only by Lambda, and its only managed policy is basic logging;
+- the one reader role is allowed nothing but `dynamodb:GetItem`/`Query` on tables,
+  `ssm:GetParameter` on the two kill switch names, `cloudwatch:DescribeAlarms` and
+  logging to its own log group, and keeps its explicit denies on writes, secrets,
+  invokes and schedules;
+- the helper roles touch only S3 (writes only to the dashboard's own bucket) and
+  CloudFront invalidations;
+- the bucket blocks all public access and its policy grants only CloudFront and the
+  stack's own helper roles;
+- every API route is `GET` behind the JWT authorizer, the user pool is admin-only with
+  MFA on, no Lambda points at a secret, and nothing reads a secret at deploy time;
+- the user pool is never deleted or replaced (that would lose your login).
+
+Set up (once, yours, because it changes GitHub and AWS settings):
+
+1. In IAM, update the `PaperPilotGitHubDeploy` role's policy from
+   `infra/iam/github-deploy-policy.json`: its `CheckThePaperPilotStacksExist` statement
+   now also names `PaperPilotDashboard`. Without it the run stops with AccessDenied.
+2. Add these repository **variables** (not secrets; none of them is a secret):
+
+   | name | value |
+   |---|---|
+   | `DASHBOARD_DAILY_TABLE` | the `PaperPilot` stack's `TableName` output |
+   | `DASHBOARD_INTRADAY_TABLE` | the `PaperPilotIntradayWorker` stack's `TableName` output |
+   | `DASHBOARD_AUTH_PREFIX` | a unique lowercase prefix for the sign-in address, e.g. `paperpilot-yourname` |
+   | `DASHBOARD_SIGNED_IN_DAYS` | optional, default 30 |
+
+3. Run once with `AUTO_DEPLOY=diff` and read the dashboard's diff, then go back to `deploy`.
+4. After the stack is created, make your login (the `UserPoolId` output is on the stack's
+   **Outputs** tab in CloudFormation):
+
+   ```bash
+   aws cognito-idp admin-create-user --user-pool-id <UserPoolId> --username <your email> \
+     --user-attributes Name=email,Value=<your email> Name=email_verified,Value=true
+   ```
+
+   Then open the `DashboardUrl` output on your phone, set a new password from the
+   emailed temporary one, and add the authenticator app when it asks.
+
+If a first create fails, CloudFormation leaves the stack in `ROLLBACK_COMPLETE` and later
+runs stop until you delete that empty stack by hand. The execution role note below
+applies here too: the draft code-only policy would block creating the dashboard.
 
 ## Security scans
 
@@ -73,7 +133,7 @@ doesn't comment on pull requests.
 | Bandit 1.9.4 | risky patterns in the Python code (`paperpilot/`, `scripts/`) | high severity | medium and low |
 | pip-audit 2.10.1 | known vulnerabilities in the Python packages the project installs | any known vulnerability, because its data has no severity levels | none |
 | npm audit | known vulnerabilities in the infra packages (`infra/package-lock.json`) | high and critical | moderate and low |
-| Checkov 3.4.17 | risky settings in the CloudFormation templates synthesized from the CDK app (all three stacks) | the high-impact checks listed below | every other failed check |
+| Checkov 3.4.17 | risky settings in the CloudFormation templates synthesized from the CDK app (all four stacks) | the high-impact checks listed below | every other failed check |
 
 Checkov's own severity levels need a paid Prisma Cloud key, so the workflow names the
 checks that fail the run instead (`CHECKOV_HARD_FAIL` in the workflow): public S3
@@ -125,9 +185,9 @@ Dot): the OIDC provider, the `PaperPilotGitHubDeploy` role and policy, and the
 1. **IAM → Identity providers → Add provider.** Type: OpenID Connect.
    Provider URL `https://token.actions.githubusercontent.com`, audience `sts.amazonaws.com`.
 2. **IAM → Policies → Create policy → JSON.** Paste `infra/iam/github-deploy-policy.json`,
-   then replace every `ACCOUNT_ID` in it (8 places) with your 12-digit account ID.
+   then replace every `ACCOUNT_ID` in it (9 places) with your 12-digit account ID.
    It only lets GitHub use the three CDK roles a deploy needs (deploy, file publishing
-   and lookup) that `cdk bootstrap` made in us-west-2, and check that the two stacks
+   and lookup) that `cdk bootstrap` made in us-west-2, and check that the three stacks
    exist. The workflow reads, checks and runs change sets through the CDK deploy role.
 3. **IAM → Roles → Create role → Custom trust policy.** Paste
    `infra/iam/github-oidc-trust-policy.json`. It only trusts this repository's `main`
@@ -219,8 +279,5 @@ steps are still open, and they're yours, because they change AWS or GitHub setti
 
 ## Later
 
-- The dashboard stack (branch `claude/dashboard-v1`) isn't in the list. After it's
-  merged and deployed once by hand, add it to `scripts/ci_deploy.sh` and to the
-  `CheckThePaperPilotStacksExist` statement of the policy.
 - To update a pinned action, replace both the SHA and the version comment, and
   take the SHA from the action's own release tag.

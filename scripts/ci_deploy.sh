@@ -5,17 +5,21 @@
 #   scripts/ci_deploy.sh deploy   # diff and check it, then create a change set per stack,
 #                                 # check that change set, and execute exactly it
 #
-# Only updates stacks that already exist in the account and region. It never
-# deletes a stack, never runs `aws lambda invoke`, never writes the kill switch,
+# Only updates stacks that already exist in the account and region, except the
+# read-only dashboard (PaperPilotDashboard), which it may also create the first time.
+# It never deletes a stack, never runs `aws lambda invoke`, never writes the kill switch,
 # and never deploys PaperPilotIntradaySchedules (that one stays a reviewed, manual step).
 #
 # Environment (set by the workflow from GitHub secrets and variables):
-#   DEPLOY_STACKS            space-separated; default "PaperPilot PaperPilotIntradayWorker"
+#   DEPLOY_STACKS            space-separated; default "PaperPilot PaperPilotIntradayWorker",
+#                            plus PaperPilotDashboard when DASHBOARD_AUTH_PREFIX is set
 #   NOTIFY_EMAIL             alert email the stacks were deployed with (required)
 #   AWS_ACCOUNT_ID           the only AWS account a deploy may run in (required to deploy)
 #   INTRADAY_EXPECTED_ACCOUNT  Alpaca paper account (PA...), required for PaperPilotIntradayWorker
 #   DAILY_BUDGET, DAILY_CADENCE, DAILY_SKIP_RESERVED_CONCURRENCY          optional
 #   INTRADAY_BUDGET, INTRADAY_LOSS_LIMIT, INTRADAY_SKIP_RESERVED_CONCURRENCY  optional
+#   DASHBOARD_DAILY_TABLE, DASHBOARD_INTRADAY_TABLE, DASHBOARD_AUTH_PREFIX  required for PaperPilotDashboard
+#   DASHBOARD_SIGNED_IN_DAYS                                                 optional
 set -euo pipefail
 
 MODE="${1:-}"
@@ -28,7 +32,9 @@ GUARD="$REPO_ROOT/scripts/ci_deploy_guard.py"
 OUT_DIR="${RUNNER_TEMP:-/tmp}/cdk-diff"
 mkdir -p "$OUT_DIR"
 
-STACKS="${DEPLOY_STACKS:-PaperPilot PaperPilotIntradayWorker}"
+STACKS="${DEPLOY_STACKS:-PaperPilot PaperPilotIntradayWorker${DASHBOARD_AUTH_PREFIX:+ PaperPilotDashboard}}"
+# The only stack this script may create the first time: the read-only dashboard.
+CREATABLE="PaperPilotDashboard"
 if [[ -z "${NOTIFY_EMAIL:-}" ]]; then
   echo "NOTIFY_EMAIL secret is missing: deploying without it would remove the alert emails." >&2
   exit 1
@@ -56,12 +62,26 @@ stack_args() {
       [[ -n "${INTRADAY_LOSS_LIMIT:-}" ]] && ARGS+=(-c "lossLimit=$INTRADAY_LOSS_LIMIT")
       [[ "${INTRADAY_SKIP_RESERVED_CONCURRENCY:-}" == "true" ]] && ARGS+=(-c "skipReservedConcurrency=true")
       ;;
+    PaperPilotDashboard)
+      local missing=""
+      for v in DASHBOARD_DAILY_TABLE DASHBOARD_INTRADAY_TABLE DASHBOARD_AUTH_PREFIX; do
+        [[ -z "${!v:-}" ]] && missing="$missing $v"
+      done
+      if [[ -n "$missing" ]]; then
+        echo "Variables missing for PaperPilotDashboard:$missing" >&2
+        return 1
+      fi
+      ARGS+=(--app "npx ts-node --prefer-ts-exts bin/paperpilot-dashboard.ts")
+      ARGS+=(-c "dailyTable=$DASHBOARD_DAILY_TABLE" -c "intradayTable=$DASHBOARD_INTRADAY_TABLE")
+      ARGS+=(-c "authDomainPrefix=$DASHBOARD_AUTH_PREFIX")
+      [[ -n "${DASHBOARD_SIGNED_IN_DAYS:-}" ]] && ARGS+=(-c "signedInDays=$DASHBOARD_SIGNED_IN_DAYS")
+      ;;
     PaperPilotIntradaySchedules)
       echo "PaperPilotIntradaySchedules is never deployed automatically: an update can switch enabled schedules off. Deploy it by hand." >&2
       return 1
       ;;
     *)
-      echo "Unknown stack '$stack'. Allowed: PaperPilot PaperPilotIntradayWorker" >&2
+      echo "Unknown stack '$stack'. Allowed: PaperPilot PaperPilotIntradayWorker PaperPilotDashboard" >&2
       return 1
       ;;
   esac
@@ -69,10 +89,23 @@ stack_args() {
 }
 
 # Check every stack before deploying any of them.
+NEW=" "   # stacks this run creates
 for stack in $STACKS; do
   stack_args "$stack"
   status="$(aws cloudformation describe-stacks --stack-name "$stack" \
-    --query 'Stacks[0].StackStatus' --output text 2>/dev/null || true)"
+    --query 'Stacks[0].StackStatus' --output text 2> "$OUT_DIR/$stack.describe.err" || true)"
+  if [[ "$stack" == "$CREATABLE" && -z "$status" ]] && ! grep -q "does not exist" "$OUT_DIR/$stack.describe.err"; then
+    # Only "does not exist" means new. Anything else, such as AccessDenied, stops here.
+    echo "Can't read stack $stack:" >&2
+    cat "$OUT_DIR/$stack.describe.err" >&2
+    exit 1
+  fi
+  if [[ "$stack" == "$CREATABLE" && ( -z "$status" || "$status" == "None" || "$status" == "REVIEW_IN_PROGRESS" ) ]]; then
+    # Not created yet (REVIEW_IN_PROGRESS: an earlier run prepared a change set and stopped).
+    echo "$stack doesn't exist yet: this run creates it, if its change set passes the check."
+    NEW="$NEW$stack "
+    status="NEW"
+  fi
   if [[ -z "$status" || "$status" == "None" ]]; then
     echo "Stack $stack doesn't exist in this account and region. Check the credentials and region; the first deploy is done by hand." >&2
     exit 1
@@ -145,14 +178,19 @@ for stack in $STACKS; do
     exit 1
   fi
   cfn describe-change-set --change-set-name "$cs_id" --include-property-values --output json > "$OUT_DIR/$stack.changeset.json"
-  cfn get-template --stack-name "$stack" --template-stage Original \
-    --query TemplateBody --output json > "$OUT_DIR/$stack.previous-template.json"
-  cfn describe-stacks --stack-name "$stack" --query 'Stacks[0]' --output json > "$OUT_DIR/$stack.previous-stack.json"
   cfn get-template --change-set-name "$cs_id" --template-stage Original \
     --query TemplateBody --output json > "$OUT_DIR/$stack.template.json"
+  PREVIOUS=()
+  if [[ "$stack" != "$CREATABLE" ]]; then
+    # The bot stacks' checks compare with what's deployed now. The dashboard's check
+    # reads only the change set and its own template, so a new stack needs no "before".
+    cfn get-template --stack-name "$stack" --template-stage Original \
+      --query TemplateBody --output json > "$OUT_DIR/$stack.previous-template.json"
+    cfn describe-stacks --stack-name "$stack" --query 'Stacks[0]' --output json > "$OUT_DIR/$stack.previous-stack.json"
+    PREVIOUS=(--previous "$OUT_DIR/$stack.previous-template.json" "$OUT_DIR/$stack.previous-stack.json")
+  fi
   if ! python3 "$GUARD" --change-set "$stack" "$OUT_DIR/$stack.changeset.json" \
-      "$OUT_DIR/$stack.template.json" --account "$ACCOUNT" \
-      --previous "$OUT_DIR/$stack.previous-template.json" "$OUT_DIR/$stack.previous-stack.json"; then
+      "$OUT_DIR/$stack.template.json" --account "$ACCOUNT" "${PREVIOUS[@]}"; then
     cfn delete-change-set --change-set-name "$cs_id" || true
     exit 1
   fi
@@ -167,11 +205,17 @@ for i in "${!READY[@]}"; do
   # By ID: if the checked change set is gone or was replaced, this fails instead of
   # running something else.
   cfn execute-change-set --change-set-name "$cs_id"
-  cfn wait stack-update-complete --stack-name "$stack"
+  if [[ "$NEW" == *" $stack "* ]]; then
+    want="CREATE_COMPLETE"
+    cfn wait stack-create-complete --stack-name "$stack" || true
+  else
+    want="UPDATE_COMPLETE"
+    cfn wait stack-update-complete --stack-name "$stack" || true
+  fi
   status="$(cfn describe-stacks --stack-name "$stack" --query 'Stacks[0].StackStatus' --output text)"
   echo "$stack: $status"
   echo "::endgroup::"
-  if [[ "$status" != "UPDATE_COMPLETE" ]]; then
+  if [[ "$status" != "$want" ]]; then
     echo "$stack ended in $status after the change set ran." >&2
     exit 1
   fi

@@ -4,7 +4,10 @@ Issue #17. One phone-friendly page for the owner that shows what the bots alread
 store: the daily SPY bot's recent runs, each intraday session's scan, pick, fills and
 P&L before fees, both kill switches (read live) and every `PaperPilot*` alarm.
 
-**Merging this deploys nothing.** Deploying is the owner's step, after review.
+**Deploying:** the auto-deploy pipeline creates and updates this stack once its
+`DASHBOARD_*` repository variables are set and `AUTO_DEPLOY=deploy` (see
+"The dashboard stack" in `docs/auto-deploy.md`). Until those variables exist, merging
+deploys nothing for the dashboard. The by-hand steps below still work.
 
 ## What it can and can't do
 
@@ -29,7 +32,7 @@ P&L before fees, both kill switches (read live) and every `PaperPilot*` alarm.
   intraday table; this reader can already query that table, so no new permission).
 - The #16 AI daily note and the AWS cost panel (phase 3).
 
-## Deploy (owner only, after review)
+## Deploy by hand (optional; the pipeline can do it instead)
 
 Same AWS account and region as the bots (US West, Oregon). Read the two table names from the
 existing stacks' `TableName` outputs; nothing in those stacks changes.
