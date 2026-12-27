@@ -304,7 +304,7 @@ def change_set_problems(stack: str, change_set: object, template: object = None,
         return [f"{stack}: malformed IncludeNestedStacks metadata"]
     if change_set.get("ParentChangeSetId") or change_set.get("RootChangeSetId") not in (None, "", cs_id):
         return [f"{stack}: nested stacks aren't allowed"]
-    if include_nested and template is None:
+    if template is None:
         return [f"{stack}: the change set's template is required to rule out nested stacks"]
     changes = change_set.get("Changes")
     if not isinstance(changes, list) or not changes:
