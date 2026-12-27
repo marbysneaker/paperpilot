@@ -14,6 +14,11 @@ doubled-cost stress test, consistent dividend treatment, and a separate held-out
 test period. The backtest itself uses no credentials and makes no broker
 calls. See [docs/brd.md](docs/brd.md).
 
+Before opening or merging a pull request, read
+[CONTRIBUTING.md](CONTRIBUTING.md): the writer merges after one approval of the
+exact head commit, and anything touching money, keys or kill switches also
+needs marby's approval.
+
 ## Quick start
 
 ```bash
