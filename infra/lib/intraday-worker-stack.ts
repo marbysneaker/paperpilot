@@ -30,6 +30,12 @@ export interface IntradayWorkerStackProps extends cdk.StackProps {
   readonly expectedAccount: string;
   /** Low-limit new accounts only: no reserved concurrency (the DynamoDB session lock still serialises runs). */
   readonly skipReservedConcurrency?: boolean;
+  /**
+   * Opt-in: on days the strict scan finds nothing, take the top-ranked symbol by the looser fallback scan
+   * (tagged "fallback"). Default false (strict only). Only true adds FALLBACK_PICK=on to the worker; otherwise
+   * the variable is left out, so the worker's configuration is exactly as before.
+   */
+  readonly fallbackPick?: boolean;
 }
 
 export class IntradayWorkerStack extends cdk.Stack {
@@ -47,6 +53,9 @@ export class IntradayWorkerStack extends cdk.Stack {
       if (!Number.isFinite(v) || v <= 0) throw new Error(`${name} must be a positive finite number, got ${v}`);
     }
     if (lossLimit > budget) throw new Error("lossLimit cannot exceed budget");
+    if (props.fallbackPick !== undefined && typeof props.fallbackPick !== "boolean") {
+      throw new Error(`fallbackPick must be true or false, got ${JSON.stringify(props.fallbackPick)}`);
+    }
 
     const secret = secretsmanager.Secret.fromSecretNameV2(this, "AlpacaPaperKeys", props.secretName ?? SECRET_NAME);
     // Blocks new entries unless exactly "off". Starts "on": nothing is bought until you switch it off.
@@ -92,6 +101,7 @@ export class IntradayWorkerStack extends cdk.Stack {
         LOSS_LIMIT: String(lossLimit),
         DATA_FEED: "iex",
         EXPECTED_ACCOUNT: props.expectedAccount,
+        ...(props.fallbackPick === true ? { FALLBACK_PICK: "on" } : {}),
       },
       logGroup: new logs.LogGroup(this, "WorkerLogs", {
         retention: logs.RetentionDays.THREE_MONTHS,

@@ -9,6 +9,12 @@ Modes (New York time, weekdays; holidays are no-ops):
 - ``scan`` 09:45: pick at most one symbol with the backtest's scanner
   (``strategy.evaluate_candidate``) from the 09:30-09:44 minute bars and the
   previous sessions. It never places an order.
+  With ``fallback_pick`` on, a day the strict scan picks nothing takes the
+  top-ranked symbol by the looser ``strategy.fallback_scan`` instead (no minimum
+  relative volume or gap; same history, price and dollar-volume filters). The
+  day's state, every order's audit record and every email tag the pick
+  ``pick_type`` "strict" or "fallback". Entry, stop, sizing, the one-trade limit
+  and the exits are the same for both.
 - ``monitor`` every minute 09:46-15:54: entries and protection.
   * Entry uses the backtest's rule (``strategy.signal_state``) on the latest
     **completed** minute bar only: if it closed above the opening-range high
@@ -82,7 +88,8 @@ from paperpilot.exchange_calendar import REGULAR_OPEN, is_session, session_close
 from paperpilot.intraday.backtest import Costs, size_position
 from paperpilot.intraday.bars import NEW_YORK, MinuteBar, at
 from paperpilot.intraday.strategy import (
-    OpeningRange, RuleConfig, ScanConfig, evaluate_candidate, opening_range, rank, signal_state,
+    PICK_FALLBACK, PICK_STRICT, Candidate, OpeningRange, RuleConfig, ScanConfig, evaluate_candidate, fallback_scan,
+    opening_range, rank, signal_state,
 )
 
 WORKFLOW = "paperpilot-intraday-paper-v1"
@@ -117,6 +124,9 @@ class WorkerConfig:
     # (expected_account is required; it has a default only so dataclass field order works)
     entry_fill_timeout: timedelta = timedelta(minutes=2)
     data_wait: timedelta = timedelta(seconds=20)
+    # On a day the strict scan picks nothing, take the top-ranked symbol by the looser
+    # fallback scan (strategy.fallback_scan) and tag it "fallback". Off by default.
+    fallback_pick: bool = False
     rule: RuleConfig = field(default_factory=RuleConfig)
     scan: ScanConfig = field(default_factory=ScanConfig)
     costs: Costs = field(default_factory=Costs)
@@ -134,6 +144,8 @@ class WorkerConfig:
             raise ValueError("expected_account is required: the PaperPilot Alpaca paper account number (PA...)")
         if "SPY" not in self.watchlist or not self.watchlist:
             raise ValueError("watchlist must include SPY")
+        if not isinstance(self.fallback_pick, bool):
+            raise ValueError("fallback_pick must be True or False")
 
 
 @dataclass
@@ -258,7 +270,8 @@ class Run:
             before_submit()
         result = self.deps.broker.submit_order(order)
         self.log("order_submitted", client_order_id=order["client_order_id"], order=order,
-                 order_id=result.get("id"), status=result.get("status"))
+                 order_id=result.get("id"), status=result.get("status"),
+                 pick_type=(self.state or {}).get("pick_type"))
         return result
 
     def submit_recorded(self, leg: str, order: dict, **changes) -> dict | None:
@@ -429,7 +442,7 @@ def do_scan(run: Run) -> dict:
         if is_session(first):
             prior.append(first)
     hist = run.deps.data.get_bars(syms, "15Min", at(prior[-1], REGULAR_OPEN), at(run.day, REGULAR_OPEN))
-    found, skipped = [], {}
+    inputs, skipped = [], {}
     for sym in syms:
         rng = opening_range(today.get(sym, []), run.day, cfg.rule)
         if rng is None:
@@ -444,30 +457,55 @@ def do_scan(run: Run) -> dict:
                    if by_day[d][0].ts == at(d, REGULAR_OPEN)]
         dollar = [sum(b.close * b.volume for b in by_day[d]) for d in days]
         prev_close = by_day[days[-1]][-1].close if days else None
-        c = evaluate_candidate(sym, rng, today[sym][-1].close, or_vols, dollar, prev_close, cfg.scan)
-        if c is not None:
-            found.append((c, rng))
-    ranked = rank([c for c, _ in found])
-    picked = None
-    for c in ranked:
-        asset = run.deps.broker.get_asset(c.symbol) or {}
-        if asset.get("tradable") and asset.get("fractionable"):
-            picked = c
-            break
-        skipped[c.symbol] = "not tradable or not fractionable at Alpaca"
-    cands = [{"symbol": c.symbol, "rel_volume": round(c.rel_volume, 3), "gap": round(c.gap, 5)} for c in ranked]
+        inputs.append((sym, rng, today[sym][-1].close, or_vols, dollar, prev_close))
+
+    def scan_with(scan: ScanConfig) -> tuple[list[Candidate], dict[str, OpeningRange]]:
+        found = []
+        for sym, rng, last, or_vols, dollar, prev_close in inputs:
+            c = evaluate_candidate(sym, rng, last, or_vols, dollar, prev_close, scan)
+            if c is not None:
+                found.append((c, rng))
+        return rank([c for c, _ in found]), {c.symbol: r for c, r in found}
+
+    def first_tradable(ranked: list[Candidate]) -> Candidate | None:
+        for c in ranked:
+            asset = run.deps.broker.get_asset(c.symbol) or {}
+            if asset.get("tradable") and asset.get("fractionable"):
+                return c
+            skipped[c.symbol] = "not tradable or not fractionable at Alpaca"
+        return None
+
+    def summary(ranked: list[Candidate]) -> list[dict]:
+        return [{"symbol": c.symbol, "rel_volume": round(c.rel_volume, 3), "gap": round(c.gap, 5)} for c in ranked]
+
+    ranked, ranges = scan_with(cfg.scan)
+    cands = summary(ranked)
+    picked, pick_type, extra = first_tradable(ranked), PICK_STRICT, {}
+    if picked is None and cfg.fallback_pick:
+        f_ranked, ranges = scan_with(fallback_scan(cfg.scan))
+        picked, pick_type = first_tradable(f_ranked), PICK_FALLBACK
+        extra = {"fallback_candidates": summary(f_ranked)}
     if picked is None:
-        run.save(phase="done", outcome="no_pick", candidates=cands, skipped=skipped)
-        run.note(f"scan {run.day}: no symbol qualified; no trade today")
-        return {"status": "no_pick", "candidates": cands}
-    rng = next(r for c, r in found if c.symbol == picked.symbol)
-    run.save(phase="watching", symbol=picked.symbol, or_high=rng.high, or_low=rng.low,
+        run.save(phase="done", outcome="no_pick", candidates=cands, skipped=skipped, **extra)
+        run.note(f"scan {run.day}: no symbol qualified"
+                 + (", not even for the looser fallback pick" if cfg.fallback_pick else "") + "; no trade today")
+        return {"status": "no_pick", "candidates": cands, **extra}
+    rng = ranges[picked.symbol]
+    run.save(phase="watching", symbol=picked.symbol, pick_type=pick_type, or_high=rng.high, or_low=rng.low,
              rel_volume=picked.rel_volume, gap=picked.gap, candidates=cands, skipped=skipped,
-             last_bar=None)
-    run.note(f"scan {run.day}: picked {picked.symbol} (relative opening volume {picked.rel_volume:.2f}, "
+             last_bar=None, **extra)
+    label = "picked" if pick_type == PICK_STRICT else (
+        "no symbol met the strict rules; FALLBACK (looser) pick")
+    run.note(f"scan {run.day}: {label} {picked.symbol} (relative opening volume {picked.rel_volume:.2f}, "
              f"gap {picked.gap * 100:+.2f}%); opening range {rng.low:.2f}-{rng.high:.2f}. "
              "Entry only if a completed minute closes above the range high before 12:00.")
-    return {"status": "picked", "symbol": picked.symbol, "or_high": rng.high, "or_low": rng.low}
+    return {"status": "picked", "symbol": picked.symbol, "pick_type": pick_type,
+            "or_high": rng.high, "or_low": rng.low}
+
+
+def _tag(run: Run) -> str:
+    """Prefix for trade notes, so fallback trades read as such in every email."""
+    return "[FALLBACK] " if (run.state or {}).get("pick_type") == PICK_FALLBACK else ""
 
 
 def _enter(run: Run, signal_bar: MinuteBar) -> dict:
@@ -507,7 +545,7 @@ def _enter(run: Run, signal_bar: MinuteBar) -> dict:
     run.save(phase="entry_submitted", entry_cid=cid, entry_submitted_at=run.deps.clock().isoformat(),
              entry_limit=limit, planned_qty=qty, signal_bar=signal_bar.ts.isoformat(),
              signal_close=signal_bar.close)
-    run.note(f"ENTRY {sym}: buy {qty:g} sh, limit {limit:.2f} (signal {signal_bar.ts:%H:%M} close "
+    run.note(f"{_tag(run)}ENTRY {sym}: buy {qty:g} sh, limit {limit:.2f} (signal {signal_bar.ts:%H:%M} close "
              f"{signal_bar.close:.2f} > OR high {s['or_high']:.2f}); stop {s['or_low']:.2f}; "
              f"max planned loss ${cfg.loss_limit:g}")
     def recheck_entry_gate() -> None:
@@ -545,7 +583,7 @@ def _record_fill(run: Run, entry: dict | None) -> float:
     filled = float((entry or {}).get("filled_qty") or 0)
     if filled > float(s.get("filled_qty") or 0):
         run.save(filled_qty=filled, avg_entry=float(entry.get("filled_avg_price") or s.get("entry_limit")))
-        run.note(f"FILLED {s['symbol']}: {filled:g} sh at {run.state['avg_entry']:.2f}")
+        run.note(f"{_tag(run)}FILLED {s['symbol']}: {filled:g} sh at {run.state['avg_entry']:.2f}")
     return filled
 
 
@@ -606,7 +644,7 @@ def _exit_now(run: Run, why: str) -> dict:
     res = run.submit_recorded("exit", {"symbol": sym, "side": "sell", "type": "market", "qty": f"{qty:.6f}",
                                        "time_in_force": "day", "client_order_id": cid},
                               phase="exiting", exit_pending=None, exit_reason=why)
-    run.note(f"EXIT {sym}: sell {qty:g} sh at market ({why})")
+    run.note(f"{_tag(run)}EXIT {sym}: sell {qty:g} sh at market ({why})")
     if res is None:
         return {"status": "exiting"}
     run.save(exit_order_id=res.get("id"))
@@ -627,14 +665,14 @@ def _pnl_line(run: Run, exit_px: float) -> str:
 def _finish_stopped(run: Run, stop: dict) -> dict:
     px = float(stop.get("filled_avg_price") or 0)
     run.save(phase="done", outcome="stopped", exit_price=px, exit_pending=None)
-    run.note(f"STOPPED OUT {run.state['symbol']} at {px:.2f}; {_pnl_line(run, px)}")
+    run.note(f"{_tag(run)}STOPPED OUT {run.state['symbol']} at {px:.2f}; {_pnl_line(run, px)}")
     return {"status": "stopped"}
 
 
 def _finish_exit(run: Run, order: dict) -> dict:
     px = float(order.get("filled_avg_price") or 0)
     run.save(phase="done", outcome="exited", exit_price=px)
-    run.note(f"EXITED {run.state['symbol']} at {px:.2f}; {_pnl_line(run, px)}")
+    run.note(f"{_tag(run)}EXITED {run.state['symbol']} at {px:.2f}; {_pnl_line(run, px)}")
     return {"status": "exited"}
 
 

@@ -79,6 +79,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--test-start", type=date.fromisoformat, default=None)
     p.add_argument("--test-fraction", type=float, default=0.3)
     p.add_argument("--extra-closure", type=date.fromisoformat, action="append", default=[], metavar="YYYY-MM-DD")
+    p.add_argument("--fallback", action="store_true",
+                   help="add a 'scanner+fallback' account: on days the strict scan picks nothing, take the "
+                        "top symbol by the looser fallback scan (no relative-volume or gap minimum); "
+                        "strict and fallback trades are reported separately")
     p.add_argument("--json", action="store_true")
     return p
 
@@ -100,6 +104,10 @@ def render_text(reports: list[PeriodReport], header: list[str]) -> str:
                 lines.append(f"{scen:<11} {name:<17} {_pct(r.net_return):>10} {-r.max_drawdown * 100:>7.2f}% "
                              f"${r.final_value:>9.2f} ${r.worst_day:>8.2f} {len(r.trades):>6} {win:>6} "
                              f"${r.worst_trade:>10.2f} ${r.fees + r.slippage_cost:>8.2f}")
+                if name == "scanner+fallback":
+                    for kind, v in r.by_pick_type().items():
+                        lines.append(f"{'':<11}   {kind + ' picks':<15} {v['picks']:>4} picks, {v['trades']:>4} trades, "
+                                     f"{v['wins']:>4} wins, P&L ${v['pnl']:>8.2f}, worst trade ${v['worst_trade']:.2f}")
     lines += ["", "Each period starts from the same capital and is simulated on its own; held-out results are "
                   "never combined with in-sample results. Buy-and-hold is price only (no dividends)."]
     return "\n".join(lines)
@@ -116,11 +124,13 @@ def to_json(reports: list[PeriodReport], meta: dict) -> str:
                     "net_return": r.net_return, "max_drawdown": r.max_drawdown, "final_value": r.final_value,
                     "worst_day": r.worst_day, "worst_trade": r.worst_trade, "win_rate": r.win_rate,
                     "trades": len(r.trades), "picks": r.picks, "fees": r.fees, "slippage": r.slippage_cost,
+                    "by_pick_type": r.by_pick_type(),
                     "trade_list": [
                         {"symbol": t.symbol, "day": str(t.day), "signal": t.signal_ts.isoformat(),
                          "entry": t.entry_ts.isoformat(), "entry_price": t.entry_price,
                          "exit": t.exit_ts.isoformat(), "exit_price": t.exit_price, "shares": t.shares,
-                         "stop": t.stop, "target": t.target, "reason": t.reason, "pnl": t.pnl}
+                         "stop": t.stop, "target": t.target, "reason": t.reason, "pnl": t.pnl,
+                         "pick_type": t.pick_type}
                         for t in r.trades
                     ],
                 }
@@ -163,14 +173,15 @@ def main(argv: list[str] | None = None) -> int:
     costs = Costs(bps=args.cost_bps, slippage=args.slippage, commission=args.commission)
     reports = [run_period(universe, per, rule=rule, scan=scan, capital=args.capital, costs=costs,
                           stress_factor=args.stress_factor, loss_limit=args.loss_limit,
-                          whole_shares=args.whole_shares, extra_closures=args.extra_closure)
+                          whole_shares=args.whole_shares, extra_closures=args.extra_closure,
+                          fallback=args.fallback)
                for per in periods]
     meta = {
         "source": source, "synthetic": synthetic, "watchlist": sorted(universe), "capital": args.capital,
         "loss_limit": args.loss_limit, "range_minutes": args.range_minutes, "last_entry": str(args.last_entry),
         "exit_buffer_minutes": args.exit_buffer, "target_r": args.target_r,
         "costs": {"bps": args.cost_bps, "slippage_per_share": args.slippage, "commission": args.commission},
-        "stress_factor": args.stress_factor, "account": "cash, settled funds only (T+1), long only, flat every close",
+        "stress_factor": args.stress_factor, "fallback": args.fallback, "account": "cash, settled funds only (T+1), long only, flat every close",
     }
     if args.json:
         print(to_json(reports, meta))

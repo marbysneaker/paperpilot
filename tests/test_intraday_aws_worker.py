@@ -131,6 +131,28 @@ def test_build_deps_is_paper_only_and_reads_config():
     assert "SECRETTEST" not in repr(deps.broker.__dict__.get("_creds", ""))
 
 
+def test_fallback_pick_env_switch():
+    assert aws_worker.config_from_env(ENV).fallback_pick is False           # default: strict only
+    assert aws_worker.config_from_env(ENV | {"FALLBACK_PICK": "on"}).fallback_pick is True
+    assert aws_worker.config_from_env(ENV | {"FALLBACK_PICK": " OFF "}).fallback_pick is False
+    with pytest.raises(ConfigError):
+        aws_worker.config_from_env(ENV | {"FALLBACK_PICK": "yes"})
+
+
+def test_fallback_pick_type_reaches_dynamo_state_and_order_records():
+    deps, clock, broker, *_ = make(or_vol={"SPY": 120_000.0, "NVDA": 110_000.0}, bars_after=breakout(at_minute=0),
+                                   config=live.WorkerConfig(watchlist=("SPY", "NVDA"), data_wait=timedelta(seconds=4),
+                                                            expected_account="PA1234", fallback_pick=True))
+    table = FakeTable()
+    deps.store = aws_worker.DynamoStore(table, clock)
+    run(deps, clock, "scan", DAY, 9, 45)
+    run(deps, clock, "monitor", DAY, 9, 46)
+    assert run(deps, clock, "exit", DAY, 15, 55)["status"] == "exited"
+    assert json.loads(table.items[(f"INTRA#{DAY}", "STATE")]["state"])["pick_type"] == "fallback"
+    orders = [v for (pk, _), v in table.items.items() if pk == "INTRAORDER"]
+    assert len(orders) == 3 and all(o["pick_type"] == "fallback" for o in orders)
+
+
 def test_handler_alerts_and_reraises_unexpected_errors():
     deps, clock, broker, *_, alerts, metrics = make()
 
