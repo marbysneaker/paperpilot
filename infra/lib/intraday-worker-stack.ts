@@ -112,6 +112,14 @@ export class IntradayWorkerStack extends cdk.Stack {
       cdk.Annotations.of(this.fn).addWarningV2("paperpilot:no-reserved-concurrency",
         "Reserved concurrency is OFF; the DynamoDB session lock serialises overlapping minutes.");
     }
+    // Checkov CKV_AWS_45 (secrets in a Lambda's environment) flags this function on
+    // GitHub's runner only. Its environment holds names, limits and the paper account
+    // number, never keys: the keys stay in Secrets Manager. Skipped for this one
+    // resource; the check still blocks every other function. Template metadata only.
+    (this.fn.node.defaultChild as lambda.CfnFunction).addMetadata("checkov", {
+      skip: [{ id: "CKV_AWS_45", comment: "Environment holds no keys; keys are read from Secrets Manager at runtime" }],
+    });
+
     // Published version for PP-6's PaperWorkerVersion parameter.
     const version = this.fn.currentVersion;
 
