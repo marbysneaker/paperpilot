@@ -44,14 +44,67 @@ class CompareFeedsTest(unittest.TestCase):
         self.assertIn(res["verdict"], {"PASS", "LOOK INTO IT", "FAIL"})
         text = cf.render(res)
         self.assertIn("verdict:", text)
-        self.assertIn("same trade", text)
+        self.assertIn("same entry signal", text)
 
-    def test_rate_thresholds(self):
+    def test_verdict_at_the_thresholds(self):
+        self.assertEqual(cf.verdict(0.79, 100), "FAIL")
+        self.assertEqual(cf.verdict(0.80, 100), "LOOK INTO IT")
+        self.assertEqual(cf.verdict(0.89, 100), "LOOK INTO IT")
+        self.assertEqual(cf.verdict(0.90, 100), "PASS")
+        self.assertEqual(cf.verdict(0.95, 100, live_misses=[START]), "FAIL")
+        self.assertEqual(cf.verdict(1.0, 100, live_unscored=[START]), "NOT EVALUABLE")
+        self.assertEqual(cf.verdict(1.0, 100, missing_symbols={"iex": ["AMD"]}), "NOT EVALUABLE")
+        self.assertEqual(cf.verdict(1.0, 0), "NOT EVALUABLE")
+
+    def test_verdict_from_real_rates(self):
+        # 100 sessions, n of them different: check the boundaries through compare's own rate.
+        for differ, want in ((21, "FAIL"), (20, "LOOK INTO IT"), (11, "LOOK INTO IT"), (10, "PASS")):
+            self.assertEqual(cf.verdict((100 - differ) / 100, 100), want, differ)
+
+    def test_live_date_outside_the_data_is_not_evaluable(self):
+        res = cf.compare(self.sip, synthetic_universe(START, END), live={date(2027, 1, 4): cf.NONE})
+        self.assertEqual(res["live_unscored"], [date(2027, 1, 4)])
+        self.assertEqual(res["verdict"], "NOT EVALUABLE")
+
+    def test_live_date_in_the_warm_up_or_before_from_is_not_evaluable(self):
+        warm = self.sip["SPY"].dates[5]
+        res = cf.compare(self.sip, synthetic_universe(START, END), live={warm: cf.NONE})
+        self.assertEqual(res["verdict"], "NOT EVALUABLE")
+        early = self.sip["SPY"].dates[30]
+        res = cf.compare(self.sip, synthetic_universe(START, END), live={early: cf.NONE},
+                         start=self.sip["SPY"].dates[40])
+        self.assertEqual(res["live_unscored"], [early])
+        self.assertEqual(res["verdict"], "NOT EVALUABLE")
+
+    def test_missing_symbol_is_not_evaluable(self):
+        iex = synthetic_universe(START, END)
+        gone = next(x for x in sorted(iex) if x != "SPY")
+        del iex[gone]
+        res = cf.compare(self.sip, iex, symbols=sorted(self.sip))
+        self.assertEqual(res["missing_symbols"], {"iex": [gone]})
+        self.assertEqual(res["verdict"], "NOT EVALUABLE")
+        self.assertIn(f"MISSING from iex: {gone}", cf.render(res))
+
+    def test_missing_session_is_reported(self):
+        iex = synthetic_universe(START, END)
+        sym = next(x for x in sorted(iex) if x != "SPY")
+        day = iex["SPY"].dates[40]
+        del iex[sym].days[day]
+        iex[sym].cache.clear()
+        res = cf.compare(self.sip, iex)
+        self.assertEqual(res["coverage"]["iex"][sym][0], 1)
+        self.assertIn(f"{sym} 1", cf.render(res))
+
+    def test_active_day_agreement_is_reported(self):
         res = cf.compare(self.sip, synthetic_universe(START, END))
-        rows = res["rows"]
-        self.assertEqual(cf.PASS_AT, 0.90)
-        self.assertEqual(cf.FAIL_BELOW, 0.80)
-        self.assertTrue(all(r["same"] for r in rows))
+        self.assertGreater(res["active_days"], 0)
+        self.assertEqual(res["active_same"], res["active_days"])
+        self.assertIn("same entry on days either feed has one", cf.render(res))
+
+    def test_constant_relative_volume_gives_unavailable_correlation(self):
+        self.assertIsNone(cf.correlation([(1.5, 2.0), (1.5, 3.0), (1.5, 4.0)]))
+        self.assertIsNone(cf.correlation([(1.0, 2.0)]))
+        self.assertAlmostEqual(cf.correlation([(1.0, 2.0), (2.0, 4.0), (3.0, 6.0)]), 1.0)
 
     def test_warm_up_sessions_are_skipped(self):
         res = cf.compare(self.sip, synthetic_universe(START, END))
