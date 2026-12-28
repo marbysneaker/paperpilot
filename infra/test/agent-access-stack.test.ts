@@ -189,7 +189,8 @@ test("the operator's environment fits Lambda's 4 KB limit with the longest valid
   const resolve = (v: any) => flat(v).replace(/\{AWS::AccountId\}/g, "123456789012")
     .replace(/\{AWS::Partition\}/g, "aws-us-gov").replace(/\{AWS::Region\}/g, "ap-southeast-5");
   const bytes = Object.entries(env).reduce((n, [k, v]) => n + Buffer.byteLength(k) + Buffer.byteLength(resolve(v)), 0);
-  assert.ok(!resolve(env.SCHEDULES).includes("{"), "every token resolved");
+  assert.ok(!/AWS::|Fn::/.test(resolve(env.SCHEDULES)), "every token resolved");
+  assert.equal(JSON.parse(resolve(env.SCHEDULES)).length, 2);
   assert.ok(bytes < 3500, `operator environment is ${bytes} bytes; Lambda allows 4096`);
 });
 
