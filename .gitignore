@@ -15,3 +15,6 @@ KILL_SWITCH
 # Closing-momentum v2 data and reports stay local.
 data/cm-v2-*/
 reports/
+# IEX vs SIP feed-check data (issue #28) stays local.
+data/feedcheck-*/
+feedcheck.zip
