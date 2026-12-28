@@ -1,14 +1,19 @@
-# Local agent access and the $50 credential freeze
+# Local agent access, its operator, and the $50 credential freeze
 
 Stack: `PaperPilotAgentAccess` (`infra/lib/agent-access-stack.ts`, app `infra/bin/paperpilot-agent-access.ts`).
+Operator code: `paperpilot/agent_operator/handler.py`.
 
 It gives a future local agent (a model on marby's desktop) a fenced-in AWS identity that
 can look after PaperPilot without a human in the loop, and a monthly cost budget that
 freezes that identity's credentials when actual spend reaches the limit.
 
-**The freeze is not a spend cap.** It stops the agent from making any more AWS calls. It
-does not undo code or schedule changes the agent already made, and it does not stop the bots
-or anything else in the account from spending.
+The agent has **no raw AWS write**. Its one write is invoking the **operator**, a small Lambda
+that makes exactly one kind of change under fixed rules: turn one of the bots' existing
+schedules on or off. Bot code changes go through a reviewed PR, and CI deploys them on merge.
+
+**The freeze is not a spend cap.** It stops the agent from making any more AWS calls,
+including calls to the operator. It does not undo changes already made, and it does not stop
+the bots or anything else in the account from spending.
 
 CI never deploys this stack: `scripts/ci_deploy.sh` doesn't list it, so it refuses the stack
 name. (CI can create IAM in general: the dashboard stack it may create has a role.) This stack
@@ -19,7 +24,9 @@ is deployed by hand, once, by marby.
 | Resource | Name | What it does |
 |---|---|---|
 | IAM user | `paperpilot-local-agent` | No password, no keys. Its one right is `sts:AssumeRole` on the agent role. marby makes its access key by hand for the desktop. |
-| IAM role | `PaperPilotLocalAgent` | What the agent works as, in sessions of at most 1 hour. Trusts only that user. |
+| IAM role | `PaperPilotLocalAgent` | What the agent works as, in sessions of at most 1 hour. Trusts only that user. Reads, plus invoking the operator. |
+| Lambda | `paperpilot-agent-operator` | The agent's only write. Turns the bots' existing schedules on or off under the rules below. |
+| IAM role | (generated) | The operator's own role: get and update the twelve bot schedules, pass the two scheduler roles to Scheduler, write its own logs. Nothing else. |
 | Managed policy | `PaperPilotLocalAgentFreeze` | Deny everything. Not attached until the budget action runs. |
 | IAM role | (generated) | Lets AWS Budgets attach or detach that one policy on that one user and role, nothing else. |
 | Budget | `PaperPilotMonthly` | $50 a month, actual cost, **for the whole AWS account**. Emails at 80% and 100%. |
@@ -32,78 +39,69 @@ are already open, so a running agent is stopped on its next call.
 
 ## What the agent can do
 
-- **Read:** the PaperPilot stacks (`PaperPilot*`), the two bots' Lambda functions, the bots'
-  schedules, the two bot tables, the two kill switches, CloudWatch alarms and metrics, and
-  the `PaperPilot*` log groups.
-- **Change, each by exact ARN, nothing else:**
-  - the **daily** bot's Lambda code (`UpdateFunctionCode`). Its schedules call the unqualified
-    function, so new code runs on the next scheduled run;
-  - the bots' **existing** schedules (`UpdateSchedule`): the daily stack's three, named at
-    deploy time, and the nine intraday schedules, which have fixed names;
-  - `iam:PassRole`, which `UpdateSchedule` needs: only the two existing scheduler roles, named
-    at deploy time, and only to the Scheduler service. Passing either role grants nothing
-    new: the daily one can invoke only the daily bot, the intraday one only the pinned worker
-    version and its dead-letter queue.
-- **Not the intraday worker's code or versions.** Its schedules run one pinned version, and its
-  delivery role may invoke only that version. A new version is rolled out by the reviewed
-  schedules-stack deploy, as today. The agent is denied `UpdateFunctionCode` on the worker and
-  `PublishVersion` everywhere, so there is no half-working path to a new worker version.
+- **Read:** the PaperPilot stacks (`PaperPilot*`), the two bots' and the operator's Lambda
+  functions, the bots' schedules, the two bot tables, the two kill switches, CloudWatch alarms
+  and metrics, and the `PaperPilot*` log groups.
+- **Invoke the operator**, and no other function.
 
-## What it can never do
+That's all. Everything else is denied outright, whatever else is attached later: IAM writes
+(including `PassRole`), all of STS, Secrets Manager, Organizations, account settings, budgets
+and billing, every CloudFormation write, table deletes or changes and item writes, every
+Lambda code, configuration, concurrency, version, alias or permission change, invoking any
+other function, every raw Scheduler write (`UpdateSchedule`, create, delete), changing alarms,
+alert subscriptions, log retention or CloudTrail, and any write to `/paperpilot/kill-switch`
+or `/paperpilot/intraday/kill-switch`.
 
-Denied outright, whatever else is attached later: IAM writes (so it can't raise its own
-access or detach the freeze), all of STS, Secrets Manager, Organizations, account settings,
-budgets and billing, every CloudFormation write (no deploys, no stack deletes), table deletes
-or changes and item writes, creating or deleting functions, creating or deleting schedules
-with the create and delete calls, **invoking** a bot, changing a bot's configuration
-(environment, role, timeout), concurrency, aliases or permissions, the `PublishVersion` call,
-changing the intraday worker's code, changing alarms, alert subscriptions, log retention or
-CloudTrail, and any write to `/paperpilot/kill-switch` or `/paperpilot/intraday/kill-switch`.
+## The operator's rules
 
-### Gaps IAM can't close (accepted risks while the agent has raw writes)
+Requests:
 
-IAM can only allow or deny a whole API call. It can't limit the fields inside
-`UpdateSchedule` or `UpdateFunctionCode`, so with those two calls the agent can also:
+```json
+{"action": "list"}
+{"action": "set_schedule_state", "schedule": "<group>/<name>", "state": "ENABLED", "reason": "why"}
+```
 
-- **Make a schedule delete itself.** `UpdateSchedule` can set `ActionAfterCompletion` to
-  `DELETE` with an end date, and Scheduler then deletes the schedule after its last run. That
-  could remove an exit or flat-check schedule, even though `DeleteSchedule` is denied.
-- **Change everything else about a schedule:** on or off (including the disabled intraday
-  ones), timing, end date, input, retries and target. A target change to another worker
-  version fails, because the intraday delivery role may invoke only the pinned version.
-- **Publish a daily-bot version or change its architecture.** `UpdateFunctionCode` takes
-  `Publish: true` and `Architectures`, which are checked only as `lambda:UpdateFunctionCode`,
-  so the `PublishVersion` deny doesn't cover them. Nothing runs a daily version (its
-  schedules call the unqualified function), and the intraday worker's code stays denied.
-- **Run any code as the daily bot.** See "Code rights are real rights" below.
+Before it writes anything, the operator checks:
 
-Closing these needs a small trusted operator (a Lambda with a fixed list of allowed changes)
-that the agent calls instead of the raw APIs.
+1. **Allow list.** The schedule is one of the twelve bot schedules: the daily stack's three
+   (names given at deploy time) and the nine fixed-name intraday ones.
+2. **Pinned target and role.** The schedule still targets its bot (the daily function exactly,
+   or a published version of the intraday worker) with its own scheduler role. If not, it was
+   changed outside the reviewed path, and the operator refuses.
+3. **Safety schedules stay on.** Schedules whose input mode is `exit`, `flat_check`,
+   `missed_scan` or `check` can be turned on, never off, through the operator.
+4. **Trading needs its safety net.** A trading schedule (`scan`, `monitor`, `trade`) can be
+   turned on only while every safety schedule in its group is on.
+5. **Slow down.** Each schedule changes at most once every 10 minutes.
 
-A synth-time check fails the build if anyone adds an allowed action to the agent role that
-isn't on `AGENT_ALLOWED_ACTIONS`, or attaches a managed policy to it.
+Then it changes only `State`. Every other field is copied from the current schedule, extra
+fields in the request are ignored, and `ActionAfterCompletion` is always set to `NONE`, so no
+schedule can delete itself. Each request and result is logged to the operator's log group.
+
+What the operator does **not** do: change timing, input, target, retries or end date; create
+or delete schedules; change any code; switch the intraday worker to a new version (that stays
+on the reviewed schedules-stack deploy, and its delivery role may invoke only the pinned
+version); touch the kill switches.
+
+The operator's own role is guarded the same way as the agent's: a synth-time check fails the
+build if either role allows an action that isn't on its list, or takes a managed policy.
 
 ## Things to know
 
 - **Budgets data lags.** AWS refreshes cost data a few times a day, so spend can pass $50
-  for several hours before the freeze runs. The tight permissions above are what cover that
-  gap: the agent can't create new resources that cost money.
+  for several hours before the freeze runs. The tight permissions are what cover that gap:
+  the agent can't create anything that costs money.
 - **Account-wide.** The budget counts every cost in the account, not just PaperPilot's.
-- **Code rights are real rights.** New daily code runs as the daily bot's own role, which can
-  read the Alpaca paper keys, write its table and place paper orders, and it can ignore the
-  kill switch: the kill switch only stops code that checks it. Schedule rights can turn the
-  disabled intraday schedules on or change their timing. The agent's denies don't apply to
-  what the bots' own roles do.
-- **The stop the agent can't undo** is marby's, by hand: set the bot's reserved concurrency to
-  0 (the agent is denied concurrency changes), disable the schedules, and attach the freeze
-  policy. Do all three if the agent misbehaves; the freeze alone leaves its changes running.
-- **Drift.** The agent's code changes aren't in CloudFormation. The next CI deploy puts the
-  repository's code back, which is what we want: changes the agent makes should also go
-  through a PR.
+- **What the agent can still do through the operator:** turn the disabled intraday trading
+  schedules on (once their safety schedules are on), and turn trading schedules off. That is
+  real trading control on the paper account.
+- **The stop the agent can't undo** is marby's, by hand: turn the kill switches on, disable
+  the schedules, set a bot's reserved concurrency to 0, and attach the freeze policy. The agent
+  is denied all four.
 - **Exact names.** The daily schedules and both scheduler roles have CloudFormation-made
   names, so you pass them in at deploy time (below). Copy them from the stack resources with
   the commands below and check each one. A name that doesn't exist fails closed, but a wrong
-  name that belongs to some other existing schedule or role would be writable or passable.
+  name that belongs to some other existing schedule or role would be writable by the operator.
 - **Not included:** flipping the kill switches when the budget trips, and a CloudTrail trail.
   Both are possible follow-ups.
 
@@ -147,14 +145,16 @@ key, check it end to end once:
 1. Deploy with a limit below this month's spend so far (check Billing), for example
    `-c monthlyLimit=0.01`. If the month's spend is still $0, this test has to wait.
 2. Make a temporary access key for `paperpilot-local-agent`, open an agent-role session with
-   it, and run a harmless read such as `aws cloudformation describe-stacks --stack-name PaperPilot`.
+   it, and run a harmless read such as `aws cloudformation describe-stacks --stack-name PaperPilot`,
+   and the operator's `list` request:
+   `aws lambda invoke --function-name paperpilot-agent-operator --cli-binary-format raw-in-base64-out --payload '{"action":"list"}' out.json`.
 3. Wait for the budget action to run (Budgets refreshes a few times a day; the action shows as
    executed and the email arrives). Run the same read in the same open session: it should be
    denied. Then try to open a **new** agent-role session with the user's key: the assume-role
    call should be denied too.
+   Invoking the operator, even with `{"action": "list"}`, should be denied as well.
 4. Reverse the action (below). Check that a new session opens and the read works again, delete
-   the temporary key, and
-   redeploy with the real limit. In the Budgets console, check that the action is back to
+   the temporary key, and redeploy with the real limit. In the Budgets console, check that the action is back to
    waiting (standby) for the next time the limit is reached.
 
 Then, in IAM, open the user `paperpilot-local-agent` and create its access key. The desktop

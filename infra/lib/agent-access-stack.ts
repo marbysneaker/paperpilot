@@ -1,6 +1,10 @@
 import * as cdk from "aws-cdk-lib";
 import * as budgets from "aws-cdk-lib/aws-budgets";
 import * as iam from "aws-cdk-lib/aws-iam";
+import * as lambda from "aws-cdk-lib/aws-lambda";
+import * as logs from "aws-cdk-lib/aws-logs";
+import * as fs from "node:fs";
+import * as path from "node:path";
 import { Construct } from "constructs";
 import { KILL_SWITCH_PARAM } from "./paperpilot-stack";
 import { INTRADAY_KILL_SWITCH_PARAM, WORKER_NAME } from "./intraday-worker-stack";
@@ -15,22 +19,21 @@ import { INTRADAY_SCHEDULE_GROUP, INTRADAY_SCHEDULE_NAMES } from "./intraday-sch
  * Who is who:
  *   - AGENT_USER_NAME: an IAM user with no password and no keys. Its only right is to
  *     assume the agent role. marby creates its access key by hand, for the desktop.
- *   - AGENT_ROLE_NAME: what the agent actually works as, in short sessions. It can read
- *     the PaperPilot stacks, and change only the daily bot's Lambda code and the bots'
- *     existing schedules, each named by its exact ARN. The intraday worker's code and
- *     versions stay on the reviewed PR and schedules-stack path.
+ *   - AGENT_ROLE_NAME: what the agent actually works as, in short sessions. It can read the
+ *     PaperPilot stacks, and its ONLY write is invoking the operator. It has no raw AWS write.
+ *   - OPERATOR_FUNCTION_NAME: a small Lambda (paperpilot/agent_operator) that makes one kind
+ *     of change: turn one of the bots' existing schedules on or off, with every other field
+ *     copied, auto-delete off, safety schedules never turned off, trading schedules only on
+ *     while their safety schedules are on, pinned target and role checked, and at most one
+ *     change per schedule per 10 minutes. Bot code changes go through a reviewed PR and CI.
  *   - FREEZE_POLICY_NAME: deny-all. The budget action attaches it to both the user and the
  *     role when actual spend reaches 100% of the budget. Only a human detaches it.
  *
  * What the agent can never do, whatever else is added: IAM changes (so it can't raise
  * its own access or remove the freeze), STS, Secrets Manager, Organizations, account
  * or billing changes, writes to the kill switches, deleting tables or stacks, any
- * CloudFormation write, invoking a bot, changing a bot's configuration or concurrency,
- * the PublishVersion call, or changing the intraday worker's code.
- *
- * What IAM can't stop (fields inside an allowed call; see docs/agent-access.md): UpdateSchedule
- * can set a schedule to delete itself after its last run, and UpdateFunctionCode can publish a
- * daily-bot version or change its architecture.
+ * CloudFormation write, invoking any function but the operator, changing any function's
+ * code, configuration or concurrency, or calling UpdateSchedule or PassRole itself.
  *
  * CI never deploys this stack (scripts/ci_deploy.sh doesn't list it). It is deployed by
  * hand: see docs/agent-access.md.
@@ -39,6 +42,14 @@ import { INTRADAY_SCHEDULE_GROUP, INTRADAY_SCHEDULE_NAMES } from "./intraday-sch
 export const AGENT_USER_NAME = "paperpilot-local-agent";
 export const AGENT_ROLE_NAME = "PaperPilotLocalAgent";
 export const FREEZE_POLICY_NAME = "PaperPilotLocalAgentFreeze";
+export const OPERATOR_FUNCTION_NAME = "paperpilot-agent-operator";
+/** Each schedule changes at most once in this many seconds. */
+export const OPERATOR_MIN_INTERVAL_SECONDS = 600;
+/** The operator's code: paperpilot/agent_operator, from infra/lib (ts-node) or infra/dist/lib (compiled). */
+export const OPERATOR_DIR = [path.resolve(__dirname, "..", "..", "paperpilot", "agent_operator"),
+  path.resolve(__dirname, "..", "..", "..", "paperpilot", "agent_operator")].find(
+  (dir) => fs.existsSync(path.join(dir, "handler.py")),
+) ?? (() => { throw new Error("cannot find paperpilot/agent_operator next to infra/"); })();
 export const BUDGET_NAME = "PaperPilotMonthly";
 export const DEFAULT_MONTHLY_LIMIT_USD = 50;
 /** Email alerts at these percentages of the monthly limit (actual spend). */
@@ -53,16 +64,13 @@ export const AGENT_ALLOWED_ACTIONS = [
   "cloudformation:ListStackResources", "cloudformation:DescribeStackEvents", "cloudformation:GetTemplate",
   "cloudformation:GetTemplateSummary", "cloudformation:ListChangeSets", "cloudformation:DescribeChangeSet",
   "cloudformation:ListStacks",
-  // Lambda: read both bots; code updates on the daily bot only
+  // Lambda: read both bots and the operator; invoke the operator, nothing else
   "lambda:ListFunctions", "lambda:GetFunction", "lambda:GetFunctionConfiguration", "lambda:ListVersionsByFunction",
   "lambda:ListAliases", "lambda:GetPolicy", "lambda:GetFunctionConcurrency", "lambda:GetFunctionEventInvokeConfig",
   "lambda:ListFunctionEventInvokeConfigs",
-  "lambda:UpdateFunctionCode",
-  // EventBridge Scheduler: read, plus updates to the bots' existing schedules, by exact ARN
+  "lambda:InvokeFunction",
+  // EventBridge Scheduler: read only (changes go through the operator)
   "scheduler:ListSchedules", "scheduler:ListScheduleGroups", "scheduler:GetSchedule", "scheduler:GetScheduleGroup",
-  "scheduler:UpdateSchedule",
-  // UpdateSchedule needs it: only the two existing scheduler roles, by exact ARN, only to Scheduler
-  "iam:PassRole",
   // DynamoDB: read only, the two bot tables
   "dynamodb:DescribeTable", "dynamodb:GetItem", "dynamodb:BatchGetItem", "dynamodb:Query", "dynamodb:Scan",
   // Kill switches: read only
@@ -75,8 +83,14 @@ export const AGENT_ALLOWED_ACTIONS = [
   "logs:StartQuery", "logs:StopQuery", "logs:GetQueryResults",
 ];
 
-/** Denied outright, on every resource, whatever any other policy says. */
-export const AGENT_DENIED_ACTIONS = [
+/** Every action the operator's own role may allow. Anything else fails synth. */
+export const OPERATOR_ALLOWED_ACTIONS = [
+  "scheduler:GetSchedule", "scheduler:UpdateSchedule", "iam:PassRole",
+  "logs:CreateLogStream", "logs:PutLogEvents",
+];
+
+/** Denied outright to both the agent and the operator, on every resource. */
+export const BASE_DENIED_ACTIONS = [
   // IAM writes: no raising its own access, no removing the freeze. (PassRole is fenced separately.)
   "iam:Add*", "iam:Attach*", "iam:Change*", "iam:Create*", "iam:Deactivate*", "iam:Delete*", "iam:Detach*",
   "iam:Enable*", "iam:Put*", "iam:Remove*", "iam:Reset*", "iam:Resync*", "iam:Set*", "iam:Tag*", "iam:Untag*",
@@ -97,7 +111,7 @@ export const AGENT_DENIED_ACTIONS = [
   "dynamodb:PutItem", "dynamodb:UpdateItem", "dynamodb:DeleteItem", "dynamodb:BatchWriteItem",
   "dynamodb:TransactWriteItems", "dynamodb:PartiQLDelete", "dynamodb:PartiQLInsert", "dynamodb:PartiQLUpdate",
   // Lambda: no new or deleted functions, no invokes, no config, concurrency or access changes
-  "lambda:CreateFunction", "lambda:DeleteFunction", "lambda:InvokeFunction", "lambda:InvokeFunctionUrl",
+  "lambda:CreateFunction", "lambda:DeleteFunction", "lambda:InvokeFunctionUrl",
   "lambda:InvokeAsync", "lambda:UpdateFunctionConfiguration", "lambda:PutFunctionConcurrency",
   "lambda:DeleteFunctionConcurrency", "lambda:AddPermission", "lambda:RemovePermission",
   "lambda:CreateFunctionUrlConfig", "lambda:UpdateFunctionUrlConfig", "lambda:DeleteFunctionUrlConfig",
@@ -116,7 +130,14 @@ export const AGENT_DENIED_ACTIONS = [
   "sns:DeleteTopic", "sns:Unsubscribe", "sns:SetTopicAttributes", "sns:RemovePermission",
   "logs:DeleteLogGroup", "logs:DeleteLogStream", "logs:PutRetentionPolicy", "logs:DeleteRetentionPolicy",
   "cloudtrail:StopLogging", "cloudtrail:DeleteTrail", "cloudtrail:UpdateTrail", "cloudtrail:PutEventSelectors",
+  // No function code changes by either: bot and operator code change only through a reviewed PR.
+  "lambda:UpdateFunctionCode",
 ];
+
+/** The agent: also no raw schedule writes and no PassRole. Its one write is invoking the operator. */
+export const AGENT_DENIED_ACTIONS = [...BASE_DENIED_ACTIONS, "scheduler:UpdateSchedule", "iam:PassRole"];
+/** The operator: also never invokes anything. */
+export const OPERATOR_DENIED_ACTIONS = [...BASE_DENIED_ACTIONS, "lambda:InvokeFunction"];
 
 /** Denied on the two kill-switch parameters: marby keeps them. */
 export const KILL_SWITCH_DENIED_ACTIONS = [
@@ -147,6 +168,8 @@ export class AgentAccessStack extends cdk.Stack {
   public readonly agentRole: iam.Role;
   public readonly agentUser: iam.User;
   public readonly freezePolicy: iam.ManagedPolicy;
+  public readonly operator: lambda.Function;
+  public readonly operatorRole: iam.Role;
 
   constructor(scope: Construct, id: string, props: AgentAccessStackProps) {
     super(scope, id, { terminationProtection: true, ...props });
@@ -175,33 +198,86 @@ export class AgentAccessStack extends cdk.Stack {
     const arn = (service: string, resource: string, resourceName: string, sep?: cdk.ArnFormat) =>
       this.formatArn({ service, resource, resourceName, arnFormat: sep });
     const fnArn = (n: string) => arn("lambda", "function", n, cdk.ArnFormat.COLON_RESOURCE_NAME);
-    const fnArns = [props.dailyFunctionName, WORKER_NAME].flatMap((n) => [fnArn(n), `${fnArn(n)}:*`]);
-    const dailyFnArn = fnArn(props.dailyFunctionName);
-    const workerArns = [fnArn(WORKER_NAME), `${fnArn(WORKER_NAME)}:*`];
+    const fnArns = [props.dailyFunctionName, WORKER_NAME, OPERATOR_FUNCTION_NAME]
+      .flatMap((n) => [fnArn(n), `${fnArn(n)}:*`]);
+    const operatorArn = fnArn(OPERATOR_FUNCTION_NAME);
     const tableArns = [props.dailyTableName, props.intradayTableName].flatMap((n) => {
       const a = arn("dynamodb", "table", n);
       return [a, `${a}/index/*`];
     });
     const killSwitchArns = [KILL_SWITCH_PARAM, INTRADAY_KILL_SWITCH_PARAM]
       .map((p) => arn("ssm", "parameter", p.replace(/^\//, "")));
-    // Writes name each schedule exactly: the daily ones live in the default group with
+    // The operator names each schedule exactly: the daily ones live in the default group with
     // CloudFormation-made names (passed in), the intraday ones in their own group with fixed names.
-    const scheduleArns = [...daily.map((n) => arn("scheduler", "schedule", `default/${n}`)),
-      ...INTRADAY_SCHEDULE_NAMES.map((n) => arn("scheduler", "schedule", `${INTRADAY_SCHEDULE_GROUP}/${n}`))];
+    const schedules = [...daily.map((name) => ({ group: "default", name })),
+      ...INTRADAY_SCHEDULE_NAMES.map((name) => ({ group: INTRADAY_SCHEDULE_GROUP, name }))];
+    const scheduleArns = schedules.map((x) => arn("scheduler", "schedule", `${x.group}/${x.name}`));
     const scheduleReadArns = [arn("scheduler", "schedule", "default/*"),
       arn("scheduler", "schedule", `${INTRADAY_SCHEDULE_GROUP}/*`),
       arn("scheduler", "schedule-group", "default"), arn("scheduler", "schedule-group", INTRADAY_SCHEDULE_GROUP)];
-    const schedulerRoleArns = [props.dailySchedulerRoleName, props.intradaySchedulerRoleName]
-      .map((n) => `arn:${this.partition}:iam::${this.account}:role/${n}`);
+    const roleArn = (n: string) => `arn:${this.partition}:iam::${this.account}:role/${n}`;
+    const schedulerRoleArns = [roleArn(props.dailySchedulerRoleName), roleArn(props.intradaySchedulerRoleName)];
     const stackArns = [arn("cloudformation", "stack", "PaperPilot*/*")];
     const logArns = [arn("logs", "log-group", "PaperPilot*", cdk.ArnFormat.COLON_RESOURCE_NAME),
       arn("logs", "log-group", "PaperPilot*:*", cdk.ArnFormat.COLON_RESOURCE_NAME)];
+
+    // ---------------------------------------------------------------- the operator
+    const operatorLogs = new logs.LogGroup(this, "OperatorLogs", {
+      retention: logs.RetentionDays.THREE_MONTHS,
+      removalPolicy: cdk.RemovalPolicy.RETAIN,
+    });
+    this.operatorRole = new iam.Role(this, "OperatorRole", {
+      description: "PaperPilot agent operator: turn the bots' existing schedules on or off only",
+      assumedBy: new iam.ServicePrincipal("lambda.amazonaws.com"),
+      inlinePolicies: {
+        Operator: new iam.PolicyDocument({
+          statements: [
+            new iam.PolicyStatement({ sid: "BotSchedules", resources: scheduleArns,
+              actions: ["scheduler:GetSchedule", "scheduler:UpdateSchedule"] }),
+            new iam.PolicyStatement({ sid: "PassSchedulerRoles", resources: schedulerRoleArns, actions: ["iam:PassRole"],
+              conditions: { StringEquals: { "iam:PassedToService": "scheduler.amazonaws.com" } } }),
+            new iam.PolicyStatement({ sid: "OwnLogs", resources: [operatorLogs.logGroupArn, `${operatorLogs.logGroupArn}:*`],
+              actions: ["logs:CreateLogStream", "logs:PutLogEvents"] }),
+            new iam.PolicyStatement({ sid: "DenyOutright", effect: iam.Effect.DENY, resources: ["*"],
+              actions: OPERATOR_DENIED_ACTIONS }),
+            new iam.PolicyStatement({ sid: "DenyKillSwitchWrites", effect: iam.Effect.DENY, resources: killSwitchArns,
+              actions: KILL_SWITCH_DENIED_ACTIONS }),
+            new iam.PolicyStatement({ sid: "DenyOtherPassRole", effect: iam.Effect.DENY, actions: ["iam:PassRole"],
+              notResources: schedulerRoleArns }),
+            new iam.PolicyStatement({ sid: "DenyPassRoleElsewhere", effect: iam.Effect.DENY, actions: ["iam:PassRole"],
+              resources: ["*"], conditions: { StringNotEquals: { "iam:PassedToService": "scheduler.amazonaws.com" } } }),
+          ],
+        }),
+      },
+    });
+    const pinned = [
+      ...daily.map((name) => ({ group: "default", name, role_arn: schedulerRoleArns[0],
+        target_arn: fnArn(props.dailyFunctionName) })),
+      ...INTRADAY_SCHEDULE_NAMES.map((name) => ({ group: INTRADAY_SCHEDULE_GROUP, name, role_arn: schedulerRoleArns[1],
+        target_function_arn: fnArn(WORKER_NAME) })),
+    ];
+    this.operator = new lambda.Function(this, "Operator", {
+      functionName: OPERATOR_FUNCTION_NAME,
+      description: "PaperPilot agent operator: the agent's only write; turns bot schedules on or off within fixed rules",
+      runtime: lambda.Runtime.PYTHON_3_13,
+      architecture: lambda.Architecture.ARM_64,
+      handler: "handler.handler",
+      code: lambda.Code.fromAsset(OPERATOR_DIR, { exclude: ["__pycache__", "*.pyc"] }),
+      role: this.operatorRole,
+      timeout: cdk.Duration.seconds(30),
+      memorySize: 128,
+      environment: {
+        SCHEDULES: this.toJsonString(pinned),
+        MIN_INTERVAL_SECONDS: String(OPERATOR_MIN_INTERVAL_SECONDS),
+      },
+      logGroup: operatorLogs,
+    });
 
     // ---------------------------------------------------------------- the agent
     this.agentUser = new iam.User(this, "AgentUser", { userName: AGENT_USER_NAME });
     this.agentRole = new iam.Role(this, "AgentRole", {
       roleName: AGENT_ROLE_NAME,
-      description: "PaperPilot local agent: read the stacks, update bot code and schedules only",
+      description: "PaperPilot local agent: read the stacks; its only write is invoking the operator",
       assumedBy: new iam.ArnPrincipal(this.agentUser.userArn),
       maxSessionDuration: cdk.Duration.hours(1),
       inlinePolicies: {
@@ -221,15 +297,11 @@ export class AgentAccessStack extends cdk.Stack {
               "lambda:GetFunction", "lambda:GetFunctionConfiguration", "lambda:ListVersionsByFunction",
               "lambda:ListAliases", "lambda:GetPolicy", "lambda:GetFunctionConcurrency",
               "lambda:GetFunctionEventInvokeConfig", "lambda:ListFunctionEventInvokeConfigs"] }),
-            // The daily schedules invoke the unqualified function, so new code runs on the next run.
-            new iam.PolicyStatement({ sid: "UpdateDailyBotCode", resources: [dailyFnArn],
-              actions: ["lambda:UpdateFunctionCode"] }),
+            // The agent's one write: ask the operator for a schedule change.
+            new iam.PolicyStatement({ sid: "InvokeOperator", resources: [operatorArn],
+              actions: ["lambda:InvokeFunction"] }),
             new iam.PolicyStatement({ sid: "ReadSchedules", resources: scheduleReadArns,
               actions: ["scheduler:GetSchedule", "scheduler:GetScheduleGroup"] }),
-            new iam.PolicyStatement({ sid: "UpdateBotSchedules", resources: scheduleArns,
-              actions: ["scheduler:UpdateSchedule"] }),
-            new iam.PolicyStatement({ sid: "PassSchedulerRoles", resources: schedulerRoleArns, actions: ["iam:PassRole"],
-              conditions: { StringEquals: { "iam:PassedToService": "scheduler.amazonaws.com" } } }),
             new iam.PolicyStatement({ sid: "ReadBotTables", resources: tableArns, actions: [
               "dynamodb:DescribeTable", "dynamodb:GetItem", "dynamodb:BatchGetItem", "dynamodb:Query", "dynamodb:Scan"] }),
             new iam.PolicyStatement({ sid: "ReadKillSwitches", resources: killSwitchArns,
@@ -238,16 +310,10 @@ export class AgentAccessStack extends cdk.Stack {
               "logs:DescribeLogStreams", "logs:GetLogEvents", "logs:FilterLogEvents", "logs:StartQuery"] }),
             new iam.PolicyStatement({ sid: "DenyOutright", effect: iam.Effect.DENY, resources: ["*"],
               actions: AGENT_DENIED_ACTIONS }),
-            // The worker's code and versions change only through a reviewed PR and deploy.
-            new iam.PolicyStatement({ sid: "DenyWorkerCode", effect: iam.Effect.DENY, resources: workerArns,
-              actions: ["lambda:UpdateFunctionCode"] }),
+            new iam.PolicyStatement({ sid: "DenyInvokeExceptOperator", effect: iam.Effect.DENY,
+              actions: ["lambda:InvokeFunction"], notResources: [operatorArn] }),
             new iam.PolicyStatement({ sid: "DenyKillSwitchWrites", effect: iam.Effect.DENY, resources: killSwitchArns,
               actions: KILL_SWITCH_DENIED_ACTIONS }),
-            // PassRole only for the two scheduler roles, by exact ARN, only to the Scheduler service.
-            new iam.PolicyStatement({ sid: "DenyOtherPassRole", effect: iam.Effect.DENY, actions: ["iam:PassRole"],
-              notResources: schedulerRoleArns }),
-            new iam.PolicyStatement({ sid: "DenyPassRoleElsewhere", effect: iam.Effect.DENY, actions: ["iam:PassRole"],
-              resources: ["*"], conditions: { StringNotEquals: { "iam:PassedToService": "scheduler.amazonaws.com" } } }),
           ],
         }),
       },
@@ -315,31 +381,35 @@ export class AgentAccessStack extends cdk.Stack {
     });
     action.addDependency(budget);
 
-    // Least-privilege guard at synth time: the agent role's own policies may allow only the
-    // actions above, never "*", and it takes no managed policies (the freeze is attached by AWS
-    // Budgets at run time, not here).
+    // Least-privilege guard at synth time: the agent's and the operator's own policies may allow
+    // only the actions on their lists, never NotAction/NotResource, and neither takes a managed
+    // policy (the freeze is attached by AWS Budgets at run time, not here).
     this.node.addValidation({
       validate: () => {
         const errors: string[] = [];
-        const allowed = new Set(AGENT_ALLOWED_ACTIONS);
-        const cfnRole = this.agentRole.node.defaultChild as iam.CfnRole;
-        const docs: any[] = (this.resolve(cfnRole.policies) ?? []).map((p: any) => p.policyDocument ?? p.PolicyDocument);
-        const roleRef = JSON.stringify(this.resolve(this.agentRole.roleName));
-        for (const c of this.node.findAll()) {
-          if (c instanceof iam.CfnPolicy && JSON.stringify(this.resolve(c.roles) ?? []).includes(roleRef)) {
-            docs.push(this.resolve(c.policyDocument));
-          }
-        }
-        for (const doc of docs) {
-          for (const st of (doc?.Statement ?? [])) {
-            if (st.Effect !== "Allow") continue;
-            if (st.NotAction !== undefined || st.NotResource !== undefined) errors.push("agent role may not allow NotAction or NotResource");
-            for (const a of ([] as string[]).concat(st.Action ?? [])) {
-              if (!allowed.has(a)) errors.push(`agent role may not allow ${a}`);
+        const guard = (role: iam.Role, list: string[], label: string) => {
+          const allowed = new Set(list);
+          const cfnRole = role.node.defaultChild as iam.CfnRole;
+          const docs: any[] = (this.resolve(cfnRole.policies) ?? []).map((p: any) => p.policyDocument ?? p.PolicyDocument);
+          const roleRef = JSON.stringify(this.resolve(role.roleName));
+          for (const c of this.node.findAll()) {
+            if (c instanceof iam.CfnPolicy && JSON.stringify(this.resolve(c.roles) ?? []).includes(roleRef)) {
+              docs.push(this.resolve(c.policyDocument));
             }
           }
-        }
-        if ((this.resolve(cfnRole.managedPolicyArns) ?? []).length > 0) errors.push("agent role takes no managed policies");
+          for (const doc of docs) {
+            for (const st of (doc?.Statement ?? [])) {
+              if (st.Effect !== "Allow") continue;
+              if (st.NotAction !== undefined || st.NotResource !== undefined) errors.push(`${label} may not allow NotAction or NotResource`);
+              for (const a of ([] as string[]).concat(st.Action ?? [])) {
+                if (!allowed.has(a)) errors.push(`${label} may not allow ${a}`);
+              }
+            }
+          }
+          if ((this.resolve(cfnRole.managedPolicyArns) ?? []).length > 0) errors.push(`${label} takes no managed policies`);
+        };
+        guard(this.agentRole, AGENT_ALLOWED_ACTIONS, "agent role");
+        guard(this.operatorRole, OPERATOR_ALLOWED_ACTIONS, "operator role");
         return errors;
       },
     });
@@ -348,5 +418,6 @@ export class AgentAccessStack extends cdk.Stack {
     new cdk.CfnOutput(this, "AgentRoleArn", { value: this.agentRole.roleArn });
     new cdk.CfnOutput(this, "FreezePolicyArn", { value: this.freezePolicy.managedPolicyArn });
     new cdk.CfnOutput(this, "BudgetName", { value: BUDGET_NAME });
+    new cdk.CfnOutput(this, "OperatorFunctionName", { value: this.operator.functionName });
   }
 }

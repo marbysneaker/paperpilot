@@ -6,6 +6,7 @@ import { Match, Template } from "aws-cdk-lib/assertions";
 import { INTRADAY_SCHEDULE_NAMES } from "../lib/intraday-schedules-stack";
 import {
   AGENT_ALLOWED_ACTIONS, AGENT_ROLE_NAME, AGENT_USER_NAME, AgentAccessStack, BUDGET_NAME, FREEZE_POLICY_NAME,
+  OPERATOR_ALLOWED_ACTIONS, OPERATOR_FUNCTION_NAME,
 } from "../lib/agent-access-stack";
 
 const PROPS = { notifyEmail: "alerts@example.com", dailyFunctionName: "PaperPilot-WeeklyPaperTrade-TEST",
@@ -18,7 +19,7 @@ const flat = (v: any): string => typeof v === "string" ? v
   : v?.["Fn::Join"] ? v["Fn::Join"][1].map(flat).join(v["Fn::Join"][0])
   : v?.Ref ? `{${v.Ref}}` : JSON.stringify(v);
 const resources = (s: any): string[] => ([] as any[]).concat(s.Resource ?? []).map(flat);
-const WRITE = /^(lambda:(Update|Publish|Put|Delete|Create|Add|Remove)|scheduler:(Update|Create|Delete)|iam:PassRole|dynamodb:(Put|Update|Delete|BatchWrite|Transact)|ssm:(Put|Delete|Label))/;
+const WRITE = /^(lambda:(Update|Publish|Put|Delete|Create|Add|Remove|Invoke)|scheduler:(Update|Create|Delete)|iam:PassRole|dynamodb:(Put|Update|Delete|BatchWrite|Transact)|ssm:(Put|Delete|Label))/;
 
 function stack(props: Record<string, unknown> = {}) {
   const app = new cdk.App({ context: { "aws:cdk:bundling-stacks": [] } });
@@ -26,8 +27,8 @@ function stack(props: Record<string, unknown> = {}) {
 }
 const synth = (props: Record<string, unknown> = {}) => Template.fromStack(stack(props));
 
-function agentStatements(t: Template): any[] {
-  const roles = t.findResources("AWS::IAM::Role", { Properties: { RoleName: AGENT_ROLE_NAME } });
+function roleStatements(t: Template, match: Record<string, unknown>): any[] {
+  const roles = t.findResources("AWS::IAM::Role", { Properties: match });
   assert.equal(Object.keys(roles).length, 1);
   const [id, role] = Object.entries(roles)[0] as [string, any];
   assert.equal(role.Properties.ManagedPolicyArns, undefined);
@@ -37,6 +38,9 @@ function agentStatements(t: Template): any[] {
   }
   return out;
 }
+const agentStatements = (t: Template) => roleStatements(t, { RoleName: AGENT_ROLE_NAME });
+const operatorStatements = (t: Template) => roleStatements(t,
+  { Description: "PaperPilot agent operator: turn the bots' existing schedules on or off only" });
 const actions = (s: any) => ([] as string[]).concat(s.Action ?? []);
 const bySid = (statements: any[], sid: string) => {
   const s = statements.find((x) => x.Sid === sid);
@@ -56,15 +60,16 @@ test("agent role allows only the listed actions, never a wildcard action", () =>
   }
 });
 
-test("agent role denies IAM, STS, secrets, billing, stack and table deletes, invokes and config changes", () => {
+test("agent role denies IAM, STS, secrets, billing, stack and table deletes, raw writes and config changes", () => {
   const deny = bySid(agentStatements(synth()), "DenyOutright");
   assert.equal(deny.Effect, "Deny");
   assert.equal(deny.Resource, "*");
-  for (const a of ["iam:Attach*", "iam:Detach*", "iam:Create*", "iam:Put*", "sts:*", "secretsmanager:*",
+  for (const a of ["iam:Attach*", "iam:Detach*", "iam:Create*", "iam:Put*", "iam:PassRole", "sts:*", "secretsmanager:*",
     "organizations:*", "account:*", "budgets:*", "aws-portal:*", "billing:*", "cloudformation:Delete*",
     "cloudformation:Execute*", "cloudformation:Update*", "dynamodb:DeleteTable", "lambda:DeleteFunction",
-    "lambda:InvokeFunction", "lambda:UpdateFunctionConfiguration", "lambda:PutFunctionConcurrency",
-    "lambda:AddPermission", "scheduler:DeleteSchedule", "scheduler:CreateSchedule", "cloudtrail:StopLogging"]) {
+    "lambda:UpdateFunctionCode", "lambda:UpdateFunctionConfiguration", "lambda:PutFunctionConcurrency",
+    "lambda:PublishVersion", "lambda:AddPermission", "scheduler:UpdateSchedule", "scheduler:DeleteSchedule",
+    "scheduler:CreateSchedule", "cloudtrail:StopLogging"]) {
     assert.ok(actions(deny).includes(a), a);
   }
 });
@@ -82,49 +87,48 @@ test("kill-switch parameters can be read but never written", () => {
   assert.match(text, /parameter\/paperpilot\/kill-switch/);
   assert.match(text, /parameter\/paperpilot\/intraday\/kill-switch/);
   assert.deepEqual(read.Resource, deny.Resource);
+  assert.deepEqual(bySid(operatorStatements(synth()), "DenyKillSwitchWrites").Resource, deny.Resource);
 });
 
-test("writes reach only the daily bot's code and the bots' existing schedules, by exact ARN", () => {
+test("the agent's only write is invoking the operator, and it can invoke nothing else", () => {
   const statements = agentStatements(synth());
   const writes = statements.filter((x) => x.Effect === "Allow" && actions(x).some((a) => WRITE.test(a)));
-  assert.deepEqual(writes.map((x) => x.Sid).sort(), ["PassSchedulerRoles", "UpdateBotSchedules", "UpdateDailyBotCode"]);
-  for (const w of writes) {
-    for (const r of resources(w)) assert.ok(!r.includes("*"), `${w.Sid} has a wildcard: ${r}`);
-  }
-  const code = bySid(statements, "UpdateDailyBotCode");
-  assert.deepEqual(actions(code), ["lambda:UpdateFunctionCode"]);
-  assert.deepEqual(resources(code).map((r) => r.split(":").pop()), ["PaperPilot-WeeklyPaperTrade-TEST"]);
-  const sched = bySid(statements, "UpdateBotSchedules");
-  assert.deepEqual(actions(sched), ["scheduler:UpdateSchedule"]);
-  assert.deepEqual(resources(sched).map((r) => r.split(":schedule/").pop()).sort(), [
-    ...PROPS.dailyScheduleNames.map((n) => `default/${n}`),
-    ...INTRADAY_SCHEDULE_NAMES.map((n) => `paperpilot-intraday-paper/${n}`),
-  ].sort());
-  assert.equal(INTRADAY_SCHEDULE_NAMES.length, 9);
+  assert.deepEqual(writes.map((x) => x.Sid), ["InvokeOperator"]);
+  const invoke = bySid(statements, "InvokeOperator");
+  assert.deepEqual(actions(invoke), ["lambda:InvokeFunction"]);
+  assert.deepEqual(resources(invoke).map((r) => r.split(":function:").pop()), [OPERATOR_FUNCTION_NAME]);
+  const other = bySid(statements, "DenyInvokeExceptOperator");
+  assert.equal(other.Effect, "Deny");
+  assert.deepEqual(actions(other), ["lambda:InvokeFunction"]);
+  assert.deepEqual(other.NotResource, invoke.Resource);
   const tables = bySid(statements, "ReadBotTables");
   assert.ok(actions(tables).every((a) => !WRITE.test(a)));
   assert.match(JSON.stringify(tables.Resource), /PaperPilot-AuditTable-TEST/);
 });
 
-test("no new Lambda versions and no worker code changes: worker rollout stays on the reviewed path", () => {
-  const statements = agentStatements(synth());
-  const allowed = statements.filter((x) => x.Effect === "Allow").flatMap(actions);
-  for (const a of ["lambda:PublishVersion", "lambda:PutFunctionEventInvokeConfig", "lambda:UpdateFunctionEventInvokeConfig"]) {
-    assert.ok(!allowed.includes(a), a);
-    assert.ok(!AGENT_ALLOWED_ACTIONS.includes(a), a);
-    assert.ok(actions(bySid(statements, "DenyOutright")).includes(a), a);
+test("operator role writes only the bots' twelve schedules, by exact ARN, and changes no code", () => {
+  const statements = operatorStatements(synth());
+  for (const s of statements.filter((x) => x.Effect === "Allow")) {
+    for (const a of actions(s)) assert.ok(OPERATOR_ALLOWED_ACTIONS.includes(a), a);
   }
-  const deny = bySid(statements, "DenyWorkerCode");
-  assert.equal(deny.Effect, "Deny");
-  assert.deepEqual(actions(deny), ["lambda:UpdateFunctionCode"]);
-  assert.ok(resources(deny).some((r) => r.endsWith("function:paperpilot-intraday-paper")));
-  assert.ok(resources(deny).some((r) => r.endsWith("function:paperpilot-intraday-paper:*")));
-  const code = JSON.stringify(bySid(statements, "UpdateDailyBotCode").Resource);
-  assert.ok(!code.includes("paperpilot-intraday-paper"));
+  const sched = bySid(statements, "BotSchedules");
+  assert.deepEqual(actions(sched).sort(), ["scheduler:GetSchedule", "scheduler:UpdateSchedule"]);
+  const arns = resources(sched);
+  for (const r of arns) assert.ok(!r.includes("*"), r);
+  assert.deepEqual(arns.map((r) => r.split(":schedule/").pop()).sort(), [
+    ...PROPS.dailyScheduleNames.map((n) => `default/${n}`),
+    ...INTRADAY_SCHEDULE_NAMES.map((n) => `paperpilot-intraday-paper/${n}`),
+  ].sort());
+  assert.equal(INTRADAY_SCHEDULE_NAMES.length, 9);
+  const deny = bySid(statements, "DenyOutright");
+  for (const a of ["lambda:InvokeFunction", "lambda:UpdateFunctionCode", "lambda:PublishVersion", "iam:Attach*",
+    "secretsmanager:*", "scheduler:DeleteSchedule", "scheduler:CreateSchedule", "dynamodb:PutItem"]) {
+    assert.ok(actions(deny).includes(a), a);
+  }
 });
 
-test("PassRole is fenced to the two exact scheduler roles and the Scheduler service", () => {
-  const statements = agentStatements(synth());
+test("operator PassRole is fenced to the two exact scheduler roles and the Scheduler service", () => {
+  const statements = operatorStatements(synth());
   const pass = bySid(statements, "PassSchedulerRoles");
   assert.deepEqual(pass.Condition, { StringEquals: { "iam:PassedToService": "scheduler.amazonaws.com" } });
   assert.deepEqual(resources(pass).map((r) => r.split(":role/").pop()).sort(),
@@ -134,6 +138,29 @@ test("PassRole is fenced to the two exact scheduler roles and the Scheduler serv
   assert.deepEqual(other.NotResource, pass.Resource);
   const elsewhere = bySid(statements, "DenyPassRoleElsewhere");
   assert.deepEqual(elsewhere.Condition, { StringNotEquals: { "iam:PassedToService": "scheduler.amazonaws.com" } });
+});
+
+test("the operator is pinned to each schedule's bot target and role", () => {
+  const t = synth();
+  const fns = t.findResources("AWS::Lambda::Function", { Properties: { FunctionName: OPERATOR_FUNCTION_NAME } });
+  assert.equal(Object.keys(fns).length, 1);
+  const fn = Object.values(fns)[0] as any;
+  assert.equal(fn.Properties.Handler, "handler.handler");
+  assert.equal(fn.Properties.Environment.Variables.MIN_INTERVAL_SECONDS, "600");
+  const pinned = JSON.parse(flat(fn.Properties.Environment.Variables.SCHEDULES));
+  assert.equal(pinned.length, 12);
+  for (const p of pinned) {
+    if (p.group === "default") {
+      assert.ok(PROPS.dailyScheduleNames.includes(p.name), p.name);
+      assert.match(p.target_arn, /:function:PaperPilot-WeeklyPaperTrade-TEST$/);
+      assert.match(p.role_arn, /:role\/PaperPilot-SchedulerRole-TEST$/);
+    } else {
+      assert.equal(p.group, "paperpilot-intraday-paper");
+      assert.ok(INTRADAY_SCHEDULE_NAMES.includes(p.name), p.name);
+      assert.match(p.target_function_arn, /:function:paperpilot-intraday-paper$/);
+      assert.match(p.role_arn, /:role\/PaperPilotIntradaySchedules-SchedulerRole-TEST$/);
+    }
+  }
 });
 
 test("the agent user can only assume the agent role, and the role trusts only that user", () => {
@@ -220,13 +247,17 @@ test("synth refuses a permission added to the agent role that isn't on the list"
   const s2 = stack();
   s2.agentRole.addManagedPolicy(iam.ManagedPolicy.fromAwsManagedPolicyName("AdministratorAccess"));
   assert.throws(() => cdk.App.of(s2)!.synth(), /takes no managed policies/);
+  const s3 = stack();
+  s3.operatorRole.addToPolicy(new iam.PolicyStatement({ actions: ["lambda:UpdateFunctionCode"], resources: ["*"] }));
+  assert.throws(() => cdk.App.of(s3)!.synth(), /operator role may not allow lambda:UpdateFunctionCode/);
 });
 
 test("the stack has termination protection and creates no bot resources or access keys", () => {
   const s = stack();
   assert.equal(s.terminationProtection, true);
   const t = Template.fromStack(s);
-  for (const type of ["AWS::Lambda::Function", "AWS::Scheduler::Schedule", "AWS::SSM::Parameter",
+  t.resourceCountIs("AWS::Lambda::Function", 1); // the operator, and nothing else
+  for (const type of ["AWS::Scheduler::Schedule", "AWS::SSM::Parameter",
     "AWS::DynamoDB::Table", "AWS::SecretsManager::Secret", "AWS::IAM::AccessKey"]) {
     t.resourceCountIs(type, 0);
   }
