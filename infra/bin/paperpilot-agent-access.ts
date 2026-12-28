@@ -11,6 +11,11 @@ new AgentAccessStack(app, "PaperPilotAgentAccess", {
   dailyFunctionName: ctx("dailyFunction"),
   dailyTableName: ctx("dailyTable"),
   intradayTableName: ctx("intradayTable"),
+  // Comma-separated: the PaperPilot stack's three schedule names (default group).
+  dailyScheduleNames: ctx("dailySchedules") === undefined ? undefined as any
+    : String(ctx("dailySchedules")).split(",").map((n) => n.trim()).filter((n) => n !== ""),
+  dailySchedulerRoleName: ctx("dailySchedulerRole"),
+  intradaySchedulerRoleName: ctx("intradaySchedulerRole"),
   monthlyLimitUsd: ctx("monthlyLimit") === undefined ? undefined : Number(ctx("monthlyLimit")),
   env: { account: process.env.CDK_DEFAULT_ACCOUNT, region: process.env.CDK_DEFAULT_REGION },
 });

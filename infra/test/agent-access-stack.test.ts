@@ -3,12 +3,22 @@ import * as assert from "node:assert/strict";
 import * as cdk from "aws-cdk-lib";
 import * as iam from "aws-cdk-lib/aws-iam";
 import { Match, Template } from "aws-cdk-lib/assertions";
+import { INTRADAY_SCHEDULE_NAMES } from "../lib/intraday-schedules-stack";
 import {
   AGENT_ALLOWED_ACTIONS, AGENT_ROLE_NAME, AGENT_USER_NAME, AgentAccessStack, BUDGET_NAME, FREEZE_POLICY_NAME,
 } from "../lib/agent-access-stack";
 
 const PROPS = { notifyEmail: "alerts@example.com", dailyFunctionName: "PaperPilot-WeeklyPaperTrade-TEST",
-  dailyTableName: "PaperPilot-AuditTable-TEST", intradayTableName: "PaperPilotIntradayWorker-StateTable-TEST" };
+  dailyTableName: "PaperPilot-AuditTable-TEST", intradayTableName: "PaperPilotIntradayWorker-StateTable-TEST",
+  dailyScheduleNames: ["PaperPilot-AfterClose-TEST", "PaperPilot-PreOpenRetry-TEST", "PaperPilot-PreOpenCheck-TEST"],
+  dailySchedulerRoleName: "PaperPilot-SchedulerRole-TEST",
+  intradaySchedulerRoleName: "PaperPilotIntradaySchedules-SchedulerRole-TEST" };
+/** Renders a token-joined ARN, e.g. {"Fn::Join": ["", ["arn:", {Ref: "AWS::Partition"}, ...]]}, as text. */
+const flat = (v: any): string => typeof v === "string" ? v
+  : v?.["Fn::Join"] ? v["Fn::Join"][1].map(flat).join(v["Fn::Join"][0])
+  : v?.Ref ? `{${v.Ref}}` : JSON.stringify(v);
+const resources = (s: any): string[] => ([] as any[]).concat(s.Resource ?? []).map(flat);
+const WRITE = /^(lambda:(Update|Publish|Put|Delete|Create|Add|Remove)|scheduler:(Update|Create|Delete)|iam:PassRole|dynamodb:(Put|Update|Delete|BatchWrite|Transact)|ssm:(Put|Delete|Label))/;
 
 function stack(props: Record<string, unknown> = {}) {
   const app = new cdk.App({ context: { "aws:cdk:bundling-stacks": [] } });
@@ -74,26 +84,51 @@ test("kill-switch parameters can be read but never written", () => {
   assert.deepEqual(read.Resource, deny.Resource);
 });
 
-test("writes reach only the two bots' code and their existing schedules", () => {
+test("writes reach only the daily bot's code and the bots' existing schedules, by exact ARN", () => {
   const statements = agentStatements(synth());
-  const code = JSON.stringify(bySid(statements, "UpdateBotCode").Resource);
-  assert.match(code, /function:PaperPilot-WeeklyPaperTrade-TEST/);
-  assert.match(code, /function:paperpilot-intraday-paper/);
-  assert.ok(!code.includes('"*"'));
-  const sched = JSON.stringify(bySid(statements, "UpdateBotSchedules").Resource);
-  assert.match(sched, /schedule\/default\/PaperPilot-\*/);
-  assert.match(sched, /schedule\/paperpilot-intraday-paper\/\*/);
+  const writes = statements.filter((x) => x.Effect === "Allow" && actions(x).some((a) => WRITE.test(a)));
+  assert.deepEqual(writes.map((x) => x.Sid).sort(), ["PassSchedulerRoles", "UpdateBotSchedules", "UpdateDailyBotCode"]);
+  for (const w of writes) {
+    for (const r of resources(w)) assert.ok(!r.includes("*"), `${w.Sid} has a wildcard: ${r}`);
+  }
+  const code = bySid(statements, "UpdateDailyBotCode");
+  assert.deepEqual(actions(code), ["lambda:UpdateFunctionCode"]);
+  assert.deepEqual(resources(code).map((r) => r.split(":").pop()), ["PaperPilot-WeeklyPaperTrade-TEST"]);
+  const sched = bySid(statements, "UpdateBotSchedules");
+  assert.deepEqual(actions(sched), ["scheduler:UpdateSchedule"]);
+  assert.deepEqual(resources(sched).map((r) => r.split(":schedule/").pop()).sort(), [
+    ...PROPS.dailyScheduleNames.map((n) => `default/${n}`),
+    ...INTRADAY_SCHEDULE_NAMES.map((n) => `paperpilot-intraday-paper/${n}`),
+  ].sort());
+  assert.equal(INTRADAY_SCHEDULE_NAMES.length, 9);
   const tables = bySid(statements, "ReadBotTables");
-  assert.ok(actions(tables).every((a) => !/Put|Update|Delete|Write/.test(a)));
+  assert.ok(actions(tables).every((a) => !WRITE.test(a)));
   assert.match(JSON.stringify(tables.Resource), /PaperPilot-AuditTable-TEST/);
 });
 
-test("PassRole is fenced to the two scheduler roles and the Scheduler service", () => {
+test("no new Lambda versions and no worker code changes: worker rollout stays on the reviewed path", () => {
+  const statements = agentStatements(synth());
+  const allowed = statements.filter((x) => x.Effect === "Allow").flatMap(actions);
+  for (const a of ["lambda:PublishVersion", "lambda:PutFunctionEventInvokeConfig", "lambda:UpdateFunctionEventInvokeConfig"]) {
+    assert.ok(!allowed.includes(a), a);
+    assert.ok(!AGENT_ALLOWED_ACTIONS.includes(a), a);
+    assert.ok(actions(bySid(statements, "DenyOutright")).includes(a), a);
+  }
+  const deny = bySid(statements, "DenyWorkerCode");
+  assert.equal(deny.Effect, "Deny");
+  assert.deepEqual(actions(deny), ["lambda:UpdateFunctionCode"]);
+  assert.ok(resources(deny).some((r) => r.endsWith("function:paperpilot-intraday-paper")));
+  assert.ok(resources(deny).some((r) => r.endsWith("function:paperpilot-intraday-paper:*")));
+  const code = JSON.stringify(bySid(statements, "UpdateDailyBotCode").Resource);
+  assert.ok(!code.includes("paperpilot-intraday-paper"));
+});
+
+test("PassRole is fenced to the two exact scheduler roles and the Scheduler service", () => {
   const statements = agentStatements(synth());
   const pass = bySid(statements, "PassSchedulerRoles");
   assert.deepEqual(pass.Condition, { StringEquals: { "iam:PassedToService": "scheduler.amazonaws.com" } });
-  assert.match(JSON.stringify(pass.Resource), /role\/PaperPilot-SchedulerRole\*/);
-  assert.match(JSON.stringify(pass.Resource), /role\/PaperPilotIntradaySchedules-SchedulerRole\*/);
+  assert.deepEqual(resources(pass).map((r) => r.split(":role/").pop()).sort(),
+    ["PaperPilot-SchedulerRole-TEST", "PaperPilotIntradaySchedules-SchedulerRole-TEST"]);
   const other = bySid(statements, "DenyOtherPassRole");
   assert.equal(other.Effect, "Deny");
   assert.deepEqual(other.NotResource, pass.Resource);
@@ -203,6 +238,12 @@ test("bad inputs are refused", () => {
   assert.throws(() => stack({ dailyFunctionName: undefined }), /dailyFunctionName is required/);
   assert.throws(() => stack({ dailyTableName: "a b" }), /dailyTableName is required/);
   assert.throws(() => stack({ intradayTableName: undefined }), /intradayTableName is required/);
+  assert.throws(() => stack({ dailySchedulerRoleName: undefined }), /dailySchedulerRoleName is required/);
+  assert.throws(() => stack({ intradaySchedulerRoleName: "Role*" }), /intradaySchedulerRoleName is required/);
+  assert.throws(() => stack({ dailyScheduleNames: undefined }), /dailyScheduleNames is required/);
+  assert.throws(() => stack({ dailyScheduleNames: ["a", "b"] }), /dailyScheduleNames is required/);
+  assert.throws(() => stack({ dailyScheduleNames: ["a", "a", "b"] }), /dailyScheduleNames is required/);
+  assert.throws(() => stack({ dailyScheduleNames: ["a", "b", "PaperPilot-*"] }), /dailyScheduleNames is required/);
   assert.throws(() => stack({ monthlyLimitUsd: 0 }), /monthlyLimitUsd/);
   assert.throws(() => stack({ monthlyLimitUsd: Number.NaN }), /monthlyLimitUsd/);
 });

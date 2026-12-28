@@ -22,6 +22,11 @@ const SCHEDULES = [
   ["RegularFlatCheck", "10 16", "flat_check"],
   ["MissedScanCheck", "0 10", "missed_scan"],
 ] as const;
+/** The fixed names of the intraday schedules, in their own group. */
+export const INTRADAY_SCHEDULE_NAMES = SCHEDULES.map(([id]) => scheduleName(id));
+function scheduleName(id: string): string {
+  return `paperpilot-intraday-${id.replace(/([a-z])([A-Z])/g, "$1-$2").toLowerCase()}`;
+}
 
 export class IntradaySchedulesStack extends cdk.Stack {
   constructor(scope: Construct, id: string, props: cdk.StackProps = {}) {
@@ -77,7 +82,7 @@ export class IntradaySchedulesStack extends cdk.Stack {
     for (const [id, time, mode] of SCHEDULES) {
       const schedule = new scheduler.CfnSchedule(this, id, {
         groupName: group.ref,
-        name: `paperpilot-intraday-${id.replace(/([a-z])([A-Z])/g, "$1-$2").toLowerCase()}`,
+        name: scheduleName(id),
         description: `PaperPilot Alpaca Paper ${mode}; the worker guards session and timing`,
         scheduleExpression: `cron(${time} ? * MON-FRI *)`,
         scheduleExpressionTimezone: TZ,

@@ -4,25 +4,29 @@ import * as iam from "aws-cdk-lib/aws-iam";
 import { Construct } from "constructs";
 import { KILL_SWITCH_PARAM } from "./paperpilot-stack";
 import { INTRADAY_KILL_SWITCH_PARAM, WORKER_NAME } from "./intraday-worker-stack";
-import { INTRADAY_SCHEDULE_GROUP } from "./intraday-schedules-stack";
+import { INTRADAY_SCHEDULE_GROUP, INTRADAY_SCHEDULE_NAMES } from "./intraday-schedules-stack";
 
 /**
  * A fenced-in AWS identity for a future local agent (an LLM on marby's desktop) that
  * looks after PaperPilot without a human in the loop, plus a monthly cost budget that
- * freezes that identity when actual spend reaches the limit.
+ * freezes that identity's credentials when actual spend reaches the limit. The freeze stops
+ * the agent; it is not a spend cap, and it doesn't undo what the agent already changed.
  *
  * Who is who:
  *   - AGENT_USER_NAME: an IAM user with no password and no keys. Its only right is to
  *     assume the agent role. marby creates its access key by hand, for the desktop.
  *   - AGENT_ROLE_NAME: what the agent actually works as, in short sessions. It can read
- *     the PaperPilot stacks and change only the two bots' Lambda code and schedules.
+ *     the PaperPilot stacks, and change only the daily bot's Lambda code and the bots'
+ *     existing schedules, each named by its exact ARN. The intraday worker's code and
+ *     versions stay on the reviewed PR and schedules-stack path.
  *   - FREEZE_POLICY_NAME: deny-all. The budget action attaches it to both the user and the
  *     role when actual spend reaches 100% of the budget. Only a human detaches it.
  *
  * What the agent can never do, whatever else is added: IAM changes (so it can't raise
  * its own access or remove the freeze), STS, Secrets Manager, Organizations, account
  * or billing changes, writes to the kill switches, deleting tables or stacks, any
- * CloudFormation write, invoking a bot, or changing a bot's configuration or concurrency.
+ * CloudFormation write, invoking a bot, changing a bot's configuration or concurrency,
+ * publishing a Lambda version, or changing the intraday worker's code.
  *
  * CI never deploys this stack (scripts/ci_deploy.sh doesn't list it). It is deployed by
  * hand: see docs/agent-access.md.
@@ -35,7 +39,7 @@ export const BUDGET_NAME = "PaperPilotMonthly";
 export const DEFAULT_MONTHLY_LIMIT_USD = 50;
 /** Email alerts at these percentages of the monthly limit (actual spend). */
 export const ALERT_PERCENTS = [80, 100];
-/** The freeze runs when actual spend reaches this percentage. */
+/** The credential freeze runs when actual spend reaches this percentage. */
 export const FREEZE_PERCENT = 100;
 
 /** Every action the agent role's own policies may allow. Anything else fails synth. */
@@ -45,16 +49,15 @@ export const AGENT_ALLOWED_ACTIONS = [
   "cloudformation:ListStackResources", "cloudformation:DescribeStackEvents", "cloudformation:GetTemplate",
   "cloudformation:GetTemplateSummary", "cloudformation:ListChangeSets", "cloudformation:DescribeChangeSet",
   "cloudformation:ListStacks",
-  // Lambda: read, plus code updates and new versions on the two bots
+  // Lambda: read both bots; code updates on the daily bot only
   "lambda:ListFunctions", "lambda:GetFunction", "lambda:GetFunctionConfiguration", "lambda:ListVersionsByFunction",
   "lambda:ListAliases", "lambda:GetPolicy", "lambda:GetFunctionConcurrency", "lambda:GetFunctionEventInvokeConfig",
   "lambda:ListFunctionEventInvokeConfigs",
-  "lambda:UpdateFunctionCode", "lambda:PublishVersion",
-  "lambda:PutFunctionEventInvokeConfig", "lambda:UpdateFunctionEventInvokeConfig",
-  // EventBridge Scheduler: read, plus updates to the bots' existing schedules
+  "lambda:UpdateFunctionCode",
+  // EventBridge Scheduler: read, plus updates to the bots' existing schedules, by exact ARN
   "scheduler:ListSchedules", "scheduler:ListScheduleGroups", "scheduler:GetSchedule", "scheduler:GetScheduleGroup",
   "scheduler:UpdateSchedule",
-  // UpdateSchedule needs it: only the two existing scheduler roles, only to the Scheduler service
+  // UpdateSchedule needs it: only the two existing scheduler roles, by exact ARN, only to Scheduler
   "iam:PassRole",
   // DynamoDB: read only, the two bot tables
   "dynamodb:DescribeTable", "dynamodb:GetItem", "dynamodb:BatchGetItem", "dynamodb:Query", "dynamodb:Scan",
@@ -96,6 +99,10 @@ export const AGENT_DENIED_ACTIONS = [
   "lambda:CreateFunctionUrlConfig", "lambda:UpdateFunctionUrlConfig", "lambda:DeleteFunctionUrlConfig",
   "lambda:CreateAlias", "lambda:UpdateAlias", "lambda:DeleteAlias", "lambda:CreateEventSourceMapping",
   "lambda:UpdateEventSourceMapping", "lambda:PutProvisionedConcurrencyConfig",
+  // No new versions: the intraday schedules run a pinned version, switched only by the
+  // reviewed schedules-stack deploy (its delivery role may invoke only that version).
+  "lambda:PublishVersion", "lambda:PutFunctionEventInvokeConfig", "lambda:UpdateFunctionEventInvokeConfig",
+  "lambda:DeleteFunctionEventInvokeConfig",
   // Scheduler: no new or deleted schedules or groups
   "scheduler:CreateSchedule", "scheduler:DeleteSchedule", "scheduler:CreateScheduleGroup",
   "scheduler:DeleteScheduleGroup", "scheduler:TagResource", "scheduler:UntagResource",
@@ -122,6 +129,12 @@ export interface AgentAccessStackProps extends cdk.StackProps {
   readonly dailyTableName: string;
   /** The intraday worker's state table name (PaperPilotIntradayWorker output TableName). Required. */
   readonly intradayTableName: string;
+  /** The daily stack's three schedules, by name, in the default group. Required. */
+  readonly dailyScheduleNames: string[];
+  /** The daily stack's scheduler role name (resource SchedulerRole in PaperPilot). Required. */
+  readonly dailySchedulerRoleName: string;
+  /** The intraday schedules stack's scheduler role name (PaperPilotIntradaySchedules). Required. */
+  readonly intradaySchedulerRoleName: string;
   /** Monthly cost limit in US dollars, for the whole AWS account. Default 50. */
   readonly monthlyLimitUsd?: number;
 }
@@ -134,11 +147,18 @@ export class AgentAccessStack extends cdk.Stack {
   constructor(scope: Construct, id: string, props: AgentAccessStackProps) {
     super(scope, id, { terminationProtection: true, ...props });
     const names: Array<[string, unknown]> = [["dailyFunctionName", props.dailyFunctionName],
-      ["dailyTableName", props.dailyTableName], ["intradayTableName", props.intradayTableName]];
+      ["dailyTableName", props.dailyTableName], ["intradayTableName", props.intradayTableName],
+      ["dailySchedulerRoleName", props.dailySchedulerRoleName],
+      ["intradaySchedulerRoleName", props.intradaySchedulerRoleName]];
     for (const [name, v] of names) {
       if (typeof v !== "string" || !/^[A-Za-z0-9_.-]{3,140}$/.test(v)) {
         throw new Error(`${name} is required: the name from the bot stack's outputs`);
       }
+    }
+    const daily = props.dailyScheduleNames;
+    if (!Array.isArray(daily) || daily.length !== 3 || new Set(daily).size !== 3
+      || !daily.every((n) => typeof n === "string" && /^[A-Za-z0-9_.-]{1,64}$/.test(n))) {
+      throw new Error("dailyScheduleNames is required: the daily stack's three schedule names, comma-separated");
     }
     if (typeof props.notifyEmail !== "string" || !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(props.notifyEmail)) {
       throw new Error("notifyEmail is required: the budget alerts and the freeze notice go there");
@@ -150,26 +170,25 @@ export class AgentAccessStack extends cdk.Stack {
 
     const arn = (service: string, resource: string, resourceName: string, sep?: cdk.ArnFormat) =>
       this.formatArn({ service, resource, resourceName, arnFormat: sep });
-    const fnArns = [props.dailyFunctionName, WORKER_NAME].flatMap((n) => {
-      const a = arn("lambda", "function", n, cdk.ArnFormat.COLON_RESOURCE_NAME);
-      return [a, `${a}:*`];
-    });
-    const workerArns = [arn("lambda", "function", WORKER_NAME, cdk.ArnFormat.COLON_RESOURCE_NAME)]
-      .flatMap((a) => [a, `${a}:*`]);
+    const fnArn = (n: string) => arn("lambda", "function", n, cdk.ArnFormat.COLON_RESOURCE_NAME);
+    const fnArns = [props.dailyFunctionName, WORKER_NAME].flatMap((n) => [fnArn(n), `${fnArn(n)}:*`]);
+    const dailyFnArn = fnArn(props.dailyFunctionName);
+    const workerArns = [fnArn(WORKER_NAME), `${fnArn(WORKER_NAME)}:*`];
     const tableArns = [props.dailyTableName, props.intradayTableName].flatMap((n) => {
       const a = arn("dynamodb", "table", n);
       return [a, `${a}/index/*`];
     });
     const killSwitchArns = [KILL_SWITCH_PARAM, INTRADAY_KILL_SWITCH_PARAM]
       .map((p) => arn("ssm", "parameter", p.replace(/^\//, "")));
-    // The daily schedules live in the default group with CloudFormation-made names that start
-    // with the stack name; the intraday ones in their own group.
-    const scheduleArns = [arn("scheduler", "schedule", "default/PaperPilot-*"),
-      arn("scheduler", "schedule", `${INTRADAY_SCHEDULE_GROUP}/*`)];
-    const scheduleGroupArns = [arn("scheduler", "schedule-group", "default"),
-      arn("scheduler", "schedule-group", INTRADAY_SCHEDULE_GROUP)];
-    const schedulerRoleArns = [`arn:${this.partition}:iam::${this.account}:role/PaperPilot-SchedulerRole*`,
-      `arn:${this.partition}:iam::${this.account}:role/PaperPilotIntradaySchedules-SchedulerRole*`];
+    // Writes name each schedule exactly: the daily ones live in the default group with
+    // CloudFormation-made names (passed in), the intraday ones in their own group with fixed names.
+    const scheduleArns = [...daily.map((n) => arn("scheduler", "schedule", `default/${n}`)),
+      ...INTRADAY_SCHEDULE_NAMES.map((n) => arn("scheduler", "schedule", `${INTRADAY_SCHEDULE_GROUP}/${n}`))];
+    const scheduleReadArns = [arn("scheduler", "schedule", "default/*"),
+      arn("scheduler", "schedule", `${INTRADAY_SCHEDULE_GROUP}/*`),
+      arn("scheduler", "schedule-group", "default"), arn("scheduler", "schedule-group", INTRADAY_SCHEDULE_GROUP)];
+    const schedulerRoleArns = [props.dailySchedulerRoleName, props.intradaySchedulerRoleName]
+      .map((n) => `arn:${this.partition}:iam::${this.account}:role/${n}`);
     const stackArns = [arn("cloudformation", "stack", "PaperPilot*/*")];
     const logArns = [arn("logs", "log-group", "PaperPilot*", cdk.ArnFormat.COLON_RESOURCE_NAME),
       arn("logs", "log-group", "PaperPilot*:*", cdk.ArnFormat.COLON_RESOURCE_NAME)];
@@ -198,12 +217,10 @@ export class AgentAccessStack extends cdk.Stack {
               "lambda:GetFunction", "lambda:GetFunctionConfiguration", "lambda:ListVersionsByFunction",
               "lambda:ListAliases", "lambda:GetPolicy", "lambda:GetFunctionConcurrency",
               "lambda:GetFunctionEventInvokeConfig", "lambda:ListFunctionEventInvokeConfigs"] }),
-            new iam.PolicyStatement({ sid: "UpdateBotCode", resources: fnArns,
-              actions: ["lambda:UpdateFunctionCode", "lambda:PublishVersion"] }),
-            // A new worker version needs its own retry settings, as the worker stack sets them.
-            new iam.PolicyStatement({ sid: "WorkerRetrySettings", resources: workerArns,
-              actions: ["lambda:PutFunctionEventInvokeConfig", "lambda:UpdateFunctionEventInvokeConfig"] }),
-            new iam.PolicyStatement({ sid: "ReadSchedules", resources: [...scheduleArns, ...scheduleGroupArns],
+            // The daily schedules invoke the unqualified function, so new code runs on the next run.
+            new iam.PolicyStatement({ sid: "UpdateDailyBotCode", resources: [dailyFnArn],
+              actions: ["lambda:UpdateFunctionCode"] }),
+            new iam.PolicyStatement({ sid: "ReadSchedules", resources: scheduleReadArns,
               actions: ["scheduler:GetSchedule", "scheduler:GetScheduleGroup"] }),
             new iam.PolicyStatement({ sid: "UpdateBotSchedules", resources: scheduleArns,
               actions: ["scheduler:UpdateSchedule"] }),
@@ -217,9 +234,12 @@ export class AgentAccessStack extends cdk.Stack {
               "logs:DescribeLogStreams", "logs:GetLogEvents", "logs:FilterLogEvents", "logs:StartQuery"] }),
             new iam.PolicyStatement({ sid: "DenyOutright", effect: iam.Effect.DENY, resources: ["*"],
               actions: AGENT_DENIED_ACTIONS }),
+            // The worker's code and versions change only through a reviewed PR and deploy.
+            new iam.PolicyStatement({ sid: "DenyWorkerCode", effect: iam.Effect.DENY, resources: workerArns,
+              actions: ["lambda:UpdateFunctionCode"] }),
             new iam.PolicyStatement({ sid: "DenyKillSwitchWrites", effect: iam.Effect.DENY, resources: killSwitchArns,
               actions: KILL_SWITCH_DENIED_ACTIONS }),
-            // PassRole only for the two scheduler roles, only to the Scheduler service.
+            // PassRole only for the two scheduler roles, by exact ARN, only to the Scheduler service.
             new iam.PolicyStatement({ sid: "DenyOtherPassRole", effect: iam.Effect.DENY, actions: ["iam:PassRole"],
               notResources: schedulerRoleArns }),
             new iam.PolicyStatement({ sid: "DenyPassRoleElsewhere", effect: iam.Effect.DENY, actions: ["iam:PassRole"],
@@ -236,7 +256,7 @@ export class AgentAccessStack extends cdk.Stack {
     // ---------------------------------------------------------------- the freeze
     this.freezePolicy = new iam.ManagedPolicy(this, "FreezePolicy", {
       managedPolicyName: FREEZE_POLICY_NAME,
-      description: "Attached by the PaperPilot budget action: denies the local agent everything",
+      description: "Attached by the PaperPilot budget action: freezes the local agent's credentials",
       statements: [new iam.PolicyStatement({ sid: "FreezeEverything", effect: iam.Effect.DENY,
         actions: ["*"], resources: ["*"] })],
     });
