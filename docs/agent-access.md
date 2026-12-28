@@ -10,8 +10,9 @@ freezes that identity's credentials when actual spend reaches the limit.
 does not undo code or schedule changes the agent already made, and it does not stop the bots
 or anything else in the account from spending.
 
-CI never deploys this stack: `scripts/ci_deploy.sh` doesn't list it, and the CloudFormation
-role CI uses can't create IAM anyway. It is deployed by hand, once, by marby.
+CI never deploys this stack: `scripts/ci_deploy.sh` doesn't list it, so it refuses the stack
+name. (CI can create IAM in general: the dashboard stack it may create has a role.) This stack
+is deployed by hand, once, by marby.
 
 ## What it creates
 
@@ -53,10 +54,31 @@ are already open, so a running agent is stopped on its next call.
 Denied outright, whatever else is attached later: IAM writes (so it can't raise its own
 access or detach the freeze), all of STS, Secrets Manager, Organizations, account settings,
 budgets and billing, every CloudFormation write (no deploys, no stack deletes), table deletes
-or changes and item writes, creating or deleting functions or schedules, **invoking** a bot,
-changing a bot's configuration (environment, role, timeout), concurrency, aliases or
-permissions, publishing versions, changing the intraday worker's code, changing alarms, alert subscriptions, log retention or CloudTrail, and any write
-to `/paperpilot/kill-switch` or `/paperpilot/intraday/kill-switch`.
+or changes and item writes, creating or deleting functions, creating or deleting schedules
+with the create and delete calls, **invoking** a bot, changing a bot's configuration
+(environment, role, timeout), concurrency, aliases or permissions, the `PublishVersion` call,
+changing the intraday worker's code, changing alarms, alert subscriptions, log retention or
+CloudTrail, and any write to `/paperpilot/kill-switch` or `/paperpilot/intraday/kill-switch`.
+
+### Gaps IAM can't close (accepted risks while the agent has raw writes)
+
+IAM can only allow or deny a whole API call. It can't limit the fields inside
+`UpdateSchedule` or `UpdateFunctionCode`, so with those two calls the agent can also:
+
+- **Make a schedule delete itself.** `UpdateSchedule` can set `ActionAfterCompletion` to
+  `DELETE` with an end date, and Scheduler then deletes the schedule after its last run. That
+  could remove an exit or flat-check schedule, even though `DeleteSchedule` is denied.
+- **Change everything else about a schedule:** on or off (including the disabled intraday
+  ones), timing, end date, input, retries and target. A target change to another worker
+  version fails, because the intraday delivery role may invoke only the pinned version.
+- **Publish a daily-bot version or change its architecture.** `UpdateFunctionCode` takes
+  `Publish: true` and `Architectures`, which are checked only as `lambda:UpdateFunctionCode`,
+  so the `PublishVersion` deny doesn't cover them. Nothing runs a daily version (its
+  schedules call the unqualified function), and the intraday worker's code stays denied.
+- **Run any code as the daily bot.** See "Code rights are real rights" below.
+
+Closing these needs a small trusted operator (a Lambda with a fixed list of allowed changes)
+that the agent calls instead of the raw APIs.
 
 A synth-time check fails the build if anyone adds an allowed action to the agent role that
 isn't on `AGENT_ALLOWED_ACTIONS`, or attaches a managed policy to it.
@@ -79,8 +101,9 @@ isn't on `AGENT_ALLOWED_ACTIONS`, or attaches a managed policy to it.
   repository's code back, which is what we want: changes the agent makes should also go
   through a PR.
 - **Exact names.** The daily schedules and both scheduler roles have CloudFormation-made
-  names, so you pass them in at deploy time (below). A wrong name fails closed: the agent
-  simply can't update that resource.
+  names, so you pass them in at deploy time (below). Copy them from the stack resources with
+  the commands below and check each one. A name that doesn't exist fails closed, but a wrong
+  name that belongs to some other existing schedule or role would be writable or passable.
 - **Not included:** flipping the kill switches when the budget trips, and a CloudTrail trail.
   Both are possible follow-ups.
 
@@ -127,8 +150,10 @@ key, check it end to end once:
    it, and run a harmless read such as `aws cloudformation describe-stacks --stack-name PaperPilot`.
 3. Wait for the budget action to run (Budgets refreshes a few times a day; the action shows as
    executed and the email arrives). Run the same read in the same open session: it should be
-   denied.
-4. Reverse the action (below), check the read works again, delete the temporary key, and
+   denied. Then try to open a **new** agent-role session with the user's key: the assume-role
+   call should be denied too.
+4. Reverse the action (below). Check that a new session opens and the read works again, delete
+   the temporary key, and
    redeploy with the real limit. In the Budgets console, check that the action is back to
    waiting (standby) for the next time the limit is reached.
 

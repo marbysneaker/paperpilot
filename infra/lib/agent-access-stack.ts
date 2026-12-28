@@ -26,7 +26,11 @@ import { INTRADAY_SCHEDULE_GROUP, INTRADAY_SCHEDULE_NAMES } from "./intraday-sch
  * its own access or remove the freeze), STS, Secrets Manager, Organizations, account
  * or billing changes, writes to the kill switches, deleting tables or stacks, any
  * CloudFormation write, invoking a bot, changing a bot's configuration or concurrency,
- * publishing a Lambda version, or changing the intraday worker's code.
+ * the PublishVersion call, or changing the intraday worker's code.
+ *
+ * What IAM can't stop (fields inside an allowed call; see docs/agent-access.md): UpdateSchedule
+ * can set a schedule to delete itself after its last run, and UpdateFunctionCode can publish a
+ * daily-bot version or change its architecture.
  *
  * CI never deploys this stack (scripts/ci_deploy.sh doesn't list it). It is deployed by
  * hand: see docs/agent-access.md.
