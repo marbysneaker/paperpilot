@@ -1,0 +1,328 @@
+import * as cdk from "aws-cdk-lib";
+import * as budgets from "aws-cdk-lib/aws-budgets";
+import * as iam from "aws-cdk-lib/aws-iam";
+import { Construct } from "constructs";
+import { KILL_SWITCH_PARAM } from "./paperpilot-stack";
+import { INTRADAY_KILL_SWITCH_PARAM, WORKER_NAME } from "./intraday-worker-stack";
+import { INTRADAY_SCHEDULE_GROUP } from "./intraday-schedules-stack";
+
+/**
+ * A fenced-in AWS identity for a future local agent (an LLM on marby's desktop) that
+ * looks after PaperPilot without a human in the loop, plus a monthly cost budget that
+ * freezes that identity when actual spend reaches the limit.
+ *
+ * Who is who:
+ *   - AGENT_USER_NAME: an IAM user with no password and no keys. Its only right is to
+ *     assume the agent role. marby creates its access key by hand, for the desktop.
+ *   - AGENT_ROLE_NAME: what the agent actually works as, in short sessions. It can read
+ *     the PaperPilot stacks and change only the two bots' Lambda code and schedules.
+ *   - FREEZE_POLICY_NAME: deny-all. The budget action attaches it to both the user and the
+ *     role when actual spend reaches 100% of the budget. Only a human detaches it.
+ *
+ * What the agent can never do, whatever else is added: IAM changes (so it can't raise
+ * its own access or remove the freeze), STS, Secrets Manager, Organizations, account
+ * or billing changes, writes to the kill switches, deleting tables or stacks, any
+ * CloudFormation write, invoking a bot, or changing a bot's configuration or concurrency.
+ *
+ * CI never deploys this stack (scripts/ci_deploy.sh doesn't list it). It is deployed by
+ * hand: see docs/agent-access.md.
+ */
+
+export const AGENT_USER_NAME = "paperpilot-local-agent";
+export const AGENT_ROLE_NAME = "PaperPilotLocalAgent";
+export const FREEZE_POLICY_NAME = "PaperPilotLocalAgentFreeze";
+export const BUDGET_NAME = "PaperPilotMonthly";
+export const DEFAULT_MONTHLY_LIMIT_USD = 50;
+/** Email alerts at these percentages of the monthly limit (actual spend). */
+export const ALERT_PERCENTS = [80, 100];
+/** The freeze runs when actual spend reaches this percentage. */
+export const FREEZE_PERCENT = 100;
+
+/** Every action the agent role's own policies may allow. Anything else fails synth. */
+export const AGENT_ALLOWED_ACTIONS = [
+  // CloudFormation: read only
+  "cloudformation:DescribeStacks", "cloudformation:DescribeStackResource", "cloudformation:DescribeStackResources",
+  "cloudformation:ListStackResources", "cloudformation:DescribeStackEvents", "cloudformation:GetTemplate",
+  "cloudformation:GetTemplateSummary", "cloudformation:ListChangeSets", "cloudformation:DescribeChangeSet",
+  "cloudformation:ListStacks",
+  // Lambda: read, plus code updates and new versions on the two bots
+  "lambda:ListFunctions", "lambda:GetFunction", "lambda:GetFunctionConfiguration", "lambda:ListVersionsByFunction",
+  "lambda:ListAliases", "lambda:GetPolicy", "lambda:GetFunctionConcurrency", "lambda:GetFunctionEventInvokeConfig",
+  "lambda:ListFunctionEventInvokeConfigs",
+  "lambda:UpdateFunctionCode", "lambda:PublishVersion",
+  "lambda:PutFunctionEventInvokeConfig", "lambda:UpdateFunctionEventInvokeConfig",
+  // EventBridge Scheduler: read, plus updates to the bots' existing schedules
+  "scheduler:ListSchedules", "scheduler:ListScheduleGroups", "scheduler:GetSchedule", "scheduler:GetScheduleGroup",
+  "scheduler:UpdateSchedule",
+  // UpdateSchedule needs it: only the two existing scheduler roles, only to the Scheduler service
+  "iam:PassRole",
+  // DynamoDB: read only, the two bot tables
+  "dynamodb:DescribeTable", "dynamodb:GetItem", "dynamodb:BatchGetItem", "dynamodb:Query", "dynamodb:Scan",
+  // Kill switches: read only
+  "ssm:GetParameter", "ssm:GetParameterHistory",
+  // CloudWatch alarms and metrics: read only
+  "cloudwatch:DescribeAlarms", "cloudwatch:DescribeAlarmHistory", "cloudwatch:GetMetricData",
+  "cloudwatch:GetMetricStatistics", "cloudwatch:ListMetrics",
+  // CloudWatch Logs: read only, PaperPilot log groups
+  "logs:DescribeLogGroups", "logs:DescribeLogStreams", "logs:GetLogEvents", "logs:FilterLogEvents",
+  "logs:StartQuery", "logs:StopQuery", "logs:GetQueryResults",
+];
+
+/** Denied outright, on every resource, whatever any other policy says. */
+export const AGENT_DENIED_ACTIONS = [
+  // IAM writes: no raising its own access, no removing the freeze. (PassRole is fenced separately.)
+  "iam:Add*", "iam:Attach*", "iam:Change*", "iam:Create*", "iam:Deactivate*", "iam:Delete*", "iam:Detach*",
+  "iam:Enable*", "iam:Put*", "iam:Remove*", "iam:Reset*", "iam:Resync*", "iam:Set*", "iam:Tag*", "iam:Untag*",
+  "iam:Update*", "iam:Upload*",
+  // No new credentials or role chaining (sts:GetCallerIdentity still works: no policy can block it)
+  "sts:*",
+  "secretsmanager:*",
+  "organizations:*", "account:*",
+  // Billing: no budget, payment or billing changes
+  "budgets:*", "aws-portal:*", "billing:*", "payments:*", "purchase-orders:*", "tax:*", "ce:Create*",
+  "ce:Delete*", "ce:Update*",
+  // CloudFormation: no deploys, deletes or stack policy changes
+  "cloudformation:Create*", "cloudformation:Update*", "cloudformation:Delete*", "cloudformation:Execute*",
+  "cloudformation:Set*", "cloudformation:Import*", "cloudformation:Continue*", "cloudformation:Cancel*",
+  "cloudformation:Rollback*", "cloudformation:Signal*",
+  // DynamoDB: no deletes, no table changes, no item writes
+  "dynamodb:DeleteTable", "dynamodb:UpdateTable", "dynamodb:DeleteBackup", "dynamodb:UpdateContinuousBackups",
+  "dynamodb:PutItem", "dynamodb:UpdateItem", "dynamodb:DeleteItem", "dynamodb:BatchWriteItem",
+  "dynamodb:TransactWriteItems", "dynamodb:PartiQLDelete", "dynamodb:PartiQLInsert", "dynamodb:PartiQLUpdate",
+  // Lambda: no new or deleted functions, no invokes, no config, concurrency or access changes
+  "lambda:CreateFunction", "lambda:DeleteFunction", "lambda:InvokeFunction", "lambda:InvokeFunctionUrl",
+  "lambda:InvokeAsync", "lambda:UpdateFunctionConfiguration", "lambda:PutFunctionConcurrency",
+  "lambda:DeleteFunctionConcurrency", "lambda:AddPermission", "lambda:RemovePermission",
+  "lambda:CreateFunctionUrlConfig", "lambda:UpdateFunctionUrlConfig", "lambda:DeleteFunctionUrlConfig",
+  "lambda:CreateAlias", "lambda:UpdateAlias", "lambda:DeleteAlias", "lambda:CreateEventSourceMapping",
+  "lambda:UpdateEventSourceMapping", "lambda:PutProvisionedConcurrencyConfig",
+  // Scheduler: no new or deleted schedules or groups
+  "scheduler:CreateSchedule", "scheduler:DeleteSchedule", "scheduler:CreateScheduleGroup",
+  "scheduler:DeleteScheduleGroup", "scheduler:TagResource", "scheduler:UntagResource",
+  // The watchdogs stay as they are: alarms, alerts, logs and the audit trail
+  "cloudwatch:PutMetricAlarm", "cloudwatch:DeleteAlarms", "cloudwatch:SetAlarmState",
+  "cloudwatch:DisableAlarmActions", "cloudwatch:PutCompositeAlarm",
+  "sns:DeleteTopic", "sns:Unsubscribe", "sns:SetTopicAttributes", "sns:RemovePermission",
+  "logs:DeleteLogGroup", "logs:DeleteLogStream", "logs:PutRetentionPolicy", "logs:DeleteRetentionPolicy",
+  "cloudtrail:StopLogging", "cloudtrail:DeleteTrail", "cloudtrail:UpdateTrail", "cloudtrail:PutEventSelectors",
+];
+
+/** Denied on the two kill-switch parameters: marby keeps them. */
+export const KILL_SWITCH_DENIED_ACTIONS = [
+  "ssm:PutParameter", "ssm:DeleteParameter", "ssm:DeleteParameters", "ssm:LabelParameterVersion",
+  "ssm:UnlabelParameterVersion", "ssm:AddTagsToResource", "ssm:RemoveTagsFromResource",
+];
+
+export interface AgentAccessStackProps extends cdk.StackProps {
+  /** Email for the budget alerts and the freeze notice (confirm the email AWS sends). Required. */
+  readonly notifyEmail: string;
+  /** The daily bot's function name (PaperPilot output FunctionName). Required. */
+  readonly dailyFunctionName: string;
+  /** The daily stack's audit table name (PaperPilot output TableName). Required. */
+  readonly dailyTableName: string;
+  /** The intraday worker's state table name (PaperPilotIntradayWorker output TableName). Required. */
+  readonly intradayTableName: string;
+  /** Monthly cost limit in US dollars, for the whole AWS account. Default 50. */
+  readonly monthlyLimitUsd?: number;
+}
+
+export class AgentAccessStack extends cdk.Stack {
+  public readonly agentRole: iam.Role;
+  public readonly agentUser: iam.User;
+  public readonly freezePolicy: iam.ManagedPolicy;
+
+  constructor(scope: Construct, id: string, props: AgentAccessStackProps) {
+    super(scope, id, { terminationProtection: true, ...props });
+    const names: Array<[string, unknown]> = [["dailyFunctionName", props.dailyFunctionName],
+      ["dailyTableName", props.dailyTableName], ["intradayTableName", props.intradayTableName]];
+    for (const [name, v] of names) {
+      if (typeof v !== "string" || !/^[A-Za-z0-9_.-]{3,140}$/.test(v)) {
+        throw new Error(`${name} is required: the name from the bot stack's outputs`);
+      }
+    }
+    if (typeof props.notifyEmail !== "string" || !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(props.notifyEmail)) {
+      throw new Error("notifyEmail is required: the budget alerts and the freeze notice go there");
+    }
+    const limit = props.monthlyLimitUsd ?? DEFAULT_MONTHLY_LIMIT_USD;
+    if (!Number.isFinite(limit) || limit <= 0 || limit > 1000) {
+      throw new Error(`monthlyLimitUsd must be more than 0 and at most 1000, got ${limit}`);
+    }
+
+    const arn = (service: string, resource: string, resourceName: string, sep?: cdk.ArnFormat) =>
+      this.formatArn({ service, resource, resourceName, arnFormat: sep });
+    const fnArns = [props.dailyFunctionName, WORKER_NAME].flatMap((n) => {
+      const a = arn("lambda", "function", n, cdk.ArnFormat.COLON_RESOURCE_NAME);
+      return [a, `${a}:*`];
+    });
+    const workerArns = [arn("lambda", "function", WORKER_NAME, cdk.ArnFormat.COLON_RESOURCE_NAME)]
+      .flatMap((a) => [a, `${a}:*`]);
+    const tableArns = [props.dailyTableName, props.intradayTableName].flatMap((n) => {
+      const a = arn("dynamodb", "table", n);
+      return [a, `${a}/index/*`];
+    });
+    const killSwitchArns = [KILL_SWITCH_PARAM, INTRADAY_KILL_SWITCH_PARAM]
+      .map((p) => arn("ssm", "parameter", p.replace(/^\//, "")));
+    // The daily schedules live in the default group with CloudFormation-made names that start
+    // with the stack name; the intraday ones in their own group.
+    const scheduleArns = [arn("scheduler", "schedule", "default/PaperPilot-*"),
+      arn("scheduler", "schedule", `${INTRADAY_SCHEDULE_GROUP}/*`)];
+    const scheduleGroupArns = [arn("scheduler", "schedule-group", "default"),
+      arn("scheduler", "schedule-group", INTRADAY_SCHEDULE_GROUP)];
+    const schedulerRoleArns = [`arn:${this.partition}:iam::${this.account}:role/PaperPilot-SchedulerRole*`,
+      `arn:${this.partition}:iam::${this.account}:role/PaperPilotIntradaySchedules-SchedulerRole*`];
+    const stackArns = [arn("cloudformation", "stack", "PaperPilot*/*")];
+    const logArns = [arn("logs", "log-group", "PaperPilot*", cdk.ArnFormat.COLON_RESOURCE_NAME),
+      arn("logs", "log-group", "PaperPilot*:*", cdk.ArnFormat.COLON_RESOURCE_NAME)];
+
+    // ---------------------------------------------------------------- the agent
+    this.agentUser = new iam.User(this, "AgentUser", { userName: AGENT_USER_NAME });
+    this.agentRole = new iam.Role(this, "AgentRole", {
+      roleName: AGENT_ROLE_NAME,
+      description: "PaperPilot local agent: read the stacks, update bot code and schedules only",
+      assumedBy: new iam.ArnPrincipal(this.agentUser.userArn),
+      maxSessionDuration: cdk.Duration.hours(1),
+      inlinePolicies: {
+        PaperPilotAgent: new iam.PolicyDocument({
+          statements: [
+            new iam.PolicyStatement({ sid: "ReadStacks", resources: stackArns, actions: [
+              "cloudformation:DescribeStacks", "cloudformation:DescribeStackResource",
+              "cloudformation:DescribeStackResources", "cloudformation:ListStackResources",
+              "cloudformation:DescribeStackEvents", "cloudformation:GetTemplate", "cloudformation:GetTemplateSummary",
+              "cloudformation:ListChangeSets", "cloudformation:DescribeChangeSet"] }),
+            new iam.PolicyStatement({ sid: "ListOnly", resources: ["*"], actions: [
+              "cloudformation:ListStacks", "lambda:ListFunctions", "scheduler:ListSchedules",
+              "scheduler:ListScheduleGroups", "cloudwatch:DescribeAlarms", "cloudwatch:DescribeAlarmHistory",
+              "cloudwatch:GetMetricData", "cloudwatch:GetMetricStatistics", "cloudwatch:ListMetrics",
+              "logs:DescribeLogGroups", "logs:GetQueryResults", "logs:StopQuery"] }),
+            new iam.PolicyStatement({ sid: "ReadBots", resources: fnArns, actions: [
+              "lambda:GetFunction", "lambda:GetFunctionConfiguration", "lambda:ListVersionsByFunction",
+              "lambda:ListAliases", "lambda:GetPolicy", "lambda:GetFunctionConcurrency",
+              "lambda:GetFunctionEventInvokeConfig", "lambda:ListFunctionEventInvokeConfigs"] }),
+            new iam.PolicyStatement({ sid: "UpdateBotCode", resources: fnArns,
+              actions: ["lambda:UpdateFunctionCode", "lambda:PublishVersion"] }),
+            // A new worker version needs its own retry settings, as the worker stack sets them.
+            new iam.PolicyStatement({ sid: "WorkerRetrySettings", resources: workerArns,
+              actions: ["lambda:PutFunctionEventInvokeConfig", "lambda:UpdateFunctionEventInvokeConfig"] }),
+            new iam.PolicyStatement({ sid: "ReadSchedules", resources: [...scheduleArns, ...scheduleGroupArns],
+              actions: ["scheduler:GetSchedule", "scheduler:GetScheduleGroup"] }),
+            new iam.PolicyStatement({ sid: "UpdateBotSchedules", resources: scheduleArns,
+              actions: ["scheduler:UpdateSchedule"] }),
+            new iam.PolicyStatement({ sid: "PassSchedulerRoles", resources: schedulerRoleArns, actions: ["iam:PassRole"],
+              conditions: { StringEquals: { "iam:PassedToService": "scheduler.amazonaws.com" } } }),
+            new iam.PolicyStatement({ sid: "ReadBotTables", resources: tableArns, actions: [
+              "dynamodb:DescribeTable", "dynamodb:GetItem", "dynamodb:BatchGetItem", "dynamodb:Query", "dynamodb:Scan"] }),
+            new iam.PolicyStatement({ sid: "ReadKillSwitches", resources: killSwitchArns,
+              actions: ["ssm:GetParameter", "ssm:GetParameterHistory"] }),
+            new iam.PolicyStatement({ sid: "ReadLogs", resources: logArns, actions: [
+              "logs:DescribeLogStreams", "logs:GetLogEvents", "logs:FilterLogEvents", "logs:StartQuery"] }),
+            new iam.PolicyStatement({ sid: "DenyOutright", effect: iam.Effect.DENY, resources: ["*"],
+              actions: AGENT_DENIED_ACTIONS }),
+            new iam.PolicyStatement({ sid: "DenyKillSwitchWrites", effect: iam.Effect.DENY, resources: killSwitchArns,
+              actions: KILL_SWITCH_DENIED_ACTIONS }),
+            // PassRole only for the two scheduler roles, only to the Scheduler service.
+            new iam.PolicyStatement({ sid: "DenyOtherPassRole", effect: iam.Effect.DENY, actions: ["iam:PassRole"],
+              notResources: schedulerRoleArns }),
+            new iam.PolicyStatement({ sid: "DenyPassRoleElsewhere", effect: iam.Effect.DENY, actions: ["iam:PassRole"],
+              resources: ["*"], conditions: { StringNotEquals: { "iam:PassedToService": "scheduler.amazonaws.com" } } }),
+          ],
+        }),
+      },
+    });
+    // The user's one right: start an agent-role session. Its keys are made by hand.
+    this.agentUser.attachInlinePolicy(new iam.Policy(this, "AgentUserAssumeRole", {
+      statements: [new iam.PolicyStatement({ actions: ["sts:AssumeRole"], resources: [this.agentRole.roleArn] })],
+    }));
+
+    // ---------------------------------------------------------------- the freeze
+    this.freezePolicy = new iam.ManagedPolicy(this, "FreezePolicy", {
+      managedPolicyName: FREEZE_POLICY_NAME,
+      description: "Attached by the PaperPilot budget action: denies the local agent everything",
+      statements: [new iam.PolicyStatement({ sid: "FreezeEverything", effect: iam.Effect.DENY,
+        actions: ["*"], resources: ["*"] })],
+    });
+
+    const budgetsRole = new iam.Role(this, "BudgetActionRole", {
+      description: "Lets AWS Budgets attach the freeze policy to the local agent, and nothing else",
+      assumedBy: new iam.ServicePrincipal("budgets.amazonaws.com", {
+        conditions: { StringEquals: { "aws:SourceAccount": this.account } },
+      }),
+      inlinePolicies: {
+        AttachFreezeOnly: new iam.PolicyDocument({
+          statements: [
+            new iam.PolicyStatement({ actions: ["iam:AttachRolePolicy", "iam:DetachRolePolicy"],
+              resources: [this.agentRole.roleArn],
+              conditions: { ArnEquals: { "iam:PolicyARN": this.freezePolicy.managedPolicyArn } } }),
+            new iam.PolicyStatement({ actions: ["iam:AttachUserPolicy", "iam:DetachUserPolicy"],
+              resources: [this.agentUser.userArn],
+              conditions: { ArnEquals: { "iam:PolicyARN": this.freezePolicy.managedPolicyArn } } }),
+          ],
+        }),
+      },
+    });
+
+    const email = [{ subscriptionType: "EMAIL", address: props.notifyEmail }];
+    const budget = new budgets.CfnBudget(this, "MonthlyBudget", {
+      budget: {
+        budgetName: BUDGET_NAME,
+        budgetType: "COST",
+        timeUnit: "MONTHLY",
+        budgetLimit: { amount: limit, unit: "USD" },
+      },
+      notificationsWithSubscribers: ALERT_PERCENTS.map((pct) => ({
+        notification: { notificationType: "ACTUAL", comparisonOperator: "GREATER_THAN", threshold: pct,
+          thresholdType: "PERCENTAGE" },
+        subscribers: email,
+      })),
+    });
+
+    const action = new budgets.CfnBudgetsAction(this, "FreezeAgentAction", {
+      budgetName: BUDGET_NAME,
+      actionType: "APPLY_IAM_POLICY",
+      notificationType: "ACTUAL",
+      actionThreshold: { type: "PERCENTAGE", value: FREEZE_PERCENT },
+      approvalModel: "AUTOMATIC",
+      executionRoleArn: budgetsRole.roleArn,
+      definition: { iamActionDefinition: {
+        policyArn: this.freezePolicy.managedPolicyArn,
+        roles: [this.agentRole.roleName],
+        users: [this.agentUser.userName],
+      } },
+      subscribers: [{ type: "EMAIL", address: props.notifyEmail }],
+    });
+    action.addDependency(budget);
+
+    // Least-privilege guard at synth time: the agent role's own policies may allow only the
+    // actions above, never "*", and it takes no managed policies (the freeze is attached by AWS
+    // Budgets at run time, not here).
+    this.node.addValidation({
+      validate: () => {
+        const errors: string[] = [];
+        const allowed = new Set(AGENT_ALLOWED_ACTIONS);
+        const cfnRole = this.agentRole.node.defaultChild as iam.CfnRole;
+        const docs: any[] = (this.resolve(cfnRole.policies) ?? []).map((p: any) => p.policyDocument ?? p.PolicyDocument);
+        const roleRef = JSON.stringify(this.resolve(this.agentRole.roleName));
+        for (const c of this.node.findAll()) {
+          if (c instanceof iam.CfnPolicy && JSON.stringify(this.resolve(c.roles) ?? []).includes(roleRef)) {
+            docs.push(this.resolve(c.policyDocument));
+          }
+        }
+        for (const doc of docs) {
+          for (const st of (doc?.Statement ?? [])) {
+            if (st.Effect !== "Allow") continue;
+            if (st.NotAction !== undefined || st.NotResource !== undefined) errors.push("agent role may not allow NotAction or NotResource");
+            for (const a of ([] as string[]).concat(st.Action ?? [])) {
+              if (!allowed.has(a)) errors.push(`agent role may not allow ${a}`);
+            }
+          }
+        }
+        if ((this.resolve(cfnRole.managedPolicyArns) ?? []).length > 0) errors.push("agent role takes no managed policies");
+        return errors;
+      },
+    });
+
+    new cdk.CfnOutput(this, "AgentUserName", { value: this.agentUser.userName });
+    new cdk.CfnOutput(this, "AgentRoleArn", { value: this.agentRole.roleArn });
+    new cdk.CfnOutput(this, "FreezePolicyArn", { value: this.freezePolicy.managedPolicyArn });
+    new cdk.CfnOutput(this, "BudgetName", { value: BUDGET_NAME });
+  }
+}

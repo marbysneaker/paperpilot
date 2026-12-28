@@ -9,7 +9,8 @@ import * as sqs from "aws-cdk-lib/aws-sqs";
 import { Construct } from "constructs";
 
 const TZ = "America/New_York";
-const GROUP = "paperpilot-intraday-paper";
+export const INTRADAY_SCHEDULE_GROUP = "paperpilot-intraday-paper";
+const GROUP = INTRADAY_SCHEDULE_GROUP;
 const SCHEDULES = [
   ["Scan", "45 9", "scan"],
   ["MonitorOpen", "46-59 9", "monitor"],
