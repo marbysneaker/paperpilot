@@ -61,27 +61,49 @@ Requests:
 {"action": "set_schedule_state", "schedule": "<group>/<name>", "state": "ENABLED", "reason": "why"}
 ```
 
+What each schedule is comes from this stack's config, never from the live schedule: its
+mode, expression, time zone, target and role, as the reviewed bot stacks define them. Modes
+fall in two kinds:
+
+- **Protection:** `monitor` (places and repairs protective stops on open positions), `exit`,
+  `flat_check`, `missed_scan`, and the daily `check`.
+- **Entry:** `scan` (picks and enters the day's trade) and the daily `trade`.
+
 Before it writes anything, the operator checks:
 
 1. **Allow list.** The schedule is one of the twelve bot schedules: the daily stack's three
-   (names given at deploy time) and the nine fixed-name intraday ones.
-2. **Pinned target and role.** The schedule still targets its bot (the daily function exactly,
-   or a published version of the intraday worker) with its own scheduler role. If not, it was
-   changed outside the reviewed path, and the operator refuses.
-3. **Safety schedules stay on.** Schedules whose input mode is `exit`, `flat_check`,
-   `missed_scan` or `check` can be turned on, never off, through the operator.
-4. **Trading needs its safety net.** A trading schedule (`scan`, `monitor`, `trade`) can be
-   turned on only while every safety schedule in its group is on.
-5. **Slow down.** Each schedule changes at most once every 10 minutes.
+   (names given at deploy time, in order AfterClose, PreOpenRetry, PreOpenCheck) and the nine
+   fixed-name intraday ones.
+2. **No drift anywhere in the group.** Every schedule in the group still has its configured
+   mode, expression, time zone, target (the daily function exactly, or a published worker
+   version) and role, no auto-delete and no end date, and the nine intraday schedules all point
+   at the same worker version. If anything differs, the schedule was changed outside the
+   reviewed path, and the operator refuses every change in that group until a human fixes it.
+3. **Protection stays on.** Protection schedules, monitors included, can be turned on, never
+   off, through the operator.
+4. **Entry needs every protection schedule on.** `scan` can be turned on only while all three
+   monitors, both exits, both flat checks and the missed-scan check are on; the daily `trade`
+   schedules only while the pre-open check is on.
+5. **Slow down.** Each schedule changes at most once every 10 minutes, and a schedule with no
+   last-change time is refused.
+6. **One request at a time.** The operator runs with reserved concurrency 1, so two requests
+   can't both pass these checks before either writes. If it was deployed with
+   `-c skipOperatorReservedConcurrency=true` (only for accounts whose Lambda limit refuses any
+   reservation), it answers `list` but refuses every change.
 
-Then it changes only `State`. Every other field is copied from the current schedule, extra
-fields in the request are ignored, and `ActionAfterCompletion` is always set to `NONE`, so no
-schedule can delete itself. Each request and result is logged to the operator's log group.
+Then it changes only `State`. The expression and time zone are written from the config, the
+other fields are copied, extra fields in the request are ignored, and `ActionAfterCompletion`
+is always `NONE`, so no schedule can delete itself. Each request is logged as one bounded line
+(action, schedule, state, reason, each cut short) with the result.
+
+Turning `scan` off stops new picks only. It doesn't cancel a pick already recorded or close an
+open position; the worker's exits and the monitors do that, and the agent can't turn those off.
 
 What the operator does **not** do: change timing, input, target, retries or end date; create
 or delete schedules; change any code; switch the intraday worker to a new version (that stays
 on the reviewed schedules-stack deploy, and its delivery role may invoke only the pinned
-version); touch the kill switches.
+version); touch the kill switches. Concurrency limits set by hand or by CloudFormation outside
+this stack aren't checked by the operator.
 
 The operator's own role is guarded the same way as the agent's: a synth-time check fails the
 build if either role allows an action that isn't on its list, or takes a managed policy.
@@ -92,9 +114,9 @@ build if either role allows an action that isn't on its list, or takes a managed
   for several hours before the freeze runs. The tight permissions are what cover that gap:
   the agent can't create anything that costs money.
 - **Account-wide.** The budget counts every cost in the account, not just PaperPilot's.
-- **What the agent can still do through the operator:** turn the disabled intraday trading
-  schedules on (once their safety schedules are on), and turn trading schedules off. That is
-  real trading control on the paper account.
+- **What the agent can still do through the operator:** turn protection schedules on, turn
+  the entry schedules on once every protection schedule in their group is on, and turn entry
+  schedules off. That is real trading control on the paper account.
 - **The stop the agent can't undo** is marby's, by hand: turn the kill switches on, disable
   the schedules, set a bot's reserved concurrency to 0, and attach the freeze policy. The agent
   is denied all four.
@@ -115,7 +137,7 @@ npx cdk deploy PaperPilotAgentAccess \
   -c dailyFunction=PAPERPILOT_FUNCTION_NAME \
   -c dailyTable=PAPERPILOT_TABLE_NAME \
   -c intradayTable=INTRADAY_TABLE_NAME \
-  -c dailySchedules=NAME1,NAME2,NAME3 \
+  -c dailySchedules=AFTER_CLOSE_NAME,PRE_OPEN_RETRY_NAME,PRE_OPEN_CHECK_NAME \
   -c dailySchedulerRole=DAILY_SCHEDULER_ROLE_NAME \
   -c intradaySchedulerRole=INTRADAY_SCHEDULER_ROLE_NAME
 ```
@@ -134,7 +156,14 @@ aws cloudformation describe-stack-resources --stack-name PaperPilotIntradaySched
   --query "StackResources[?ResourceType=='AWS::IAM::Role' && starts_with(LogicalResourceId, 'SchedulerRole')].PhysicalResourceId"
 ```
 
-A schedule's physical ID may come back as `default|NAME` or as an ARN: pass only the name.
+A schedule's physical ID may come back as `default|NAME` or as an ARN: pass only the name,
+in the order of their logical IDs: `AfterCloseSchedule…`, `PreOpenRetrySchedule…`,
+`PreOpenCheckSchedule…`. A wrong order fails closed: the operator sees the mode or expression
+differ and refuses changes to the daily schedules.
+
+The operator uses reserved concurrency 1. If the account's Lambda limit refuses any
+reservation (new accounts limited to 10), raise the limit first, or deploy with
+`-c skipOperatorReservedConcurrency=true` and accept that the operator then only lists.
 Add `-c monthlyLimit=75` for another limit. Confirm the email AWS sends.
 
 ## Test the freeze before making the desktop key

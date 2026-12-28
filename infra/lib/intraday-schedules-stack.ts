@@ -24,8 +24,16 @@ const SCHEDULES = [
 ] as const;
 /** The fixed names of the intraday schedules, in their own group. */
 export const INTRADAY_SCHEDULE_NAMES = SCHEDULES.map(([id]) => scheduleName(id));
+/** Each intraday schedule's name, expression and worker mode, exactly as this stack defines them. */
+export const INTRADAY_SCHEDULE_DEFS = SCHEDULES.map(([id, time, mode]) => ({
+  name: scheduleName(id), expression: scheduleExpression(time), mode,
+}));
+export const INTRADAY_SCHEDULE_TZ = TZ;
 function scheduleName(id: string): string {
   return `paperpilot-intraday-${id.replace(/([a-z])([A-Z])/g, "$1-$2").toLowerCase()}`;
+}
+function scheduleExpression(time: string): string {
+  return `cron(${time} ? * MON-FRI *)`;
 }
 
 export class IntradaySchedulesStack extends cdk.Stack {
@@ -84,7 +92,7 @@ export class IntradaySchedulesStack extends cdk.Stack {
         groupName: group.ref,
         name: scheduleName(id),
         description: `PaperPilot Alpaca Paper ${mode}; the worker guards session and timing`,
-        scheduleExpression: `cron(${time} ? * MON-FRI *)`,
+        scheduleExpression: scheduleExpression(time),
         scheduleExpressionTimezone: TZ,
         flexibleTimeWindow: { mode: "OFF" },
         state: "DISABLED",

@@ -11,11 +11,14 @@ new AgentAccessStack(app, "PaperPilotAgentAccess", {
   dailyFunctionName: ctx("dailyFunction"),
   dailyTableName: ctx("dailyTable"),
   intradayTableName: ctx("intradayTable"),
-  // Comma-separated: the PaperPilot stack's three schedule names (default group).
+  // Comma-separated, in order: the PaperPilot stack's AfterClose, PreOpenRetry and PreOpenCheck schedule names.
   dailyScheduleNames: ctx("dailySchedules") === undefined ? undefined as any
     : String(ctx("dailySchedules")).split(",").map((n) => n.trim()).filter((n) => n !== ""),
   dailySchedulerRoleName: ctx("dailySchedulerRole"),
   intradaySchedulerRoleName: ctx("intradaySchedulerRole"),
   monthlyLimitUsd: ctx("monthlyLimit") === undefined ? undefined : Number(ctx("monthlyLimit")),
+  // Only for accounts that refuse any Lambda reservation: the operator then refuses every change.
+  skipOperatorReservedConcurrency: ctx("skipOperatorReservedConcurrency") === true
+    || ctx("skipOperatorReservedConcurrency") === "true",
   env: { account: process.env.CDK_DEFAULT_ACCOUNT, region: process.env.CDK_DEFAULT_REGION },
 });

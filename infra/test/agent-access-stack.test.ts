@@ -3,10 +3,11 @@ import * as assert from "node:assert/strict";
 import * as cdk from "aws-cdk-lib";
 import * as iam from "aws-cdk-lib/aws-iam";
 import { Match, Template } from "aws-cdk-lib/assertions";
-import { INTRADAY_SCHEDULE_NAMES } from "../lib/intraday-schedules-stack";
+import { INTRADAY_SCHEDULE_DEFS, INTRADAY_SCHEDULE_NAMES, IntradaySchedulesStack } from "../lib/intraday-schedules-stack";
+import { CHECK_SCHEDULE, PaperPilotStack, RETRY_SCHEDULE, SCHEDULE } from "../lib/paperpilot-stack";
 import {
   AGENT_ALLOWED_ACTIONS, AGENT_ROLE_NAME, AGENT_USER_NAME, AgentAccessStack, BUDGET_NAME, FREEZE_POLICY_NAME,
-  OPERATOR_ALLOWED_ACTIONS, OPERATOR_FUNCTION_NAME,
+  DAILY_SCHEDULE_DEFS, OPERATOR_ALLOWED_ACTIONS, OPERATOR_FUNCTION_NAME,
 } from "../lib/agent-access-stack";
 
 const PROPS = { notifyEmail: "alerts@example.com", dailyFunctionName: "PaperPilot-WeeklyPaperTrade-TEST",
@@ -140,27 +141,64 @@ test("operator PassRole is fenced to the two exact scheduler roles and the Sched
   assert.deepEqual(elsewhere.Condition, { StringNotEquals: { "iam:PassedToService": "scheduler.amazonaws.com" } });
 });
 
-test("the operator is pinned to each schedule's bot target and role", () => {
+test("the operator is pinned to each schedule's reviewed mode, expression, target and role", () => {
   const t = synth();
   const fns = t.findResources("AWS::Lambda::Function", { Properties: { FunctionName: OPERATOR_FUNCTION_NAME } });
   assert.equal(Object.keys(fns).length, 1);
   const fn = Object.values(fns)[0] as any;
   assert.equal(fn.Properties.Handler, "handler.handler");
+  assert.equal(fn.Properties.ReservedConcurrentExecutions, 1);
   assert.equal(fn.Properties.Environment.Variables.MIN_INTERVAL_SECONDS, "600");
+  assert.equal(fn.Properties.Environment.Variables.SERIALIZED, "true");
   const pinned = JSON.parse(flat(fn.Properties.Environment.Variables.SCHEDULES));
   assert.equal(pinned.length, 12);
-  for (const p of pinned) {
-    if (p.group === "default") {
-      assert.ok(PROPS.dailyScheduleNames.includes(p.name), p.name);
-      assert.match(p.target_arn, /:function:PaperPilot-WeeklyPaperTrade-TEST$/);
-      assert.match(p.role_arn, /:role\/PaperPilot-SchedulerRole-TEST$/);
-    } else {
-      assert.equal(p.group, "paperpilot-intraday-paper");
-      assert.ok(INTRADAY_SCHEDULE_NAMES.includes(p.name), p.name);
-      assert.match(p.target_function_arn, /:function:paperpilot-intraday-paper$/);
-      assert.match(p.role_arn, /:role\/PaperPilotIntradaySchedules-SchedulerRole-TEST$/);
-    }
+  const daily = pinned.filter((p: any) => p.group === "default");
+  assert.deepEqual(daily.map((p: any) => [p.name, p.mode, p.expression]), [
+    ["PaperPilot-AfterClose-TEST", "trade", SCHEDULE],
+    ["PaperPilot-PreOpenRetry-TEST", "trade", RETRY_SCHEDULE],
+    ["PaperPilot-PreOpenCheck-TEST", "check", CHECK_SCHEDULE],
+  ]);
+  for (const p of daily) {
+    assert.equal(p.timezone, "America/New_York");
+    assert.match(p.target_arn, /:function:PaperPilot-WeeklyPaperTrade-TEST$/);
+    assert.match(p.role_arn, /:role\/PaperPilot-SchedulerRole-TEST$/);
   }
+  const intraday = pinned.filter((p: any) => p.group === "paperpilot-intraday-paper");
+  assert.deepEqual(intraday.map((p: any) => [p.name, p.mode, p.expression]),
+    INTRADAY_SCHEDULE_DEFS.map((d) => [d.name, d.mode, d.expression]));
+  for (const p of intraday) {
+    assert.equal(p.timezone, "America/New_York");
+    assert.match(p.target_function_arn, /:function:paperpilot-intraday-paper$/);
+    assert.match(p.role_arn, /:role\/PaperPilotIntradaySchedules-SchedulerRole-TEST$/);
+  }
+  assert.deepEqual([...new Set(pinned.map((p: any) => p.mode))].sort(),
+    ["check", "exit", "flat_check", "missed_scan", "monitor", "scan", "trade"]);
+});
+
+test("the pinned definitions match the schedules the bot stacks actually create", () => {
+  const app = new cdk.App({ context: { "aws:cdk:bundling-stacks": [] } });
+  const daily = Template.fromStack(new PaperPilotStack(app, "Daily", {}));
+  const schedules = daily.findResources("AWS::Scheduler::Schedule");
+  for (const d of DAILY_SCHEDULE_DEFS) {
+    const found = Object.entries(schedules).filter(([id]) => id.startsWith(d.label)) as Array<[string, any]>;
+    assert.equal(found.length, 1, d.label);
+    const p = found[0][1].Properties;
+    assert.equal(p.ScheduleExpression, d.expression);
+    assert.equal(p.ScheduleExpressionTimezone, "America/New_York");
+    assert.equal(JSON.parse(p.Target.Input).mode, d.mode);
+  }
+  const intraday = Template.fromStack(new IntradaySchedulesStack(new cdk.App(), "Intraday"));
+  const live = Object.values(intraday.findResources("AWS::Scheduler::Schedule")).map((r: any) => r.Properties);
+  assert.deepEqual(live.map((p) => [p.Name, JSON.parse(p.Target.Input).mode, p.ScheduleExpression]),
+    INTRADAY_SCHEDULE_DEFS.map((d) => [d.name, d.mode, d.expression]));
+});
+
+test("without reserved concurrency the operator is deployed but refuses changes", () => {
+  const t = synth({ skipOperatorReservedConcurrency: true });
+  const fn = Object.values(t.findResources("AWS::Lambda::Function",
+    { Properties: { FunctionName: OPERATOR_FUNCTION_NAME } }))[0] as any;
+  assert.equal(fn.Properties.ReservedConcurrentExecutions, undefined);
+  assert.equal(fn.Properties.Environment.Variables.SERIALIZED, "false");
 });
 
 test("the agent user can only assume the agent role, and the role trusts only that user", () => {

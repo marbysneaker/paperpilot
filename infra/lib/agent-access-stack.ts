@@ -6,9 +6,11 @@ import * as logs from "aws-cdk-lib/aws-logs";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { Construct } from "constructs";
-import { KILL_SWITCH_PARAM } from "./paperpilot-stack";
+import { CHECK_SCHEDULE, KILL_SWITCH_PARAM, RETRY_SCHEDULE, SCHEDULE, SCHEDULE_TZ } from "./paperpilot-stack";
 import { INTRADAY_KILL_SWITCH_PARAM, WORKER_NAME } from "./intraday-worker-stack";
-import { INTRADAY_SCHEDULE_GROUP, INTRADAY_SCHEDULE_NAMES } from "./intraday-schedules-stack";
+import {
+  INTRADAY_SCHEDULE_DEFS, INTRADAY_SCHEDULE_GROUP, INTRADAY_SCHEDULE_NAMES, INTRADAY_SCHEDULE_TZ,
+} from "./intraday-schedules-stack";
 
 /**
  * A fenced-in AWS identity for a future local agent (an LLM on marby's desktop) that
@@ -22,10 +24,13 @@ import { INTRADAY_SCHEDULE_GROUP, INTRADAY_SCHEDULE_NAMES } from "./intraday-sch
  *   - AGENT_ROLE_NAME: what the agent actually works as, in short sessions. It can read the
  *     PaperPilot stacks, and its ONLY write is invoking the operator. It has no raw AWS write.
  *   - OPERATOR_FUNCTION_NAME: a small Lambda (paperpilot/agent_operator) that makes one kind
- *     of change: turn one of the bots' existing schedules on or off, with every other field
- *     copied, auto-delete off, safety schedules never turned off, trading schedules only on
- *     while their safety schedules are on, pinned target and role checked, and at most one
- *     change per schedule per 10 minutes. Bot code changes go through a reviewed PR and CI.
+ *     of change: turn one of the bots' existing schedules on or off. What each schedule is
+ *     (mode, expression, target, role) comes from this stack, not the live schedule; any drift
+ *     in the group is refused. Protection schedules (monitor, exit, flat check, missed scan,
+ *     pre-open check) are never turned off; entry schedules (scan, trade) only go on while every
+ *     protection schedule in their group is on; one change per schedule per 10 minutes; one
+ *     request at a time (reserved concurrency 1); auto-delete always off. Bot code changes go
+ *     through a reviewed PR and CI.
  *   - FREEZE_POLICY_NAME: deny-all. The budget action attaches it to both the user and the
  *     role when actual spend reaches 100% of the budget. Only a human detaches it.
  *
@@ -43,6 +48,12 @@ export const AGENT_USER_NAME = "paperpilot-local-agent";
 export const AGENT_ROLE_NAME = "PaperPilotLocalAgent";
 export const FREEZE_POLICY_NAME = "PaperPilotLocalAgentFreeze";
 export const OPERATOR_FUNCTION_NAME = "paperpilot-agent-operator";
+/** The daily stack's schedules, in the order dailyScheduleNames lists them. */
+export const DAILY_SCHEDULE_DEFS = [
+  { label: "AfterCloseSchedule", expression: SCHEDULE, mode: "trade" },
+  { label: "PreOpenRetrySchedule", expression: RETRY_SCHEDULE, mode: "trade" },
+  { label: "PreOpenCheckSchedule", expression: CHECK_SCHEDULE, mode: "check" },
+];
 /** Each schedule changes at most once in this many seconds. */
 export const OPERATOR_MIN_INTERVAL_SECONDS = 600;
 /** The operator's code: paperpilot/agent_operator, from infra/lib (ts-node) or infra/dist/lib (compiled). */
@@ -154,7 +165,11 @@ export interface AgentAccessStackProps extends cdk.StackProps {
   readonly dailyTableName: string;
   /** The intraday worker's state table name (PaperPilotIntradayWorker output TableName). Required. */
   readonly intradayTableName: string;
-  /** The daily stack's three schedules, by name, in the default group. Required. */
+  /**
+   * The daily stack's three schedules, by name, in the default group, in this order:
+   * AfterCloseSchedule, PreOpenRetrySchedule, PreOpenCheckSchedule. Required. A wrong order
+   * fails closed: the operator sees the mode or expression differ and refuses every change.
+   */
   readonly dailyScheduleNames: string[];
   /** The daily stack's scheduler role name (resource SchedulerRole in PaperPilot). Required. */
   readonly dailySchedulerRoleName: string;
@@ -162,6 +177,12 @@ export interface AgentAccessStackProps extends cdk.StackProps {
   readonly intradaySchedulerRoleName: string;
   /** Monthly cost limit in US dollars, for the whole AWS account. Default 50. */
   readonly monthlyLimitUsd?: number;
+  /**
+   * For accounts whose Lambda concurrency limit refuses any reservation: deploy the operator
+   * without reserved concurrency. It then answers "list" but refuses every change, because two
+   * requests could pass its checks at once. Default false.
+   */
+  readonly skipOperatorReservedConcurrency?: boolean;
 }
 
 export class AgentAccessStack extends cdk.Stack {
@@ -250,12 +271,16 @@ export class AgentAccessStack extends cdk.Stack {
         }),
       },
     });
+    // What each schedule is, as the reviewed stacks define it. The operator trusts only this.
     const pinned = [
-      ...daily.map((name) => ({ group: "default", name, role_arn: schedulerRoleArns[0],
+      ...daily.map((name, i) => ({ group: "default", name, mode: DAILY_SCHEDULE_DEFS[i].mode,
+        expression: DAILY_SCHEDULE_DEFS[i].expression, timezone: SCHEDULE_TZ, role_arn: schedulerRoleArns[0],
         target_arn: fnArn(props.dailyFunctionName) })),
-      ...INTRADAY_SCHEDULE_NAMES.map((name) => ({ group: INTRADAY_SCHEDULE_GROUP, name, role_arn: schedulerRoleArns[1],
+      ...INTRADAY_SCHEDULE_DEFS.map((d) => ({ group: INTRADAY_SCHEDULE_GROUP, name: d.name, mode: d.mode,
+        expression: d.expression, timezone: INTRADAY_SCHEDULE_TZ, role_arn: schedulerRoleArns[1],
         target_function_arn: fnArn(WORKER_NAME) })),
     ];
+    const serialized = !props.skipOperatorReservedConcurrency;
     this.operator = new lambda.Function(this, "Operator", {
       functionName: OPERATOR_FUNCTION_NAME,
       description: "PaperPilot agent operator: the agent's only write; turns bot schedules on or off within fixed rules",
@@ -266,9 +291,13 @@ export class AgentAccessStack extends cdk.Stack {
       role: this.operatorRole,
       timeout: cdk.Duration.seconds(30),
       memorySize: 128,
+      // One request at a time, so two requests can't both pass the checks before either writes.
+      reservedConcurrentExecutions: serialized ? 1 : undefined,
+      retryAttempts: 0,
       environment: {
         SCHEDULES: this.toJsonString(pinned),
         MIN_INTERVAL_SECONDS: String(OPERATOR_MIN_INTERVAL_SECONDS),
+        SERIALIZED: serialized ? "true" : "false",
       },
       logGroup: operatorLogs,
     });
