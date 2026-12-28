@@ -32,6 +32,7 @@ import statistics
 from datetime import date
 from pathlib import Path
 
+from paperpilot.exchange_calendar import sessions_between
 from paperpilot.intraday.bars import SymbolData, load_dir
 from paperpilot.intraday.cli import DEFAULT_WATCHLIST
 from paperpilot.intraday.strategy import RuleConfig, ScanConfig, candidates, find_entry, opening_range
@@ -84,9 +85,14 @@ def compare(sip: dict[str, SymbolData], iex: dict[str, SymbolData], *, start: da
     sip = {x: sip[x] for x in present}
     iex = {x: iex[x] for x in present}
     if "SPY" not in present:
-        days = []
+        days, sip_only, iex_only, absent_both = [], [], [], []
     else:
-        days = sorted(set(sip["SPY"].dates) & set(iex["SPY"].dates))
+        spy_sip, spy_iex = set(sip["SPY"].dates), set(iex["SPY"].dates)
+        days = sorted(spy_sip & spy_iex)
+        # Only sessions with SPY bars on both feeds are compared; surface the rest.
+        sip_only, iex_only = sorted(spy_sip - spy_iex), sorted(spy_iex - spy_sip)
+        seen = spy_sip | spy_iex
+        absent_both = [d for d in sessions_between(min(seen), max(seen)) if d not in seen]
     # Skip the scanner's warm-up, as the backtest does.
     days = [d for i, d in enumerate(days) if i >= scan.lookback and (start is None or d >= start)]
     rows, relv, or_bp = [], [], []
@@ -115,6 +121,7 @@ def compare(sip: dict[str, SymbolData], iex: dict[str, SymbolData], *, start: da
     rate = same_trade / n if n else 0.0
     return {
         "symbols": present, "missing_symbols": missing_symbols, "live_unscored": live_unscored,
+        "spy_sip_only": sip_only, "spy_iex_only": iex_only, "absent_both": absent_both,
         "coverage": {f: {x: coverage(u[x], days) for x in present} for f, u in (("sip", sip), ("iex", iex))},
         "sessions": n, "rows": rows, "same_trade": same_trade, "same_pick": same_pick,
         "active_days": len(active), "active_same": active_same,
@@ -141,8 +148,13 @@ def render(res: dict) -> str:
         return "\n".join(out + ["sessions compared: 0", f"verdict: {res['verdict']}"])
     rows = res["rows"]
     active = res["active_days"]
+    for label, key in (("SPY sessions only in SIP (not compared)", "spy_sip_only"),
+                       ("SPY sessions only in IEX (not compared)", "spy_iex_only"),
+                       ("calendar sessions missing from both feeds", "absent_both")):
+        found = res[key]
+        out.append(f"{label}: {len(found)}" + (" (" + ", ".join(str(d) for d in found) + ")" if found else ""))
     out += [
-        f"sessions compared: {n} ({rows[0]['date']} to {rows[-1]['date']})",
+        f"sessions compared: {n} ({rows[0]['date']} to {rows[-1]['date']}), matched sessions only",
         f"same entry signal (symbol, or none on both): {res['same_trade']}/{n} = {res['rate']:.1%}",
         f"same entry on days either feed has one: {res['active_same']}/{active}"
         + (f" = {res['active_same'] / active:.1%}" if active else ""),

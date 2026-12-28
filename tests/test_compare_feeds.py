@@ -95,6 +95,28 @@ class CompareFeedsTest(unittest.TestCase):
         self.assertEqual(res["coverage"]["iex"][sym][0], 1)
         self.assertIn(f"{sym} 1", cf.render(res))
 
+    def test_spy_session_missing_on_one_feed_is_reported(self):
+        iex = synthetic_universe(START, END)
+        day = iex["SPY"].dates[40]
+        del iex["SPY"].days[day]
+        iex["SPY"].cache.clear()
+        res = cf.compare(self.sip, iex)
+        self.assertEqual(res["spy_sip_only"], [day])
+        self.assertEqual(res["spy_iex_only"], [])
+        self.assertNotIn(day, [r["date"] for r in res["rows"]])
+        self.assertIn(f"SPY sessions only in SIP (not compared): 1 ({day})", cf.render(res))
+
+    def test_session_missing_from_both_feeds_is_reported(self):
+        sip, iex = synthetic_universe(START, END), synthetic_universe(START, END)
+        day = sip["SPY"].dates[40]
+        for u in (sip, iex):
+            for data in u.values():
+                data.days.pop(day, None)
+                data.cache.clear()
+        res = cf.compare(sip, iex)
+        self.assertIn(day, res["absent_both"])
+        self.assertIn("calendar sessions missing from both feeds: ", cf.render(res))
+
     def test_active_day_agreement_is_reported(self):
         res = cf.compare(self.sip, synthetic_universe(START, END))
         self.assertGreater(res["active_days"], 0)
