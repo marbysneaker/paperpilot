@@ -1,7 +1,8 @@
 # How changes get into main
 
 One rule for everyone, people and agents alike. Agreed by marby (project
-leader) on Dec 25, 2026.
+leader) on Dec 25, 2026, and updated by marby on Dec 28, 2026: one approval
+is enough to merge, and only AWS keys still need marby.
 
 ## The merge rule
 
@@ -16,14 +17,17 @@ leader) on Dec 25, 2026.
 4. **The writer merges.** Once the approved SHA is still the PR's head and its
    checks pass, the person or agent who opened it merges it. Reviewers
    approve; they don't merge someone else's PR.
-5. **Money, keys or kill switches also need marby.** If a PR touches any of
-   the areas below, it also needs marby's approval of the same exact commit
-   before it merges, on top of the reviewer's. A new commit needs marby's
-   approval again.
+5. **AWS keys also need marby.** If a PR creates, rotates, stores or hands
+   out an AWS access key or any other long-lived AWS credential, it also needs
+   marby's approval of the same exact commit before it merges, on top of the
+   reviewer's. A new commit needs marby's approval again. Nothing else needs
+   marby: one reviewer's approval with green checks is enough.
 
-## What counts as money, keys or kill switches
+## What no longer needs marby
 
-- Alpaca credentials anywhere: keys, secrets, `.env.example`, Secrets Manager.
+While PaperPilot trades paper money only, these merge on one reviewer's
+approval with green checks, the same as any other PR:
+
 - The kill switches: SSM parameters `/paperpilot/kill-switch` and
   `/paperpilot/intraday/kill-switch`, and any code that reads or changes them.
 - Order and account code: `paperpilot/alpaca.py`, `paperpilot/paper.py`,
@@ -31,11 +35,10 @@ leader) on Dec 25, 2026.
   `paperpilot/intraday/aws_worker.py`.
 - Infrastructure and deploys: everything under `infra/` and
   `.github/workflows/` (schedules, IAM, secrets, alarms, deploy jobs).
-- Account settings: paper vs live, buying power, leverage, position size,
-  or anything else that changes how much money a trade can use.
 
-If you're not sure whether a PR counts, treat it as if it does and ask
-marby.
+If you're not sure whether a PR touches AWS keys, treat it as if it does and
+ask marby. Moving from paper to live trading is still marby's decision alone
+(see G3 in [docs/brd.md](docs/brd.md)).
 
 ## Code reviewers
 
@@ -44,7 +47,7 @@ not on code reviews.
 
 ## Where approvals are recorded
 
-A reviewer approves in the SideQuest Lab group chat, naming the PR number and
+A reviewer approves in the Paperpilot group chat, naming the PR number and
 the full commit SHA they reviewed. Before merging, the writer adds a PR
 comment that links or quotes each approval with who approved, when, and that
 SHA, and checks that the SHA is still the PR's head. A GitHub review approval
