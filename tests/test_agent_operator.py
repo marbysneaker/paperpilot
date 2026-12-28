@@ -25,18 +25,21 @@ INTRADAY = [
     ("early-flat-check", "10 13", "flat_check"), ("regular-flat-check", "10 16", "flat_check"),
     ("missed-scan-check", "0 10", "missed_scan"),
 ]
-SPECS = [
-    {"group": "default", "name": "PaperPilot-AfterClose-TEST", "mode": "trade",
-     "expression": "cron(15 17 ? * MON-FRI *)", "timezone": TZ, "role_arn": DAILY_ROLE, "target_arn": DAILY_FN},
-    {"group": "default", "name": "PaperPilot-PreOpenRetry-TEST", "mode": "trade",
-     "expression": "cron(15 7 ? * * *)", "timezone": TZ, "role_arn": DAILY_ROLE, "target_arn": DAILY_FN},
-    {"group": "default", "name": "PaperPilot-PreOpenCheck-TEST", "mode": "check",
-     "expression": "cron(0 8 ? * MON-FRI *)", "timezone": TZ, "role_arn": DAILY_ROLE, "target_arn": DAILY_FN},
-] + [
-    {"group": GROUP, "name": f"paperpilot-intraday-{n}", "mode": mode, "expression": f"cron({t} ? * MON-FRI *)",
-     "timezone": TZ, "role_arn": INTRADAY_ROLE, "target_function_arn": WORKER_FN}
-    for n, t, mode in INTRADAY
+DAILY_RETRY = {"MaximumRetryAttempts": 2, "MaximumEventAgeInSeconds": 3600}
+INTRADAY_RETRY = {"MaximumRetryAttempts": 0, "MaximumEventAgeInSeconds": 60}
+INTRADAY_EVENT = {"workflow": "paperpilot-intraday-paper-v1", "scheduled_at": "<aws.scheduler.scheduled-time>"}
+DLQ = "arn:aws:sqs:us-west-2:111122223333:PaperPilotIntradaySchedules-DeliveryFailures-TEST"
+GROUPS = [
+    {"group": "default", "role_arn": DAILY_ROLE, "target_arn": DAILY_FN, "timezone": TZ, "event": {},
+     "flexible": {"Mode": "OFF"}, "retry": DAILY_RETRY, "dead_letter": False, "schedules": [
+         ["PaperPilot-AfterClose-TEST", "trade", "cron(15 17 ? * MON-FRI *)"],
+         ["PaperPilot-PreOpenRetry-TEST", "trade", "cron(15 7 ? * * *)"],
+         ["PaperPilot-PreOpenCheck-TEST", "check", "cron(0 8 ? * MON-FRI *)"]]},
+    {"group": GROUP, "role_arn": INTRADAY_ROLE, "target_function_arn": WORKER_FN, "timezone": TZ,
+     "event": INTRADAY_EVENT, "flexible": {"Mode": "OFF"}, "retry": INTRADAY_RETRY, "dead_letter": True,
+     "schedules": [[f"paperpilot-intraday-{n}", mode, f"cron({t} ? * MON-FRI *)"] for n, t, mode in INTRADAY]},
 ]
+SPECS = [{"group": g["group"], "name": n, "mode": m, "expression": e} for g in GROUPS for n, m, e in g["schedules"]]
 SCAN = f"{GROUP}/paperpilot-intraday-scan"
 MONITOR = f"{GROUP}/paperpilot-intraday-monitor-midday"
 EXIT = f"{GROUP}/paperpilot-intraday-regular-exit"
@@ -46,18 +49,21 @@ PROTECTION = [f"{s['group']}/{s['name']}" for s in SPECS if s["mode"] in op.PROT
 
 
 def live(spec, state="DISABLED"):
-    target_arn = spec.get("target_arn") or f"{spec['target_function_arn']}:7"
-    payload = {"mode": spec["mode"]} if spec["group"] == "default" else {
-        "workflow": "paperpilot-intraday-paper-v1", "mode": spec["mode"],
-        "scheduled_at": "<aws.scheduler.scheduled-time>"}
+    daily = spec["group"] == "default"
+    target = {"Arn": DAILY_FN if daily else f"{WORKER_FN}:7", "RoleArn": DAILY_ROLE if daily else INTRADAY_ROLE,
+              "Input": json.dumps({"mode": spec["mode"]} if daily else {
+                  "workflow": INTRADAY_EVENT["workflow"], "mode": spec["mode"],
+                  "scheduled_at": INTRADAY_EVENT["scheduled_at"]}),
+              "RetryPolicy": dict(DAILY_RETRY if daily else INTRADAY_RETRY)}
+    if not daily:
+        target["DeadLetterConfig"] = {"Arn": DLQ}
     return {
         "Arn": f"arn:aws:scheduler:us-west-2:111122223333:schedule/{spec['group']}/{spec['name']}",
         "GroupName": spec["group"], "Name": spec["name"], "State": state,
-        "ScheduleExpression": spec["expression"], "ScheduleExpressionTimezone": spec["timezone"],
+        "ScheduleExpression": spec["expression"], "ScheduleExpressionTimezone": TZ,
         "FlexibleTimeWindow": {"Mode": "OFF"}, "Description": "PaperPilot", "ActionAfterCompletion": "NONE",
         "LastModificationDate": NOW - timedelta(days=1), "CreationDate": NOW - timedelta(days=2),
-        "Target": {"Arn": target_arn, "RoleArn": spec["role_arn"], "Input": json.dumps(payload),
-                   "RetryPolicy": {"MaximumRetryAttempts": 0, "MaximumEventAgeInSeconds": 60}},
+        "Target": target,
     }
 
 
@@ -79,7 +85,7 @@ class FakeScheduler:
         raise AssertionError(f"operator called scheduler.{name}")
 
 
-ENV = {"SCHEDULES": json.dumps(SPECS), "MIN_INTERVAL_SECONDS": "600", "SERIALIZED": "true"}
+ENV = {"SCHEDULES": json.dumps(GROUPS), "MIN_INTERVAL_SECONDS": "600", "SERIALIZED": "true"}
 CONFIG = op.load_config(ENV)
 
 
@@ -164,6 +170,17 @@ def test_mode_comes_from_the_config_not_the_live_schedule():
     (lambda s: s.__setitem__("ScheduleExpressionTimezone", "UTC"), "time zone"),
     (lambda s: s.__setitem__("ActionAfterCompletion", "DELETE"), "auto-delete"),
     (lambda s: s.__setitem__("EndDate", NOW + timedelta(days=1)), "end date"),
+    (lambda s: s.__setitem__("StartDate", NOW + timedelta(days=30)), "start date"),
+    (lambda s: s.__setitem__("FlexibleTimeWindow", {"Mode": "FLEXIBLE", "MaximumWindowInMinutes": 15}),
+     "delivery window"),
+    (lambda s: s["Target"].__setitem__("RetryPolicy", {"MaximumRetryAttempts": 5, "MaximumEventAgeInSeconds": 3600}),
+     "retries"),
+    (lambda s: s["Target"].pop("DeadLetterConfig"), "dead-letter queue"),
+    (lambda s: s["Target"].__setitem__("Input", s["Target"]["Input"].replace("paper-v1", "paper-v2")), "event"),
+    (lambda s: s["Target"].__setitem__("Input", s["Target"]["Input"].replace("<aws.scheduler.scheduled-time>",
+                                                                             "2026-12-28T14:45:00Z")), "event"),
+    (lambda s: s["Target"].__setitem__("Input", json.dumps({**json.loads(s["Target"]["Input"]), "extra": 1})),
+     "event"),
 ])
 def test_drift_on_any_schedule_in_the_group_is_refused(change, what):
     for drifted in (EXIT, MONITOR, SCAN):
@@ -196,8 +213,9 @@ def test_drift_in_one_group_does_not_block_the_other():
 
 def test_unknown_schedules_states_and_actions_are_refused():
     client = FakeScheduler()
-    with pytest.raises(op.Refused, match="not one of the bots' schedules"):
-        set_state(client, "default/SomethingElse", "ENABLED")
+    with pytest.raises(op.Refused, match="not one of the bots' schedules") as err:
+        set_state(client, "default/SomethingElse" + "x" * 5000, "ENABLED")
+    assert "SomethingElse" not in str(err.value)
     with pytest.raises(op.Refused, match="state must be"):
         set_state(client, SCAN, "DELETE")
     for action in ("update_schedule", "delete_schedule", "update_function_code", None):
@@ -256,8 +274,20 @@ def test_list_reports_state_mode_protection_and_drift_and_writes_nothing():
     assert client.updates == []
 
 
+def test_daily_event_must_be_exactly_its_mode():
+    client = FakeScheduler()
+    client.schedules[DAILY_CHECK]["Target"]["Input"] = json.dumps({"mode": "check", "dry_run": False})
+    with pytest.raises(op.Refused, match="PreOpenCheck-TEST differs .*event"):
+        set_state(client, DAILY_CHECK, "ENABLED")
+
+
+def test_refused_message_in_the_log_is_cut_short():
+    line = op.log_line({"action": "list"}, {"ok": False, "refused": "r" * 5000})
+    assert len(line) < 400
+
+
 def test_unknown_mode_in_config_is_rejected():
-    bad = [{**SPECS[0], "mode": "yolo"}]
+    bad = [{**GROUPS[0], "schedules": [["x", "yolo", "cron(0 8 ? * MON-FRI *)"]]}]
     with pytest.raises(ValueError, match="unknown mode"):
         op.load_config({"SCHEDULES": json.dumps(bad)})
 

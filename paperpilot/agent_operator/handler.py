@@ -11,9 +11,10 @@ exit, flat_check, missed_scan, check: protects or checks them).
 
 Rules, all checked before anything is written:
   * the schedule must be in the config;
-  * every schedule in its group must still match the config exactly (mode, expression, time
-    zone, target, role, no auto-delete, no end date; the intraday ones all on the same worker
-    version). Any drift is a human's to fix, and the operator refuses;
+  * every schedule in its group must still match the config exactly (target, role, the whole
+    event, expression, time zone, delivery window, retries, dead-letter queue, no auto-delete,
+    no start or end date; the intraday ones all on the same worker version). Any drift is a
+    human's to fix, and the operator refuses;
   * protection schedules may be turned on, never off;
   * an entry schedule may be turned on only while every protection schedule in its group is on;
   * each schedule changes at most once per MIN_INTERVAL_SECONDS, and a schedule without a
@@ -53,21 +54,30 @@ class Refused(Exception):
 def load_config(env=None) -> dict:
     """Reads the deploy-time config from the environment.
 
-    SCHEDULES: JSON list of {"group", "name", "mode", "expression", "timezone", "role_arn", and
-    either "target_arn" (exact) or "target_function_arn" (a published version of that function,
-    the same version for the whole group)}.
+    SCHEDULES is compact, to stay well inside Lambda's 4 KB environment limit: a JSON list of
+    groups, each {"group", "role_arn", "timezone", "event" (the fixed part of the target input),
+    "flexible" (FlexibleTimeWindow), "retry" (RetryPolicy), "dead_letter" (bool), either
+    "target_arn" (exact) or "target_function_arn" (a published version, the same for the whole
+    group), and "schedules": [[name, mode, expression], ...]}.
     """
     env = os.environ if env is None else env
     out = {}
-    for s in json.loads(env["SCHEDULES"]):
-        key = f"{s['group']}/{s['name']}"
-        if s["mode"] not in ENTRY_MODES | PROTECTION_MODES:
-            raise ValueError(f"{key}: unknown mode {s['mode']!r}")
-        if "target_arn" in s:
-            target = re.compile("^" + re.escape(s["target_arn"]) + "$")
+    for g in json.loads(env["SCHEDULES"]):
+        if "target_arn" in g:
+            target = re.compile("^" + re.escape(g["target_arn"]) + "$")
         else:
-            target = re.compile("^" + re.escape(s["target_function_arn"]) + r":[1-9][0-9]*$")
-        out[key] = {**s, "key": key, "target": target, "protection": s["mode"] in PROTECTION_MODES}
+            target = re.compile("^" + re.escape(g["target_function_arn"]) + r":[1-9][0-9]*$")
+        for name, mode, expression in g["schedules"]:
+            key = f"{g['group']}/{name}"
+            if mode not in ENTRY_MODES | PROTECTION_MODES:
+                raise ValueError(f"{key}: unknown mode {mode!r}")
+            out[key] = {
+                "key": key, "group": g["group"], "name": name, "mode": mode, "expression": expression,
+                "timezone": g["timezone"], "role_arn": g["role_arn"], "target": target,
+                "versioned": "target_function_arn" in g, "event": {**g["event"], "mode": mode},
+                "flexible": g["flexible"], "retry": g["retry"], "dead_letter": bool(g["dead_letter"]),
+                "protection": mode in PROTECTION_MODES,
+            }
     return {
         "schedules": out,
         "min_interval": int(env.get("MIN_INTERVAL_SECONDS", "600")),
@@ -75,11 +85,12 @@ def load_config(env=None) -> dict:
     }
 
 
-def _live_mode(schedule: dict):
+def _live_event(schedule: dict):
     try:
-        return json.loads((schedule.get("Target") or {}).get("Input") or "{}").get("mode")
-    except (ValueError, AttributeError):
+        event = json.loads((schedule.get("Target") or {}).get("Input") or "")
+    except (ValueError, TypeError, AttributeError):
         return None
+    return event if isinstance(event, dict) else None
 
 
 def _drift(spec: dict, live: dict) -> list:
@@ -90,14 +101,25 @@ def _drift(spec: dict, live: dict) -> list:
         problems.append("target")
     if target.get("RoleArn") != spec["role_arn"]:
         problems.append("role")
-    if _live_mode(live) != spec["mode"]:
+    event = _live_event(live)
+    if event is None or event.get("mode") != spec["mode"]:
         problems.append("mode")
+    if event != spec["event"]:
+        problems.append("event")
     if live.get("ScheduleExpression") != spec["expression"]:
         problems.append("expression")
     if live.get("ScheduleExpressionTimezone") != spec["timezone"]:
         problems.append("time zone")
+    if live.get("FlexibleTimeWindow") != spec["flexible"]:
+        problems.append("delivery window")
+    if target.get("RetryPolicy") != spec["retry"]:
+        problems.append("retries")
+    if spec["dead_letter"] and not (target.get("DeadLetterConfig") or {}).get("Arn"):
+        problems.append("dead-letter queue")
     if live.get("ActionAfterCompletion") not in (None, "NONE"):
         problems.append("auto-delete")
+    if live.get("StartDate") is not None:
+        problems.append("start date")
     if live.get("EndDate") is not None:
         problems.append("end date")
     if live.get("State") not in STATES:
@@ -116,8 +138,7 @@ def _group(client, config: dict, group: str) -> dict:
         if problems:
             raise Refused(f"{key} differs from its reviewed definition ({', '.join(problems)}); a human must fix it")
         live[key] = s
-    versions = {(s.get("Target") or {}).get("Arn") for k, s in live.items()
-                if "target_function_arn" in config["schedules"][k]}
+    versions = {(s.get("Target") or {}).get("Arn") for k, s in live.items() if config["schedules"][k]["versioned"]}
     if len(versions) > 1:
         raise Refused(f"the {group} schedules point at different worker versions; a human must fix it")
     return live
@@ -137,7 +158,7 @@ def set_schedule_state(client, config: dict, key: str, state: str, now: datetime
         raise Refused(f"state must be one of {', '.join(STATES)}")
     spec = config["schedules"].get(key)
     if spec is None:
-        raise Refused(f"{key} is not one of the bots' schedules this operator may change")
+        raise Refused("that schedule is not one of the bots' schedules this operator may change")
     live = _group(client, config, spec["group"])
     current = live[key]
 
@@ -163,13 +184,13 @@ def set_schedule_state(client, config: dict, key: str, state: str, now: datetime
         "Name": spec["name"],
         "ScheduleExpression": spec["expression"],
         "ScheduleExpressionTimezone": spec["timezone"],
-        "FlexibleTimeWindow": current["FlexibleTimeWindow"],
+        "FlexibleTimeWindow": spec["flexible"],
         "Target": current["Target"],
         "State": state,
         "ActionAfterCompletion": "NONE",
         "ClientToken": str(uuid.uuid4()),
     }
-    for field in ("Description", "StartDate", "KmsKeyArn"):
+    for field in ("Description", "KmsKeyArn"):
         if current.get(field) is not None:
             update[field] = current[field]
     client.update_schedule(**update)
@@ -194,7 +215,8 @@ def log_line(event, result: dict) -> str:
     """One bounded log line: only the known request fields, each cut short."""
     fields = event if isinstance(event, dict) else {}
     request = {k: str(fields.get(k, ""))[:MAX_LOGGED] for k in ("action", "schedule", "state", "reason") if k in fields}
-    summary = {k: result[k] for k in ("ok", "schedule", "state", "changed", "refused") if k in result}
+    summary = {k: (str(result[k])[:MAX_LOGGED] if isinstance(result[k], str) else result[k])
+               for k in ("ok", "schedule", "state", "changed", "refused") if k in result}
     return json.dumps({"request": request, "result": summary})
 
 

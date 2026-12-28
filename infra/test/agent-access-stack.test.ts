@@ -141,38 +141,56 @@ test("operator PassRole is fenced to the two exact scheduler roles and the Sched
   assert.deepEqual(elsewhere.Condition, { StringNotEquals: { "iam:PassedToService": "scheduler.amazonaws.com" } });
 });
 
-test("the operator is pinned to each schedule's reviewed mode, expression, target and role", () => {
+const operatorEnv = (t: Template) => (Object.values(t.findResources("AWS::Lambda::Function",
+  { Properties: { FunctionName: OPERATOR_FUNCTION_NAME } }))[0] as any).Properties.Environment.Variables;
+
+test("the operator is pinned to each schedule's reviewed event, delivery settings, target and role", () => {
   const t = synth();
   const fns = t.findResources("AWS::Lambda::Function", { Properties: { FunctionName: OPERATOR_FUNCTION_NAME } });
   assert.equal(Object.keys(fns).length, 1);
   const fn = Object.values(fns)[0] as any;
   assert.equal(fn.Properties.Handler, "handler.handler");
   assert.equal(fn.Properties.ReservedConcurrentExecutions, 1);
-  assert.equal(fn.Properties.Environment.Variables.MIN_INTERVAL_SECONDS, "600");
-  assert.equal(fn.Properties.Environment.Variables.SERIALIZED, "true");
-  const pinned = JSON.parse(flat(fn.Properties.Environment.Variables.SCHEDULES));
-  assert.equal(pinned.length, 12);
-  const daily = pinned.filter((p: any) => p.group === "default");
-  assert.deepEqual(daily.map((p: any) => [p.name, p.mode, p.expression]), [
+  const env = operatorEnv(t);
+  assert.equal(env.MIN_INTERVAL_SECONDS, "600");
+  assert.equal(env.SERIALIZED, "true");
+  const [daily, intraday] = JSON.parse(flat(env.SCHEDULES));
+  assert.equal(daily.group, "default");
+  assert.deepEqual(daily.schedules, [
     ["PaperPilot-AfterClose-TEST", "trade", SCHEDULE],
     ["PaperPilot-PreOpenRetry-TEST", "trade", RETRY_SCHEDULE],
     ["PaperPilot-PreOpenCheck-TEST", "check", CHECK_SCHEDULE],
   ]);
-  for (const p of daily) {
-    assert.equal(p.timezone, "America/New_York");
-    assert.match(p.target_arn, /:function:PaperPilot-WeeklyPaperTrade-TEST$/);
-    assert.match(p.role_arn, /:role\/PaperPilot-SchedulerRole-TEST$/);
-  }
-  const intraday = pinned.filter((p: any) => p.group === "paperpilot-intraday-paper");
-  assert.deepEqual(intraday.map((p: any) => [p.name, p.mode, p.expression]),
-    INTRADAY_SCHEDULE_DEFS.map((d) => [d.name, d.mode, d.expression]));
-  for (const p of intraday) {
-    assert.equal(p.timezone, "America/New_York");
-    assert.match(p.target_function_arn, /:function:paperpilot-intraday-paper$/);
-    assert.match(p.role_arn, /:role\/PaperPilotIntradaySchedules-SchedulerRole-TEST$/);
-  }
-  assert.deepEqual([...new Set(pinned.map((p: any) => p.mode))].sort(),
+  assert.match(daily.target_arn, /:function:PaperPilot-WeeklyPaperTrade-TEST$/);
+  assert.match(daily.role_arn, /:role\/PaperPilot-SchedulerRole-TEST$/);
+  assert.deepEqual([daily.timezone, daily.event, daily.flexible, daily.retry, daily.dead_letter],
+    ["America/New_York", {}, { Mode: "OFF" }, { MaximumRetryAttempts: 2, MaximumEventAgeInSeconds: 3600 }, false]);
+  assert.equal(intraday.group, "paperpilot-intraday-paper");
+  assert.deepEqual(intraday.schedules, INTRADAY_SCHEDULE_DEFS.map((d) => [d.name, d.mode, d.expression]));
+  assert.match(intraday.target_function_arn, /:function:paperpilot-intraday-paper$/);
+  assert.match(intraday.role_arn, /:role\/PaperPilotIntradaySchedules-SchedulerRole-TEST$/);
+  assert.deepEqual([intraday.timezone, intraday.event, intraday.flexible, intraday.retry, intraday.dead_letter],
+    ["America/New_York", { workflow: "paperpilot-intraday-paper-v1", scheduled_at: "<aws.scheduler.scheduled-time>" },
+      { Mode: "OFF" }, { MaximumRetryAttempts: 0, MaximumEventAgeInSeconds: 60 }, true]);
+  assert.deepEqual([...new Set([...daily.schedules, ...intraday.schedules].map((x: any) => x[1]))].sort(),
     ["check", "exit", "flat_check", "missed_scan", "monitor", "scan", "trade"]);
+});
+
+test("the operator's environment fits Lambda's 4 KB limit with the longest valid names", () => {
+  const long = (prefix: string, n: number) => (prefix + "x".repeat(n)).slice(0, n);
+  const t = synth({
+    dailyFunctionName: long("PaperPilot-WeeklyPaperTrade", 64),
+    dailySchedulerRoleName: long("PaperPilot-SchedulerRole", 64),
+    intradaySchedulerRoleName: long("PaperPilotIntradaySchedules-SchedulerRole", 64),
+    dailyScheduleNames: ["a", "b", "c"].map((c) => long(`PaperPilot-${c}`, 64)),
+  });
+  const env = operatorEnv(t);
+  // Resolve the tokens with the longest real values: a 12-digit account, the longest partition and region.
+  const resolve = (v: any) => flat(v).replace(/\{AWS::AccountId\}/g, "123456789012")
+    .replace(/\{AWS::Partition\}/g, "aws-us-gov").replace(/\{AWS::Region\}/g, "ap-southeast-5");
+  const bytes = Object.entries(env).reduce((n, [k, v]) => n + Buffer.byteLength(k) + Buffer.byteLength(resolve(v)), 0);
+  assert.ok(!resolve(env.SCHEDULES).includes("{"), "every token resolved");
+  assert.ok(bytes < 3500, `operator environment is ${bytes} bytes; Lambda allows 4096`);
 });
 
 test("the pinned definitions match the schedules the bot stacks actually create", () => {
@@ -185,12 +203,26 @@ test("the pinned definitions match the schedules the bot stacks actually create"
     const p = found[0][1].Properties;
     assert.equal(p.ScheduleExpression, d.expression);
     assert.equal(p.ScheduleExpressionTimezone, "America/New_York");
-    assert.equal(JSON.parse(p.Target.Input).mode, d.mode);
+    assert.deepEqual(JSON.parse(p.Target.Input), { mode: d.mode });
+    assert.deepEqual(p.FlexibleTimeWindow, { Mode: "OFF" });
+    assert.deepEqual(p.Target.RetryPolicy, { MaximumRetryAttempts: 2, MaximumEventAgeInSeconds: 3600 });
+    assert.equal(p.StartDate, undefined);
+    assert.equal(p.EndDate, undefined);
   }
   const intraday = Template.fromStack(new IntradaySchedulesStack(new cdk.App(), "Intraday"));
   const live = Object.values(intraday.findResources("AWS::Scheduler::Schedule")).map((r: any) => r.Properties);
   assert.deepEqual(live.map((p) => [p.Name, JSON.parse(p.Target.Input).mode, p.ScheduleExpression]),
     INTRADAY_SCHEDULE_DEFS.map((d) => [d.name, d.mode, d.expression]));
+  for (const p of live) {
+    assert.deepEqual(JSON.parse(p.Target.Input), { workflow: "paperpilot-intraday-paper-v1",
+      mode: JSON.parse(p.Target.Input).mode, scheduled_at: "<aws.scheduler.scheduled-time>" });
+    assert.deepEqual(Object.keys(JSON.parse(p.Target.Input)).sort(), ["mode", "scheduled_at", "workflow"]);
+    assert.deepEqual(p.FlexibleTimeWindow, { Mode: "OFF" });
+    assert.deepEqual(p.Target.RetryPolicy, { MaximumRetryAttempts: 0, MaximumEventAgeInSeconds: 60 });
+    assert.ok(p.Target.DeadLetterConfig.Arn);
+    assert.equal(p.StartDate, undefined);
+    assert.equal(p.EndDate, undefined);
+  }
 });
 
 test("without reserved concurrency the operator is deployed but refuses changes", () => {
@@ -198,7 +230,7 @@ test("without reserved concurrency the operator is deployed but refuses changes"
   const fn = Object.values(t.findResources("AWS::Lambda::Function",
     { Properties: { FunctionName: OPERATOR_FUNCTION_NAME } }))[0] as any;
   assert.equal(fn.Properties.ReservedConcurrentExecutions, undefined);
-  assert.equal(fn.Properties.Environment.Variables.SERIALIZED, "false");
+  assert.equal(operatorEnv(t).SERIALIZED, "false");
 });
 
 test("the agent user can only assume the agent role, and the role trusts only that user", () => {
@@ -306,6 +338,8 @@ test("bad inputs are refused", () => {
   assert.throws(() => stack({ notifyEmail: undefined }), /notifyEmail is required/);
   assert.throws(() => stack({ dailyFunctionName: undefined }), /dailyFunctionName is required/);
   assert.throws(() => stack({ dailyTableName: "a b" }), /dailyTableName is required/);
+  assert.throws(() => stack({ dailyFunctionName: "f".repeat(65) }), /dailyFunctionName is required/);
+  assert.throws(() => stack({ dailySchedulerRoleName: "r".repeat(65) }), /dailySchedulerRoleName is required/);
   assert.throws(() => stack({ intradayTableName: undefined }), /intradayTableName is required/);
   assert.throws(() => stack({ dailySchedulerRoleName: undefined }), /dailySchedulerRoleName is required/);
   assert.throws(() => stack({ intradaySchedulerRoleName: "Role*" }), /intradaySchedulerRoleName is required/);

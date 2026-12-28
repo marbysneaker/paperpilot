@@ -62,7 +62,10 @@ Requests:
 ```
 
 What each schedule is comes from this stack's config, never from the live schedule: its
-mode, expression, time zone, target and role, as the reviewed bot stacks define them. Modes
+mode, whole event, expression, time zone, delivery window, retries, dead-letter queue, target
+and role, as the reviewed bot stacks define them. The config is compact (shared values once
+per group) to stay well inside Lambda's 4 KB limit on environment variables; a test checks the
+size with the longest valid names. Modes
 fall in two kinds:
 
 - **Protection:** `monitor` (places and repairs protective stops on open positions), `exit`,
@@ -75,9 +78,11 @@ Before it writes anything, the operator checks:
    (names given at deploy time, in order AfterClose, PreOpenRetry, PreOpenCheck) and the nine
    fixed-name intraday ones.
 2. **No drift anywhere in the group.** Every schedule in the group still has its configured
-   mode, expression, time zone, target (the daily function exactly, or a published worker
-   version) and role, no auto-delete and no end date, and the nine intraday schedules all point
-   at the same worker version. If anything differs, the schedule was changed outside the
+   target (the daily function exactly, or a published worker version) and role, its whole
+   event (for intraday: `workflow`, `mode` and `scheduled_at`, nothing else), expression, time
+   zone, delivery window (off), retries, a dead-letter queue (intraday), no auto-delete and no
+   start or end date, and the nine intraday schedules all point at the same worker version. A
+   protection schedule that is on but would send a rejected or late event doesn't count. If anything differs, the schedule was changed outside the
    reviewed path, and the operator refuses every change in that group until a human fixes it.
 3. **Protection stays on.** Protection schedules, monitors included, can be turned on, never
    off, through the operator.
@@ -117,9 +122,10 @@ build if either role allows an action that isn't on its list, or takes a managed
 - **What the agent can still do through the operator:** turn protection schedules on, turn
   the entry schedules on once every protection schedule in their group is on, and turn entry
   schedules off. That is real trading control on the paper account.
-- **The stop the agent can't undo** is marby's, by hand: turn the kill switches on, disable
-  the schedules, set a bot's reserved concurrency to 0, and attach the freeze policy. The agent
-  is denied all four.
+- **The stop the agent can't undo** is marby's, by hand, in this order: first attach the
+  freeze policy to the agent role and user (until then the agent can turn protection schedules
+  back on through the operator), then turn the kill switches on, disable the schedules, and set
+  a bot's reserved concurrency to 0 if needed. The agent is denied all of these directly.
 - **Exact names.** The daily schedules and both scheduler roles have CloudFormation-made
   names, so you pass them in at deploy time (below). Copy them from the stack resources with
   the commands below and check each one. A name that doesn't exist fails closed, but a wrong

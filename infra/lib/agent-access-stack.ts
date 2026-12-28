@@ -6,10 +6,13 @@ import * as logs from "aws-cdk-lib/aws-logs";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { Construct } from "constructs";
-import { CHECK_SCHEDULE, KILL_SWITCH_PARAM, RETRY_SCHEDULE, SCHEDULE, SCHEDULE_TZ } from "./paperpilot-stack";
+import {
+  CHECK_SCHEDULE, DAILY_RETRY_POLICY, KILL_SWITCH_PARAM, RETRY_SCHEDULE, SCHEDULE, SCHEDULE_TZ,
+} from "./paperpilot-stack";
 import { INTRADAY_KILL_SWITCH_PARAM, WORKER_NAME } from "./intraday-worker-stack";
 import {
-  INTRADAY_SCHEDULE_DEFS, INTRADAY_SCHEDULE_GROUP, INTRADAY_SCHEDULE_NAMES, INTRADAY_SCHEDULE_TZ,
+  INTRADAY_EVENT_BASE, INTRADAY_RETRY_POLICY, INTRADAY_SCHEDULE_DEFS, INTRADAY_SCHEDULE_GROUP, INTRADAY_SCHEDULE_NAMES,
+  INTRADAY_SCHEDULE_TZ,
 } from "./intraday-schedules-stack";
 
 /**
@@ -194,12 +197,13 @@ export class AgentAccessStack extends cdk.Stack {
 
   constructor(scope: Construct, id: string, props: AgentAccessStackProps) {
     super(scope, id, { terminationProtection: true, ...props });
-    const names: Array<[string, unknown]> = [["dailyFunctionName", props.dailyFunctionName],
-      ["dailyTableName", props.dailyTableName], ["intradayTableName", props.intradayTableName],
-      ["dailySchedulerRoleName", props.dailySchedulerRoleName],
-      ["intradaySchedulerRoleName", props.intradaySchedulerRoleName]];
-    for (const [name, v] of names) {
-      if (typeof v !== "string" || !/^[A-Za-z0-9_.-]{3,140}$/.test(v)) {
+    // Name limits: Lambda functions and IAM roles 64 characters, DynamoDB tables 255.
+    const names: Array<[string, unknown, number]> = [["dailyFunctionName", props.dailyFunctionName, 64],
+      ["dailyTableName", props.dailyTableName, 255], ["intradayTableName", props.intradayTableName, 255],
+      ["dailySchedulerRoleName", props.dailySchedulerRoleName, 64],
+      ["intradaySchedulerRoleName", props.intradaySchedulerRoleName, 64]];
+    for (const [name, v, max] of names) {
+      if (typeof v !== "string" || v.length < 3 || v.length > max || !/^[A-Za-z0-9_.-]+$/.test(v)) {
         throw new Error(`${name} is required: the name from the bot stack's outputs`);
       }
     }
@@ -272,13 +276,18 @@ export class AgentAccessStack extends cdk.Stack {
       },
     });
     // What each schedule is, as the reviewed stacks define it. The operator trusts only this.
+    // Compact (shared values once per group) to stay well inside Lambda's 4 KB environment limit.
+    const retry = (r: { maximumRetryAttempts: number; maximumEventAgeInSeconds: number }) =>
+      ({ MaximumRetryAttempts: r.maximumRetryAttempts, MaximumEventAgeInSeconds: r.maximumEventAgeInSeconds });
     const pinned = [
-      ...daily.map((name, i) => ({ group: "default", name, mode: DAILY_SCHEDULE_DEFS[i].mode,
-        expression: DAILY_SCHEDULE_DEFS[i].expression, timezone: SCHEDULE_TZ, role_arn: schedulerRoleArns[0],
-        target_arn: fnArn(props.dailyFunctionName) })),
-      ...INTRADAY_SCHEDULE_DEFS.map((d) => ({ group: INTRADAY_SCHEDULE_GROUP, name: d.name, mode: d.mode,
-        expression: d.expression, timezone: INTRADAY_SCHEDULE_TZ, role_arn: schedulerRoleArns[1],
-        target_function_arn: fnArn(WORKER_NAME) })),
+      { group: "default", role_arn: schedulerRoleArns[0], target_arn: fnArn(props.dailyFunctionName),
+        timezone: SCHEDULE_TZ, event: {}, flexible: { Mode: "OFF" }, retry: retry(DAILY_RETRY_POLICY),
+        dead_letter: false,
+        schedules: daily.map((name, i) => [name, DAILY_SCHEDULE_DEFS[i].mode, DAILY_SCHEDULE_DEFS[i].expression]) },
+      { group: INTRADAY_SCHEDULE_GROUP, role_arn: schedulerRoleArns[1], target_function_arn: fnArn(WORKER_NAME),
+        timezone: INTRADAY_SCHEDULE_TZ, event: INTRADAY_EVENT_BASE, flexible: { Mode: "OFF" },
+        retry: retry(INTRADAY_RETRY_POLICY), dead_letter: true,
+        schedules: INTRADAY_SCHEDULE_DEFS.map((d) => [d.name, d.mode, d.expression]) },
     ];
     const serialized = !props.skipOperatorReservedConcurrency;
     this.operator = new lambda.Function(this, "Operator", {

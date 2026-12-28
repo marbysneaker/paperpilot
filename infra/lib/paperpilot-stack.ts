@@ -34,6 +34,8 @@ export const RETRY_SCHEDULE = "cron(15 7 ? * * *)";
 /** Pre-open check every trading day: alert if the latest signal's run hasn't finished before the open. */
 export const CHECK_SCHEDULE = "cron(0 8 ? * MON-FRI *)";
 export const SCHEDULE_TZ = "America/New_York";
+/** Delivery retries for the daily schedules. */
+export const DAILY_RETRY_POLICY = { maximumRetryAttempts: 2, maximumEventAgeInSeconds: 3600 };
 
 // Repo root holding the Python package: infra/lib (ts-node) or infra/dist/lib (compiled).
 const SOURCE_ROOT = [path.resolve(__dirname, "..", ".."), path.resolve(__dirname, "..", "..", "..")].find(
@@ -243,7 +245,7 @@ export class PaperPilotStack extends cdk.Stack {
           arn: this.fn.functionArn,
           roleArn: schedulerRole.roleArn,
           input: JSON.stringify({ mode }),
-          retryPolicy: { maximumRetryAttempts: 2, maximumEventAgeInSeconds: 3600 },
+          retryPolicy: DAILY_RETRY_POLICY,
         },
       });
     }
