@@ -126,6 +126,13 @@ jobs:
             --app "npx ts-node --prefer-ts-exts bin/paperpilot-dashboard.ts" \
             -c dailyTable=PaperPilot-AuditTable-EXAMPLE -c intradayTable=PaperPilotIntradayWorker-StateTable-EXAMPLE \
             -c authDomainPrefix=paperpilot-example
+          npx cdk synth --quiet -o "$out/agent" \
+            --app "npx ts-node --prefer-ts-exts bin/paperpilot-agent-access.ts" \
+            -c notifyEmail=alerts@example.com -c dailyFunction=PaperPilot-WeeklyPaperTrade-EXAMPLE \
+            -c dailyTable=PaperPilot-AuditTable-EXAMPLE -c intradayTable=PaperPilotIntradayWorker-StateTable-EXAMPLE \
+            -c dailySchedules=PaperPilot-AfterClose-EXAMPLE,PaperPilot-PreOpenRetry-EXAMPLE,PaperPilot-PreOpenCheck-EXAMPLE \
+            -c dailySchedulerRole=PaperPilot-SchedulerRole-EXAMPLE \
+            -c intradaySchedulerRole=PaperPilotIntradaySchedules-SchedulerRole-EXAMPLE
           mapfile -t templates < <(find "$out" -name '*.template.json')
           files=()
           for t in "${templates[@]}"; do files+=(-f "$t"); done

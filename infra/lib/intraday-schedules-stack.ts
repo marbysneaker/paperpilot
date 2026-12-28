@@ -9,7 +9,8 @@ import * as sqs from "aws-cdk-lib/aws-sqs";
 import { Construct } from "constructs";
 
 const TZ = "America/New_York";
-const GROUP = "paperpilot-intraday-paper";
+export const INTRADAY_SCHEDULE_GROUP = "paperpilot-intraday-paper";
+const GROUP = INTRADAY_SCHEDULE_GROUP;
 const SCHEDULES = [
   ["Scan", "45 9", "scan"],
   ["MonitorOpen", "46-59 9", "monitor"],
@@ -21,6 +22,23 @@ const SCHEDULES = [
   ["RegularFlatCheck", "10 16", "flat_check"],
   ["MissedScanCheck", "0 10", "missed_scan"],
 ] as const;
+/** The fixed names of the intraday schedules, in their own group. */
+export const INTRADAY_SCHEDULE_NAMES = SCHEDULES.map(([id]) => scheduleName(id));
+/** Each intraday schedule's name, expression and worker mode, exactly as this stack defines them. */
+export const INTRADAY_SCHEDULE_DEFS = SCHEDULES.map(([id, time, mode]) => ({
+  name: scheduleName(id), expression: scheduleExpression(time), mode,
+}));
+export const INTRADAY_SCHEDULE_TZ = TZ;
+/** The fixed part of every intraday schedule's event; mode is added per schedule. */
+export const INTRADAY_EVENT_BASE = { workflow: "paperpilot-intraday-paper-v1", scheduled_at: "<aws.scheduler.scheduled-time>" };
+/** No retries: a late trading event must not be replayed. */
+export const INTRADAY_RETRY_POLICY = { maximumRetryAttempts: 0, maximumEventAgeInSeconds: 60 };
+function scheduleName(id: string): string {
+  return `paperpilot-intraday-${id.replace(/([a-z])([A-Z])/g, "$1-$2").toLowerCase()}`;
+}
+function scheduleExpression(time: string): string {
+  return `cron(${time} ? * MON-FRI *)`;
+}
 
 export class IntradaySchedulesStack extends cdk.Stack {
   constructor(scope: Construct, id: string, props: cdk.StackProps = {}) {
@@ -76,9 +94,9 @@ export class IntradaySchedulesStack extends cdk.Stack {
     for (const [id, time, mode] of SCHEDULES) {
       const schedule = new scheduler.CfnSchedule(this, id, {
         groupName: group.ref,
-        name: `paperpilot-intraday-${id.replace(/([a-z])([A-Z])/g, "$1-$2").toLowerCase()}`,
+        name: scheduleName(id),
         description: `PaperPilot Alpaca Paper ${mode}; the worker guards session and timing`,
-        scheduleExpression: `cron(${time} ? * MON-FRI *)`,
+        scheduleExpression: scheduleExpression(time),
         scheduleExpressionTimezone: TZ,
         flexibleTimeWindow: { mode: "OFF" },
         state: "DISABLED",
@@ -86,11 +104,11 @@ export class IntradaySchedulesStack extends cdk.Stack {
           arn: workerArn,
           roleArn: role.roleArn,
           input: JSON.stringify({
-            workflow: "paperpilot-intraday-paper-v1",
+            workflow: INTRADAY_EVENT_BASE.workflow,
             mode,
-            scheduled_at: "<aws.scheduler.scheduled-time>",
+            scheduled_at: INTRADAY_EVENT_BASE.scheduled_at,
           }),
-          retryPolicy: { maximumRetryAttempts: 0, maximumEventAgeInSeconds: 60 },
+          retryPolicy: INTRADAY_RETRY_POLICY,
           deadLetterConfig: { arn: failures.queueArn },
         },
       });
