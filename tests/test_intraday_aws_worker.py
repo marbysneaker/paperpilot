@@ -132,7 +132,9 @@ def test_build_deps_is_paper_only_and_reads_config():
 
 
 def test_fallback_pick_env_switch():
-    assert aws_worker.config_from_env(ENV).fallback_pick is False           # default: strict only
+    # The paper worker defaults to the fallback pick (marby, Dec 29); "off" still turns it off.
+    assert aws_worker.PAPER_FALLBACK_DEFAULT == "on"
+    assert aws_worker.config_from_env(ENV).fallback_pick is True
     assert aws_worker.config_from_env(ENV | {"FALLBACK_PICK": "on"}).fallback_pick is True
     assert aws_worker.config_from_env(ENV | {"FALLBACK_PICK": " OFF "}).fallback_pick is False
     with pytest.raises(ConfigError):
