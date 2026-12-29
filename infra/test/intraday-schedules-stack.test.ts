@@ -2,7 +2,7 @@ import { test } from "node:test";
 import * as assert from "node:assert/strict";
 import * as cdk from "aws-cdk-lib";
 import { Match, Template } from "aws-cdk-lib/assertions";
-import { IntradaySchedulesStack } from "../lib/intraday-schedules-stack";
+import { INTRADAY_STATE_PARAMETERS, IntradaySchedulesStack } from "../lib/intraday-schedules-stack";
 
 function synth(): Template {
   return Template.fromStack(new IntradaySchedulesStack(new cdk.App(), "Test"));
@@ -11,10 +11,15 @@ function synth(): Template {
 test("every intraday schedule starts disabled with 60s delivery age and no retry", () => {
   const template = synth();
   template.resourceCountIs("AWS::Scheduler::Schedule", 9);
+  const { Parameters } = template.toJSON();
+  const stateOf = new Map(INTRADAY_STATE_PARAMETERS.map(({ name, parameter }) => [name, parameter]));
   const props = Object.values(template.findResources("AWS::Scheduler::Schedule"))
     .map(({ Properties }) => Properties);
   for (const p of props) {
-    assert.equal(p.State, "DISABLED");
+    // The state is the schedule's own parameter, which defaults to DISABLED.
+    const parameter = stateOf.get(p.Name)!;
+    assert.deepEqual(p.State, { Ref: parameter });
+    assert.equal(Parameters[parameter].Default, "DISABLED");
     assert.equal(p.ScheduleExpressionTimezone, "America/New_York");
     assert.deepEqual(p.FlexibleTimeWindow, { Mode: "OFF" });
     assert.deepEqual(p.Target.RetryPolicy, { MaximumEventAgeInSeconds: 60, MaximumRetryAttempts: 0 });
@@ -64,6 +69,11 @@ test("stack cannot default to the daily worker or to a mutable Lambda alias", ()
 test("scheduler role is confined to its group, worker version and delivery queue", () => {
   const template = synth();
   const [{ Properties: { Target } }] = Object.values(template.findResources("AWS::Scheduler::Schedule"));
+  // The target pins one version: ...:function:<PaperWorkerName>:<PaperWorkerVersion>.
+  const parts = Target.Arn["Fn::Join"][1];
+  assert.deepEqual(parts.slice(-3), [{ Ref: "PaperWorkerName" }, ":", { Ref: "PaperWorkerVersion" }]);
+  // The role may invoke that one function's published versions, and no other function.
+  const workerVersions = { "Fn::Join": ["", [...parts.slice(0, -2), ":*"]] };
   const [{ Properties: { AssumeRolePolicyDocument } }] = Object.values(template.findResources("AWS::IAM::Role"));
   const [trust] = AssumeRolePolicyDocument.Statement;
   assert.deepEqual(trust.Principal, { Service: "scheduler.amazonaws.com" });
@@ -72,7 +82,7 @@ test("scheduler role is confined to its group, worker version and delivery queue
   assert.deepEqual(trust.Condition.ArnEquals["aws:SourceArn"], { "Fn::GetAtt": [group, "Arn"] });
   template.hasResourceProperties("AWS::IAM::Policy", {
     PolicyDocument: { Statement: Match.arrayWith([
-      { Action: "lambda:InvokeFunction", Effect: "Allow", Resource: Target.Arn },
+      { Action: "lambda:InvokeFunction", Effect: "Allow", Resource: workerVersions },
       { Action: "sqs:SendMessage", Effect: "Allow", Resource: Target.DeadLetterConfig.Arn },
     ]) },
   });
@@ -81,4 +91,18 @@ test("scheduler role is confined to its group, worker version and delivery queue
     MetricName: "ApproximateNumberOfMessagesVisible",
     AlarmActions: Match.anyValue(),
   });
+});
+
+test("each schedule has its own state parameter, ENABLED or DISABLED only", () => {
+  const template = synth();
+  const { Parameters } = template.toJSON();
+  assert.equal(INTRADAY_STATE_PARAMETERS.length, 9);
+  assert.equal(new Set(INTRADAY_STATE_PARAMETERS.map(({ parameter }) => parameter)).size, 9);
+  for (const { name, parameter } of INTRADAY_STATE_PARAMETERS) {
+    assert.deepEqual(Parameters[parameter].AllowedValues, ["ENABLED", "DISABLED"]);
+    assert.equal(Parameters[parameter].Default, "DISABLED");
+    template.hasResourceProperties("AWS::Scheduler::Schedule", { Name: name, State: { Ref: parameter } });
+  }
+  assert.equal(INTRADAY_STATE_PARAMETERS[0].parameter, "ScanState");
+  assert.equal(INTRADAY_STATE_PARAMETERS[0].name, "paperpilot-intraday-scan");
 });

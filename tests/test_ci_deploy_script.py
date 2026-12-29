@@ -147,7 +147,7 @@ def test_bot_stack_still_is_never_created(tmp_path):
 def test_dashboard_joins_the_default_list_only_when_set_up(tmp_path):
     statuses = {"PaperPilot": "UPDATE_COMPLETE", "PaperPilotIntradayWorker": "UPDATE_COMPLETE"}
     diffs = {s: f"Stack {s}\nThere were no differences\n" for s in statuses}
-    base = {"INTRADAY_EXPECTED_ACCOUNT": "PA0TEST000"}
+    base = {"INTRADAY_EXPECTED_ACCOUNT": "PA0TEST000", "SCHEDULES_FOLLOW_WORKER": "off"}
     (tmp_path / "a").mkdir()
     r, log = run(tmp_path / "a", "diff", base, statuses=statuses, diffs=diffs)
     assert r.returncode == 0, r.stdout + r.stderr

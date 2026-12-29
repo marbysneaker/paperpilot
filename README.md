@@ -327,8 +327,8 @@ duplicate an order.
 ### Automatic deploys from GitHub
 
 `.github/workflows/deploy.yml` tests and security-scans every pull request and, once you set it up, updates the existing
-stacks after each merge to `main`, with a deploy-only role (no root keys). It never deploys the intraday
-schedules, never deletes a stack and never writes a kill switch. Setup and limits: [docs/auto-deploy.md](docs/auto-deploy.md).
+stacks after each merge to `main`, with a deploy-only role (no root keys). It moves the intraday schedules to
+each new worker version without switching any of them on or off, never deletes a stack and never writes a kill switch. Setup and limits: [docs/auto-deploy.md](docs/auto-deploy.md).
 
 ### Switching an existing weekly deployment to daily
 

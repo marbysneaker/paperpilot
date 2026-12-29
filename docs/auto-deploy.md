@@ -23,10 +23,10 @@ Nothing touches AWS until you set the repository variable `AUTO_DEPLOY`:
   **create**: with `AUTO_DEPLOY=deploy`, the first merge after those variables are set
   creates the page bucket, CloudFront, the Cognito sign-in, the HTTP API, its Lambdas
   and their IAM roles. Later merges update it. See "The dashboard stack" below.
-- Never deploys `PaperPilotIntradaySchedules`: an update can switch enabled
-  schedules back to disabled. Deploy it by hand, as in `docs/pp6-intraday-schedules.md`.
-  A new worker version is published on each worker deploy, but the schedules keep
-  invoking the version pinned in their `PaperWorkerVersion` parameter until you update it.
+- After the worker stack, moves the intraday schedules (`PaperPilotIntradaySchedules`)
+  to the worker version that deploy published, so new worker code runs on the next
+  scheduled event with no deploy by hand. Each schedule keeps the ENABLED or DISABLED
+  state it has at that moment. See "The intraday schedules follow the worker" below.
 - Never deletes a stack, never runs `aws lambda invoke`, never writes either kill switch.
 - Deploys automatically only when a stack's change holds nothing but:
   - a new copy of a known Lambda's code (`PaperPilot/WeeklyPaperTrade` or
@@ -52,7 +52,7 @@ Nothing touches AWS until you set the repository variable `AUTO_DEPLOY`:
   these stacks; the change-set tests are written to the documented API shape.
 - The Lambda packages aren't byte-for-byte reproducible, so most deploys update the
   Lambda code even when the Python didn't change, and each worker deploy publishes a
-  new worker version that the schedules don't use until you update their pin.
+  new worker version, which the schedules then follow.
 - Signs in only through the deploy-only role (no stored keys), only in the AWS account
   in the `AWS_ACCOUNT_ID` secret, and refuses root credentials.
 - Runs one deploy at a time.
@@ -65,6 +65,48 @@ rules in the next section. Anyone who can push to
 
 To stop automatic deploys at any time, set `AUTO_DEPLOY` to `off`. To stop
 trading, use the kill switch as before; deploys don't change it.
+
+## The intraday schedules follow the worker
+
+`scripts/ci_deploy_schedules.sh` runs after the other stacks, whenever
+`PaperPilotIntradayWorker` is in the run (the default), even when the worker didn't
+change, so schedules left on an older version catch up. Set the repository variable
+`SCHEDULES_FOLLOW_WORKER` to `off` to leave the schedules where they are.
+
+Each schedule's state is a parameter in the stack (`ScanState`, `MonitorOpenState`, ...,
+default `DISABLED`). The script:
+
+1. reads the worker stack's `PaperWorkerName` and `PaperWorkerVersion` outputs, checks that
+   the version is a published version of that function, and reads each of the nine
+   schedules' live state, all through the CDK lookup role (read-only);
+2. stops if the worker's name differs from the one the schedules call, if the version is
+   older than the pinned one, or if any stack or schedule can't be read;
+3. passes `PaperWorkerVersion` and the nine states back; the worker's name and the alert
+   address keep their deployed values;
+4. checks the change set (`scripts/ci_schedules_guard.py`): only these parameters may
+   change, each to exactly the planned value; only the schedules' `State`/`Target` and the
+   delivery role's policy may change, in place; the template must equal the deployed one
+   apart from the state parameters and the invoke permission. Anything else needs a
+   reviewed deploy by hand;
+5. reads every schedule again just before the change set runs, and stops without running
+   it if anyone switched a schedule in the meantime;
+6. after the update, checks that all nine schedules call the new version and still have
+   the state they had at the start. The run fails if not.
+
+It never switches a schedule on or off, never touches a kill switch and never moves to an
+older version. Turning schedules on or off stays yours. Avoid switching schedules while a
+deploy is running: step 5 catches a switch made before the change set starts, not one made
+in the seconds while it runs.
+
+The delivery role may invoke the worker function's published versions
+(`function:paperpilot-intraday-paper:*`), while each schedule still pins one numeric
+version. That way the policy doesn't change when the pin moves, and no scheduled event is
+refused between the policy and the schedule updates. The first automatic run makes that
+one policy change and adds the nine state parameters.
+
+If `infra/iam/cdk-execution-policy.json` (the draft below) is ever applied, it must also
+allow `scheduler:GetSchedule` and `scheduler:UpdateSchedule` on the nine schedules and
+`iam:PassRole` on the schedules' role, or this step will fail.
 
 ## The dashboard stack
 
@@ -299,7 +341,8 @@ steps are still open, and they're yours, because they change AWS or GitHub setti
    required review and the `test` and `security` checks required.
 4. **Before the first automatic deploy**: run it once with `AUTO_DEPLOY=diff`, check
    that the paper account is flat with no open orders, keep the daily kill switch on,
-   and keep the intraday schedules on their pinned worker version.
+   and check that the intraday schedules' states are what you want: deploys keep them as
+   they are.
 
 ## Later
 

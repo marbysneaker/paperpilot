@@ -66,8 +66,8 @@ worker's configuration unchanged. Any other `fallbackPick` value refuses to synt
 
 Turning it on is a configuration change, not a code-only deploy: the auto-deploy guard (PR 21) blocks any Lambda
 environment change, so it goes out as a separate, supervised, reviewed deploy. The PP-6 schedules also invoke a
-pinned numeric worker version, so new worker code runs only after `PaperWorkerVersion` is moved to the new version
-(which, per PP-6, returns all nine schedules to disabled until they are re-enabled).
+pinned numeric worker version. After each merge the pipeline moves `PaperWorkerVersion` to the version the worker
+deploy published, keeping each schedule's on/off state (`docs/auto-deploy.md`).
 
 Before relying on it, compare strict-only and fallback on the same held-out IEX sessions (same $500 and $25 planned
 loss, base and doubled costs):

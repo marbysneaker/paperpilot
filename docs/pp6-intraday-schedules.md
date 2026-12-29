@@ -31,8 +31,15 @@ approved deployment. Preview the change set or run CDK diff against only
 `PaperPilotIntradaySchedules`, never against the daily stack. After deployment,
 list schedules in `paperpilot-intraday-paper` and confirm all nine are disabled;
 verify the alert subscription and independently validate the worker's failure
-alerts before enabling schedules. CDK always declares DISABLED, so an update may
-return externally enabled schedules to disabled: reconcile exposure first.
+alerts before enabling schedules.
+
+Each schedule's state is a stack parameter (`ScanState`, `MonitorOpenState`, ...,
+`MissedScanCheckState`), `ENABLED` or `DISABLED`, default `DISABLED`. After every worker
+deploy, the merge pipeline moves `PaperWorkerVersion` to the new worker version and passes
+each schedule's live state back unchanged (`docs/auto-deploy.md`, "The intraday schedules
+follow the worker"), so it never switches one on or off. A deploy by hand that leaves the
+state parameters out uses their previous values, or `DISABLED` on the first deploy:
+reconcile exposure first if you deploy by hand.
 
 For rollback, block new entries with the intraday worker's kill switch. Confirm
 the block, then reconcile and verify all strategy orders and positions are flat
