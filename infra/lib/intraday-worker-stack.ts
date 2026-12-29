@@ -31,9 +31,10 @@ export interface IntradayWorkerStackProps extends cdk.StackProps {
   /** Low-limit new accounts only: no reserved concurrency (the DynamoDB session lock still serialises runs). */
   readonly skipReservedConcurrency?: boolean;
   /**
-   * Opt-in: on days the strict scan finds nothing, take the top-ranked symbol by the looser fallback scan
-   * (tagged "fallback"). Default false (strict only). Only true adds FALLBACK_PICK=on to the worker; otherwise
-   * the variable is left out, so the worker's configuration is exactly as before.
+   * On days the strict scan finds nothing, take the top-ranked symbol by the looser fallback scan
+   * (tagged "fallback"). Left unset, no variable is added and the worker uses its code default
+   * (PAPER_FALLBACK_DEFAULT, on since Dec 29, 2026), so a code-only deploy leaves the configuration as before.
+   * true adds FALLBACK_PICK=on and false adds FALLBACK_PICK=off (strict only); either is a configuration change.
    */
   readonly fallbackPick?: boolean;
 }
@@ -101,7 +102,7 @@ export class IntradayWorkerStack extends cdk.Stack {
         LOSS_LIMIT: String(lossLimit),
         DATA_FEED: "iex",
         EXPECTED_ACCOUNT: props.expectedAccount,
-        ...(props.fallbackPick === true ? { FALLBACK_PICK: "on" } : {}),
+        ...(props.fallbackPick === undefined ? {} : { FALLBACK_PICK: props.fallbackPick ? "on" : "off" }),
       },
       logGroup: new logs.LogGroup(this, "WorkerLogs", {
         retention: logs.RetentionDays.THREE_MONTHS,

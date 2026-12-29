@@ -59,18 +59,28 @@ traded about once a week at best. For paper we want more data, so with the fallb
 price and dollar-volume filters, tradable and fractionable at Alpaca), there is no pick and no trade that day. A
 fallback pick still trades only if its price breaks above the opening range before noon, like a strict pick.
 
-Switch (opt-in, off by default everywhere): the Lambda variable `FALLBACK_PICK` (`on` / `off`; any other value
-refuses to start). Without it the worker is strict only. The CDK stack adds `FALLBACK_PICK=on` only when deployed
-with `-c fallbackPick=on`; by default (or `-c fallbackPick=off`) it adds no variable, so a code-only deploy leaves the
-worker's configuration unchanged. Any other `fallbackPick` value refuses to synth.
+**On for the paper worker since Dec 29, 2026.** marby (owner) turned it on after Grok Bot's matched IEX backtest,
+where `scanner+fallback` beat strict-only in both periods (Jul 30 to Nov 10 and Nov 11 to Dec 24) at base and
+doubled costs. The sample is small (about five months, eight fallback trades in the test period), and a
+walk-forward test is still to come.
 
-Turning it on is a configuration change, not a code-only deploy: the auto-deploy guard (PR 21) blocks any Lambda
-environment change, so it goes out as a separate, supervised, reviewed deploy. The PP-6 schedules also invoke a
-pinned numeric worker version. After each merge the pipeline moves `PaperWorkerVersion` to the version the worker
-deploy published, keeping each schedule's on/off state (`docs/auto-deploy.md`).
+Switch: the deployed worker reads `FALLBACK_PICK` (`on` / `off`; any other value refuses to start). When it is
+unset, `aws_worker.PAPER_FALLBACK_DEFAULT` decides, and that is `on`. So turning the fallback on or off for paper is
+a reviewed code change to that constant, which deploys through the normal code-only auto-deploy (the guard still
+blocks every Lambda environment change). `live.WorkerConfig` itself stays strict-only by default, so tests and
+other callers opt in explicitly.
 
-Before relying on it, compare strict-only and fallback on the same held-out IEX sessions (same $500 and $25 planned
-loss, base and doubled costs):
+The CDK stack adds no variable unless deployed with `-c fallbackPick=on` (`FALLBACK_PICK=on`) or
+`-c fallbackPick=off` (`FALLBACK_PICK=off`); either is a configuration change, which the guard sends to a
+supervised, reviewed deploy. Any other `fallbackPick` value refuses to synth. Before going live, set the constant
+back to `off` (or deploy with `-c fallbackPick=off`) unless a later review decides otherwise.
+
+The PP-6 schedules invoke a pinned numeric worker version, so new worker code, and this setting, reach the scans
+only once `PaperWorkerVersion` points at a version built from this code. After each merge the pipeline moves
+`PaperWorkerVersion` to the version the worker deploy published, keeping each schedule's on/off state
+(`docs/auto-deploy.md`).
+
+To repeat the comparison on the same held-out IEX sessions (same $500 and $25 planned loss, base and doubled costs):
 
 ```sh
 python -m scripts.download_minute_bars --symbols SPY,QQQ,AAPL,MSFT,NVDA,AMZN,META,GOOGL,TSLA,AMD \
@@ -156,7 +166,7 @@ duplicate or overlapping runs can't double an order.
 cd infra && npm ci && npm test
 npx cdk deploy --app "npx ts-node --prefer-ts-exts bin/paperpilot-intraday-worker.ts" PaperPilotIntradayWorker \
   -c expectedAccount=PA... -c notifyEmail=you@example.com -c skipReservedConcurrency=true
-# strict only by default; -c fallbackPick=on adds the fallback pick (a configuration change: deploy it supervised)
+# no -c fallbackPick: the code default applies (fallback on for paper); -c fallbackPick=off forces strict only
 ```
 
 It reuses the daily stack's `paperpilot/alpaca-paper` secret (same paper account). The outputs `PaperWorkerName` and
