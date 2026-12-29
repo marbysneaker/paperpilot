@@ -17,6 +17,10 @@ import { lambdaCode, PAPER_BASE_URL, SECRET_NAME } from "./paperpilot-stack";
 export const WORKER_NAME = "paperpilot-intraday-paper";
 export const INTRADAY_KILL_SWITCH_PARAM = "/paperpilot/intraday/kill-switch";
 export const METRIC_NAMESPACE = "PaperPilotIntraday";
+/** UTC: Monday is DAY 1; hours 15-19 UTC are 10:00-14:59 New York in winter, 11:00-15:59 in summer. */
+export const SCHEDULE_HEARTBEAT_EXPRESSION =
+  "IF(DAY(FILL(invocations, 0)) < 6 AND HOUR(FILL(invocations, 0)) >= 15 AND HOUR(FILL(invocations, 0)) <= 19, " +
+  "FILL(invocations, 0), 1)";
 
 export interface IntradayWorkerStackProps extends cdk.StackProps {
   readonly notifyEmail?: string;
@@ -162,6 +166,29 @@ export class IntradayWorkerStack extends cdk.Stack {
     alarm("ScanMissingAlarm", "PaperPilot intraday: no 09:45 scan recorded", m("ScanMissing"));
     alarm("FlatCheckExposureAlarm", "PaperPilot intraday: strategy exposure left after the close", m("FlatCheckExposure"));
     alarm("EventRejectedAlarm", "PaperPilot intraday: an event was rejected (stale, wrong time or wrong schema)", m("EventRejected"));
+
+    // Heartbeat: the PP-6 schedules invoke the worker every minute from 09:45 to 15:55 New York on
+    // every weekday, holidays included (the worker itself skips non-sessions), so 15:00 to 19:59 UTC
+    // on any weekday always has invocations, in winter and summer time. If two of those hours in a
+    // row have none, the schedules have stopped (disabled, deleted, or delivery broken) and nothing
+    // else would say so: ScanMissing is raised by a scheduled run itself. Weekends and the other
+    // hours count as fine (1). FILL makes an hour with no invocations a 0 rather than no data.
+    // An alarm can't trade; the deploy guard allows exactly this alarm (scripts/ci_deploy_guard.py).
+    new cloudwatch.Alarm(this, "ScheduleHeartbeatAlarm", {
+      alarmDescription: "PaperPilot intraday: the scanner schedules stopped invoking the worker " +
+        "(no runs in two market hours in a row on a weekday)",
+      metric: new cloudwatch.MathExpression({
+        expression: SCHEDULE_HEARTBEAT_EXPRESSION,
+        usingMetrics: { invocations: this.fn.metricInvocations({ period: cdk.Duration.hours(1), statistic: "Sum" }) },
+        period: cdk.Duration.hours(1),
+        label: "Worker invocations in market hours (1 outside them)",
+      }),
+      threshold: 1,
+      evaluationPeriods: 2,
+      datapointsToAlarm: 2,
+      comparisonOperator: cloudwatch.ComparisonOperator.LESS_THAN_THRESHOLD,
+      treatMissingData: cloudwatch.TreatMissingData.BREACHING,
+    }).addAlarmAction(notify);
 
     new cdk.CfnOutput(this, "PaperWorkerName", { value: this.fn.functionName });
     new cdk.CfnOutput(this, "PaperWorkerVersion", { value: version.version });

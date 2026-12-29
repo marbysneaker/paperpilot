@@ -27,6 +27,12 @@ Allowed automatically, and nothing else:
   never `destroy`). With that pair, the worker's `EventInvokeConfig` may be replaced
   only because its `Qualifier` moves from the old version to the new one, and the
   `PaperWorkerVersion` output may follow the new version.
+- On `PaperPilotIntradayWorker` only, adding the scanner heartbeat alarm
+  (`ScheduleHeartbeatAlarm`): an `Add`, never a change or removal, and in the
+  template it must be exactly `HEARTBEAT_ALARM` below (metric math on the
+  worker's own invocations, one action: the stack's own notifications topic).
+  An alarm can't trade or change anything; any other alarm, or any edit to this
+  one, still needs a reviewed deploy by hand.
 
 `PaperPilotDashboard` (the read-only dashboard, issue #17) has its own rules, because it
 can be created by the pipeline: see `_dashboard_template_problems`. Its change set may
@@ -93,8 +99,37 @@ STACKS = {
         "config_path": "PaperPilotIntradayWorker/Worker/CurrentVersion/EventInvokeConfig",
         "config_id": "WorkerCurrentVersionEventInvokeConfig213850B8",
         "version_output": "PaperWorkerVersion",
+        # path in `cdk diff` -> logical ID; the template must hold exactly HEARTBEAT_ALARM there
+        "alarms": {"PaperPilotIntradayWorker/ScheduleHeartbeatAlarm": "ScheduleHeartbeatAlarm8852FF3C"},
     },
 }
+# The scanner heartbeat alarm, exactly as infra/lib/intraday-worker-stack.ts synthesizes it
+# (tests/fixtures/heartbeat_alarm.json; the infra test checks the synth against the same file).
+HEARTBEAT_ALARM = {
+    "Type": "AWS::CloudWatch::Alarm",
+    "Properties": {
+        "AlarmActions": [{"Ref": "Notifications87298708"}],
+        "AlarmDescription": "PaperPilot intraday: the scanner schedules stopped invoking the worker "
+                            "(no runs in two market hours in a row on a weekday)",
+        "ComparisonOperator": "LessThanThreshold",
+        "DatapointsToAlarm": 2,
+        "EvaluationPeriods": 2,
+        "Metrics": [
+            {"Expression": "IF(DAY(FILL(invocations, 0)) < 6 AND HOUR(FILL(invocations, 0)) >= 15 AND "
+                           "HOUR(FILL(invocations, 0)) <= 19, FILL(invocations, 0), 1)",
+             "Id": "expr_1", "Label": "Worker invocations in market hours (1 outside them)", "ReturnData": True},
+            {"Id": "invocations",
+             "MetricStat": {"Metric": {"Dimensions": [{"Name": "FunctionName", "Value": {"Ref": "Worker11F36D0F"}}],
+                                       "MetricName": "Invocations", "Namespace": "AWS/Lambda"},
+                            "Period": 3600, "Stat": "Sum"},
+             "ReturnData": False},
+        ],
+        "Threshold": 1,
+        "TreatMissingData": "breaching",
+    },
+    "Metadata": {"aws:cdk:path": "PaperPilotIntradayWorker/ScheduleHeartbeatAlarm/Resource"},
+}
+ALARM_SHAPES = {"ScheduleHeartbeatAlarm8852FF3C": HEARTBEAT_ALARM}
 DASHBOARD = "PaperPilotDashboard"
 STACKS[DASHBOARD] = {"dashboard": True}
 CODE_PROPERTIES = {"Code", "Metadata"}
@@ -171,6 +206,10 @@ def _diff_problems(stack: str, rules: dict, sections: dict[str, list[str]]) -> l
             (versions_added if op == "+" else versions_removed).append(r)
         elif rtype == "AWS::Lambda::EventInvokeConfig" and op == "~":
             configs.append(r)
+        elif rtype == "AWS::CloudWatch::Alarm" and rules.get("alarms", {}).get(r["path"]) == r["logical"]:
+            # Only adding it; its exact content is checked in the change set's template.
+            if op != "+" or r["flag"] or r["props"] or r["body"]:
+                found.append(f"{stack}: changes or removes the heartbeat alarm instead of adding it: {line}")
         elif rtype == "AWS::Lambda::Function" and op == "~":
             if rules["functions"].get(r["path"]) != r["logical"]:
                 found.append(f"{stack}: changes a Lambda that isn't on the allowlist: {line}")
@@ -561,6 +600,12 @@ def change_set_problems(stack: str, change_set: object, template: object = None,
             (added if action == "Add" else removed).append(entry)
         elif rtype == "AWS::Lambda::EventInvokeConfig" and action == "Modify":
             configs.append((rc, label))
+        elif rtype == "AWS::CloudWatch::Alarm" and logical in rules.get("alarms", {}).values():
+            # Only adding it; template_problems requires its exact shape.
+            if action != "Add" or details or rc.get("Replacement") not in (None, "") or rc.get("PolicyAction"):
+                found.append(f"{stack}: changes or removes the heartbeat alarm instead of adding it: {label}")
+            elif not isinstance(template, dict) or logical not in (template.get("Resources") or {}):
+                found.append(f"{stack}: adds the heartbeat alarm but the template doesn't hold it: {label}")
         elif rtype == "AWS::Lambda::Function" and action == "Modify":
             attrs, names, _ = _targets(details)
             if logical not in rules["functions"].values():
@@ -593,6 +638,15 @@ def change_set_problems(stack: str, change_set: object, template: object = None,
     return found
 
 
+def _exact_alarm(resource: object, shape: dict) -> bool:
+    """Type and Properties exactly as reviewed; besides them, only CDK's own path metadata (or none)."""
+    if not isinstance(resource, dict) or set(resource) - {"Type", "Properties", "Metadata"}:
+        return False
+    if resource.get("Type") != shape["Type"] or resource.get("Properties") != shape["Properties"]:
+        return False
+    return resource.get("Metadata", shape["Metadata"]) == shape["Metadata"]
+
+
 def template_problems(stack: str, rules: dict, template: object, pair: tuple[str, str] | None) -> list[str]:
     """Check the change set's template: the new version and its retry setting belong to the worker."""
     if not isinstance(template, dict) or not isinstance(template.get("Resources"), dict):
@@ -603,13 +657,16 @@ def template_problems(stack: str, rules: dict, template: object, pair: tuple[str
         return [f"{stack}: the change set template contains a transform or unreadable resource"]
     if any(r["Type"] == "AWS::CloudFormation::Stack" for r in resources.values()):
         return [f"{stack}: nested stacks aren't allowed in the change set template"]
+    found: list[str] = []
+    for logical in rules.get("alarms", {}).values():
+        if logical in resources and not _exact_alarm(resources[logical], ALARM_SHAPES[logical]):
+            found.append(f"{stack}: the heartbeat alarm {logical} isn't exactly the reviewed alarm")
     versions = [k for k, r in resources.items() if isinstance(r, dict) and r.get("Type") == "AWS::Lambda::Version"]
     if "version_id" not in rules:
-        return [f"{stack}: the template has a Lambda version, which this stack never has"] if versions else []
+        return found + ([f"{stack}: the template has a Lambda version, which this stack never has"] if versions else [])
     worker = next(iter(rules["functions"].values()))
-    found: list[str] = []
     if len(versions) != 1:
-        return [f"{stack}: the template should hold exactly one worker version, not {len(versions)}"]
+        return found + [f"{stack}: the template should hold exactly one worker version, not {len(versions)}"]
     current = versions[0]
     if pair is not None and current != pair[1]:
         found.append(f"{stack}: the template's worker version isn't the one the change set adds")
