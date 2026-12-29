@@ -28,9 +28,9 @@ from __future__ import annotations
 import json
 import os
 from datetime import date, datetime, timedelta, timezone
-from typing import Any
+from typing import Any, Callable
 
-from paperpilot.alpaca import AlpacaPaperClient, PaperOnlyError, require_paper_url
+from paperpilot.alpaca import AlpacaPaperClient, PaperOnlyError, ReadRetryBudget, require_paper_url
 from paperpilot.aws_lambda import ConfigError, SsmKillSwitch, _clean, read_credentials, require_real_new_york_tz
 from paperpilot.intraday import live
 from paperpilot.intraday.market_data import AlpacaDataClient
@@ -128,15 +128,33 @@ def config_from_env(env: dict[str, str]) -> live.WorkerConfig:
         raise ConfigError(str(exc)) from None
 
 
-def build_deps(env: dict[str, str], aws: dict[str, Any], clock=None, sleep=None) -> live.Deps:
-    """``aws``: boto3 clients/resources ``ssm``, ``secrets``, ``table``, ``sns``, ``cloudwatch``."""
+RETRY_RESERVE_SECONDS = 15.0
+
+
+def remaining_seconds(context) -> Callable[[], float] | None:
+    """Seconds the Lambda invocation has left, from its context (None without one)."""
+    if context is None or not hasattr(context, "get_remaining_time_in_millis"):
+        return None
+    return lambda: context.get_remaining_time_in_millis() / 1000.0
+
+
+def build_deps(env: dict[str, str], aws: dict[str, Any], clock=None, sleep=None, *, context=None) -> live.Deps:
+    """``aws``: boto3 clients/resources ``ssm``, ``secrets``, ``table``, ``sns``, ``cloudwatch``.
+
+    ``context``: the Lambda context. When given, Alpaca read retries never start
+    unless the invocation has more than ``RETRY_RESERVE_SECONDS`` left after them.
+    """
     import time as _time
 
     require_real_new_york_tz()
     require_paper_url(env.get("APCA_API_BASE_URL"))
     clock = clock or (lambda: datetime.now(timezone.utc))
     creds = read_credentials(aws["secrets"], env["SECRET_ID"], env.get("APCA_API_BASE_URL"))
-    broker = AlpacaPaperClient(creds)
+    # One retry budget for the whole invocation, shared by the trading and market-data clients:
+    # read retries add at most READ_RETRY_BUDGET seconds to this run, however many reads fail,
+    # and none starts unless the invocation keeps RETRY_RESERVE_SECONDS for state writes and alerts.
+    retry_budget = ReadRetryBudget(time_left=remaining_seconds(context), reserve=RETRY_RESERVE_SECONDS)
+    broker = AlpacaPaperClient(creds, retry_budget=retry_budget)
     if broker.base_url != "https://paper-api.alpaca.markets":  # belt and braces
         raise PaperOnlyError("refusing: broker client is not on the paper endpoint")
 
@@ -149,7 +167,7 @@ def build_deps(env: dict[str, str], aws: dict[str, Any], clock=None, sleep=None)
 
     return live.Deps(
         broker=broker,
-        data=AlpacaDataClient(creds, env.get("DATA_FEED", "iex")),
+        data=AlpacaDataClient(creds, env.get("DATA_FEED", "iex"), retry_budget=retry_budget),
         store=DynamoStore(aws["table"], clock),
         kill_switch=SsmKillSwitch(aws["ssm"], env["KILL_SWITCH_PARAM"]),
         notify=notify, metric=metric, clock=clock, sleep=sleep or _time.sleep,
@@ -169,7 +187,7 @@ def handler(event, context, deps: live.Deps | None = None, aws: dict | None = No
     env = dict(os.environ)
     try:
         aws = aws or (None if deps else _boto())
-        deps = deps or build_deps(env, aws)
+        deps = deps or build_deps(env, aws, context=context)
         result = live.handle(event, deps)
         print(json.dumps(result, default=str))
         return result
