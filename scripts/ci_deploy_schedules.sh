@@ -10,7 +10,9 @@
 # parameter. It never switches a schedule on or off, never changes the alert address or the
 # worker's name, never moves to an older version and never touches a kill switch.
 # scripts/ci_schedules_guard.py checks the plan, then the change set, then the live schedules
-# again just before and after the change set runs.
+# and both stacks again just before the change set runs, then the schedules after it.
+# It is not atomic: a switch made in the seconds between that last read and CloudFormation's
+# write is overwritten. The kill switches still stop entries (docs/auto-deploy.md).
 #
 # Reads go through the CDK lookup role (read-only); the change set is run as the CDK deploy
 # role, by its ID, like the other stacks in scripts/ci_deploy.sh.
@@ -134,11 +136,18 @@ else
     cfn delete-change-set --change-set-name "$cs_id" || true
     exit 1
   fi
-  # Someone may have switched a schedule on or off since the plan; then this change set
-  # would switch it back. Stop instead.
+  # Someone may have switched or edited a schedule, or deployed a stack, since the plan;
+  # then this change set would undo it. Stop instead. This read is the last one before
+  # the change set runs: a switch after it isn't caught (see docs/auto-deploy.md).
+  WINDOW_START="$(date -u +%H:%M:%SZ)"
+  aws cloudformation describe-stacks --stack-name "$WORKER_STACK" --query 'Stacks[0]' --output json \
+    > "$OUT/worker-stack-before-run.json"
+  reader cloudformation describe-stacks --stack-name "$STACK" --query 'Stacks[0]' --output json \
+    > "$OUT/schedules-stack-before-run.json"
   read_schedules "$OUT/before-run"
-  if ! python3 "$GUARD" live "$OUT/expected.json" "$OUT/before-run" --account "$ACCOUNT"; then
-    echo "A schedule was switched while this deploy was getting ready. Nothing ran; run the workflow again." >&2
+  if ! python3 "$GUARD" preflight "$OUT/expected.json" "$OUT/before-run" "$OUT/worker-stack-before-run.json" \
+      "$OUT/schedules-stack-before-run.json" --account "$ACCOUNT"; then
+    echo "Something changed while this deploy was getting ready. Nothing ran; run the workflow again." >&2
     cfn delete-change-set --change-set-name "$cs_id" || true
     exit 1
   fi
@@ -154,6 +163,11 @@ else
   fi
 fi
 
-# 3. Afterwards: every schedule calls the new version and kept its state.
+# 3. Afterwards: every schedule calls the new version and kept its state and settings.
 read_schedules "$OUT/after"
 python3 "$GUARD" live "$OUT/expected.json" "$OUT/after" --account "$ACCOUNT" --pinned
+if [[ -n "${WINDOW_START:-}" ]]; then
+  echo "CloudFormation wrote the schedules' states between $WINDOW_START and $(date -u +%H:%M:%SZ) (UTC):" \
+    "a switch made in that window was overwritten with the state listed above. If you switched a schedule" \
+    "then, switch it again."
+fi

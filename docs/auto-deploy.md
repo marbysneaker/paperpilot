@@ -78,31 +78,45 @@ default `DISABLED`). The script:
 
 1. reads the worker stack's `PaperWorkerName` and `PaperWorkerVersion` outputs, checks that
    the version is a published version of that function, and reads each of the nine
-   schedules' live state, all through the CDK lookup role (read-only);
+   schedules as it is live, all through the CDK lookup role (read-only);
 2. stops if the worker's name differs from the one the schedules call, if the version is
-   older than the pinned one, or if any stack or schedule can't be read;
+   older than the pinned one, if any schedule calls anything but the stack's pinned
+   numeric version (a mixed, newer, alias, `$LATEST` or other function's target), if any
+   schedule's time, event, retry, delivery role or queue differs from the stack (changed
+   by hand), or if any stack or schedule can't be read;
 3. passes `PaperWorkerVersion` and the nine states back; the worker's name and the alert
    address keep their deployed values;
-4. checks the change set (`scripts/ci_schedules_guard.py`): only these parameters may
-   change, each to exactly the planned value; only the schedules' `State`/`Target` and the
-   delivery role's policy may change, in place; the template must equal the deployed one
-   apart from the state parameters and the invoke permission. Anything else needs a
-   reviewed deploy by hand;
-5. reads every schedule again just before the change set runs, and stops without running
-   it if anyone switched a schedule in the meantime;
+4. checks the change set (`scripts/ci_schedules_guard.py`): the deployed stack is still on
+   the version the plan read; only these parameters may change, each to exactly the
+   planned value; only the schedules' `State`/`Target` and the delivery role's policy may
+   change, in place; the template must equal the deployed one apart from the state
+   parameters and the invoke permission. Anything else needs a reviewed deploy by hand;
+5. reads every schedule and both stacks again just before the change set runs, and stops
+   without running it if any schedule's state, settings or version changed, or another
+   deploy moved either stack, in the meantime;
 6. after the update, checks that all nine schedules call the new version and still have
-   the state they had at the start. The run fails if not.
+   exactly the state and settings they had at the start. The run fails if not.
 
-It never switches a schedule on or off, never touches a kill switch and never moves to an
-older version. Turning schedules on or off stays yours. Avoid switching schedules while a
-deploy is running: step 5 catches a switch made before the change set starts, not one made
-in the seconds while it runs.
+It never switches a schedule on or off on purpose, never touches a kill switch and never
+moves to an older version. Turning schedules on or off stays yours.
 
-The delivery role may invoke the worker function's published versions
-(`function:paperpilot-intraday-paper:*`), while each schedule still pins one numeric
-version. That way the policy doesn't change when the pin moves, and no scheduled event is
-refused between the policy and the schedule updates. The first automatic run makes that
-one policy change and adds the nine state parameters.
+**It is not atomic.** CloudFormation writes each schedule's whole configuration, state
+included, so a switch made in the seconds between the last read (step 5) and
+CloudFormation's write is overwritten with the planned state, and step 6 can't tell. The
+run prints that window's start and end times so you can check. A switch made after the
+write makes step 6 fail and is kept. There is no shared lock: a lock would need a new
+permission for the GitHub role and every writer (you in the console, the agent operator)
+to honour it. The kill switches are the emergency stop and are never written, so a
+schedule switched back on still can't enter a trade while the kill switch is on. Set
+`SCHEDULES_FOLLOW_WORKER=off` to keep deploys away from the schedules entirely.
+
+The delivery role may invoke the worker function's qualified ARNs
+(`function:paperpilot-intraday-paper:*`). In IAM that matches aliases and `$LATEST` as well
+as numbered versions; the worker has no aliases, and the scheduler role can only be used by
+this stack's schedule group. Every schedule's target stays one numeric version, checked in
+steps 2, 4 and 6. Allowing the worker's versions means the policy doesn't change when the
+pin moves, so no scheduled event is refused between the policy and the schedule updates.
+The first automatic run makes that one policy change and adds the nine state parameters.
 
 If `infra/iam/cdk-execution-policy.json` (the draft below) is ever applied, it must also
 allow `scheduler:GetSchedule` and `scheduler:UpdateSchedule` on the nine schedules and

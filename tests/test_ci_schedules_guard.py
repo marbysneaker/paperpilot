@@ -107,6 +107,55 @@ def test_plan_stops_on_a_missing_or_odd_schedule():
     assert exp is None
 
 
+def _retarget(live, versions):
+    """Point each schedule at its own target (a version number or a whole ARN)."""
+    for n, v in zip(fx.NAMES, versions):
+        live[n]["Target"]["Arn"] = v if v.startswith("arn:") else (
+            f"arn:aws:lambda:{fx.REGION}:{fx.ACCOUNT}:function:{fx.WORKER}:{v}")
+    return live
+
+
+@pytest.mark.parametrize("targets,message", [
+    (["7"] * 9, "someone moved them by hand"),                     # newer than the stack says (Dot's case)
+    (["3"] * 8 + ["2"], "someone moved them by hand"),             # mixed
+    (["3"] * 8 + ["prod"], "numbered version"),                    # an alias
+    (["3"] * 8 + ["$LATEST"], "numbered version"),
+    (["3"] * 8 + [f"arn:aws:lambda:{fx.REGION}:{fx.ACCOUNT}:function:PaperPilot-WeeklyPaperTrade:3"],
+     "numbered version"),                                          # another function
+    (["3"] * 8 + [f"arn:aws:lambda:{fx.REGION}:210987654321:function:{fx.WORKER}:3"], "numbered version"),
+    (["3"] * 8 + [f"arn:aws:lambda:us-east-1:{fx.ACCOUNT}:function:{fx.WORKER}:3"], "numbered version"),
+])
+def test_plan_stops_when_live_targets_dont_match_the_stack(targets, message):
+    live = _retarget(fx.live(MIXED), targets)
+    found, exp = guard.plan(fx.worker_stack("5"), fx.schedules_stack("3"), fx.worker_version("5"), live, fx.ACCOUNT)
+    assert exp is None and any(message in p for p in found), found
+
+
+@pytest.mark.parametrize("edit", [
+    lambda s: s.__setitem__("ScheduleExpression", "cron(0 9 ? * MON-FRI *)"),
+    lambda s: s.__setitem__("ScheduleExpressionTimezone", "UTC"),
+    lambda s: s.__setitem__("FlexibleTimeWindow", {"Mode": "FLEXIBLE", "MaximumWindowInMinutes": 15}),
+    lambda s: s.__setitem__("EndDate", "2027-01-01T00:00:00Z"),
+    lambda s: s["Target"].__setitem__("Input", s["Target"]["Input"].replace('"scan"', '"exit"')),
+    lambda s: s["Target"].__setitem__("RetryPolicy", {"MaximumEventAgeInSeconds": 3600, "MaximumRetryAttempts": 5}),
+    lambda s: s["Target"].pop("DeadLetterConfig"),
+    lambda s: s["Target"].__setitem__("RoleArn", f"arn:aws:iam::{fx.ACCOUNT}:role/Admin"),
+    lambda s: s["Target"].__setitem__("EcsParameters", {}),
+])
+def test_plan_stops_on_a_schedule_changed_by_hand(edit):
+    live = fx.live(MIXED)
+    edit(live["paperpilot-intraday-scan"])
+    found, exp = guard.plan(fx.worker_stack(), fx.schedules_stack(), fx.worker_version(), live, fx.ACCOUNT)
+    assert exp is None and found, found
+
+
+def test_plan_snapshots_every_setting_but_state_and_version():
+    _, exp = guard.plan(fx.worker_stack(), fx.schedules_stack(), fx.worker_version(), fx.live(MIXED), fx.ACCOUNT)
+    assert exp["settings"] == fx.settings(MIXED)
+    scan = exp["settings"]["paperpilot-intraday-scan"]
+    assert "State" not in scan and "Arn" not in scan["Target"] and scan["Target"]["RoleArn"] == fx.LIVE_ROLE
+
+
 def test_plan_stops_in_another_account():
     found, exp = guard.plan(fx.worker_stack(), fx.schedules_stack(), fx.worker_version(), fx.live(MIXED),
                             "210987654321")
@@ -255,6 +304,12 @@ def test_a_plan_for_another_account_is_blocked():
     assert check(exp=exp)
 
 
+def test_a_deployed_stack_newer_than_the_plan_is_blocked():
+    # Dot's case: the stack moved to 7 after the plan read 3; planned 5 must not run.
+    prev_stack = fx.schedules_stack("7")
+    assert any("not the 3 the plan read" in p for p in check(prev_stack=prev_stack))
+
+
 # --- live schedules --------------------------------------------------------------
 
 def test_live_check_before_the_run_only_compares_states():
@@ -263,6 +318,32 @@ def test_live_check_before_the_run_only_compares_states():
     switched["paperpilot-intraday-monitor-open"]["State"] = "ENABLED"
     found = guard.live_problems(fx.expected(MIXED), switched, fx.ACCOUNT, pinned=False)
     assert found and "monitor-open is ENABLED" in found[0]
+
+
+@pytest.mark.parametrize("edit", [
+    lambda s: s["Target"].__setitem__("Input", s["Target"]["Input"].replace('"scan"', '"exit"')),
+    lambda s: s.__setitem__("ScheduleExpression", "cron(55 15 ? * MON-FRI *)"),
+    lambda s: s.__setitem__("Description", "changed"),
+])
+def test_live_check_after_the_run_catches_any_changed_setting(edit):
+    # Dot's case: the scan's event became an exit and its cron moved; that must fail.
+    live = fx.live(MIXED, version="5")
+    edit(live["paperpilot-intraday-scan"])
+    assert guard.live_problems(fx.expected(MIXED), live, fx.ACCOUNT, pinned=True)
+
+
+def test_preflight_catches_another_deploy_or_a_change():
+    exp = fx.expected(MIXED)
+    ok = guard.preflight_problems(exp, fx.live(MIXED), fx.worker_stack("5"), fx.schedules_stack("3"), fx.ACCOUNT)
+    assert ok == []
+    found = guard.preflight_problems(exp, fx.live(MIXED), fx.worker_stack("6"), fx.schedules_stack("3"), fx.ACCOUNT)
+    assert any("worker stack changed" in p for p in found)
+    found = guard.preflight_problems(exp, fx.live(MIXED, version="4"), fx.worker_stack("5"),
+                                     fx.schedules_stack("4"), fx.ACCOUNT)
+    assert any("schedules stack changed" in p for p in found) and any("version 3" in p for p in found)
+    found = guard.preflight_problems(exp, fx.live(MIXED), fx.worker_stack("5"),
+                                     fx.schedules_stack("3", status="UPDATE_IN_PROGRESS"), fx.ACCOUNT)
+    assert any("schedules stack changed" in p for p in found)
 
 
 def test_live_check_after_the_run_needs_the_new_version_and_the_same_states():

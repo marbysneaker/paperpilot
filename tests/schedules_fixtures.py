@@ -150,10 +150,46 @@ def worker_version(version="5", name=WORKER) -> dict:
             "FunctionArn": f"arn:aws:lambda:{REGION}:{ACCOUNT}:function:{name}:{version}"}
 
 
+LIVE_ROLE = f"arn:aws:iam::{ACCOUNT}:role/{STACK}-SchedulerRoleF2E0A2D4-AbCdEf123456"
+LIVE_QUEUE = f"arn:aws:sqs:{REGION}:{ACCOUNT}:{STACK}-DeliveryFailures0F5A3D71-XyZ987654321"
+
+
 def live(state_map: dict, version="3", name=WORKER) -> dict:
-    return {n: {"Name": n, "GroupName": GROUP, "State": state_map[n],
-                "Target": {"Arn": f"arn:aws:lambda:{REGION}:{ACCOUNT}:function:{name}:{version}"}}
-            for n in NAMES}
+    """`aws scheduler get-schedule --output json` for each schedule, as the stack defines it."""
+    out = {}
+    for i, n in enumerate(NAMES):
+        out[n] = {
+            "ActionAfterCompletion": "NONE",
+            "Arn": f"arn:aws:scheduler:{REGION}:{ACCOUNT}:schedule/{GROUP}/{n}",
+            "CreationDate": "2026-12-20T10:00:00-08:00",
+            "Description": f"PaperPilot Alpaca Paper {MODES[i]}; the worker guards session and timing",
+            "FlexibleTimeWindow": {"Mode": "OFF"},
+            "GroupName": GROUP,
+            "LastModificationDate": "2026-12-28T10:00:00-08:00",
+            "Name": n,
+            "ScheduleExpression": f"cron({TIMES[i]} ? * MON-FRI *)",
+            "ScheduleExpressionTimezone": "America/New_York",
+            "State": state_map[n],
+            "Target": {
+                "Arn": f"arn:aws:lambda:{REGION}:{ACCOUNT}:function:{name}:{version}",
+                "DeadLetterConfig": {"Arn": LIVE_QUEUE},
+                "Input": json.dumps({"workflow": "paperpilot-intraday-paper-v1", "mode": MODES[i],
+                                     "scheduled_at": "<aws.scheduler.scheduled-time>"}, separators=(",", ":")),
+                "RetryPolicy": {"MaximumEventAgeInSeconds": 60, "MaximumRetryAttempts": 0},
+                "RoleArn": LIVE_ROLE,
+            },
+        }
+    return out
+
+
+def settings(state_map: dict) -> dict:
+    """The plan's snapshot of every schedule's settings (no state, no target version)."""
+    snap = {}
+    for n, s in live(state_map).items():
+        s = {k: v for k, v in s.items() if k not in ("Arn", "CreationDate", "LastModificationDate", "State")}
+        s["Target"] = {k: v for k, v in s["Target"].items() if k != "Arn"}
+        snap[n] = s
+    return snap
 
 
 def change_set(state_map: dict, version="5", first=True, **kw) -> dict:
@@ -185,4 +221,4 @@ def change_set(state_map: dict, version="5", first=True, **kw) -> dict:
 
 def expected(state_map: dict, version="5", previous="3") -> dict:
     return {"account": ACCOUNT, "worker_name": WORKER, "worker_version": version,
-            "previous_version": previous, "states": dict(state_map)}
+            "previous_version": previous, "states": dict(state_map), "settings": settings(state_map)}

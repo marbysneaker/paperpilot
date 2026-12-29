@@ -45,6 +45,11 @@ case "$args" in
   "scheduler get-schedule --group-name paperpilot-intraday-paper --name "*)
     f="$FAKE_DIR/live/$6.json"
     if [[ -f "$f" ]]; then cat "$f"; else echo "ResourceNotFoundException" >&2; exit 254; fi
+    if [[ -f "$FAKE_DIR/bump-worker-after-plan" && "$6" == "paperpilot-intraday-missed-scan-check" ]]; then
+      rm "$FAKE_DIR/bump-worker-after-plan"
+      jq '(.Outputs[] | select(.OutputKey == "PaperWorkerVersion") | .OutputValue) = "6"' \
+        "$FAKE_DIR/worker-stack.json" > "$FAKE_DIR/x" && mv "$FAKE_DIR/x" "$FAKE_DIR/worker-stack.json"
+    fi
     # A person switching a schedule while the deploy gets ready.
     if [[ -f "$FAKE_DIR/flip-after-plan" && "$6" == "paperpilot-intraday-missed-scan-check" ]]; then
       rm "$FAKE_DIR/flip-after-plan"
@@ -154,7 +159,8 @@ def test_a_schedule_switched_during_the_deploy_stops_it(tmp_path):
     (fake / "flip-after-plan").write_text("")
     r, log = run(SCHEDULES, "deploy", env, tmp_path)
     assert r.returncode == 1
-    assert "switched while this deploy was getting ready" in r.stderr
+    assert "changed while this deploy was getting ready" in r.stderr
+    assert "monitor-open is ENABLED, but it was DISABLED" in r.stdout
     assert "execute-change-set" not in log and "delete-change-set" in log
 
 
@@ -208,6 +214,35 @@ def test_no_change_set_still_checks_the_live_schedules(tmp_path):
     assert r.returncode == 0, r.stdout + r.stderr
     assert "already match the plan" in r.stdout and "execute-change-set" not in log
     assert "all nine schedules call worker version 3" in r.stdout
+
+
+def test_a_newer_worker_deployed_during_the_run_stops_it(tmp_path):
+    fake, env = setup(tmp_path)
+    # Another deploy publishes version 6 between the plan and the change set.
+    (fake / "bump-worker-after-plan").write_text("")
+    r, log = run(SCHEDULES, "deploy", env, tmp_path)
+    assert r.returncode == 1 and "worker stack changed since the plan" in r.stdout
+    assert "execute-change-set" not in log
+
+
+def test_a_switch_after_the_change_set_ran_is_reported(tmp_path):
+    # The person switches the scan off after CloudFormation wrote it: the run fails and says so.
+    _, env = setup(tmp_path, after=fx.states(enabled=()))
+    r, _ = run(SCHEDULES, "deploy", env, tmp_path)
+    assert r.returncode == 1 and "paperpilot-intraday-scan is DISABLED, but it was ENABLED" in r.stdout
+
+
+def test_a_switch_between_the_last_read_and_the_write_is_the_documented_gap(tmp_path):
+    # Not atomic: a switch landing after the preflight read and before CloudFormation's write is
+    # overwritten with the planned state, so the afterwards check passes. The run names the window
+    # so the person can check, and the docs and guard say so; the kill switches are untouched.
+    _, env = setup(tmp_path)
+    r, log = run(SCHEDULES, "deploy", env, tmp_path)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "a switch made in that window was overwritten" in r.stdout
+    assert "ssm" not in log
+    assert "Not atomic" in (ROOT / "scripts" / "ci_schedules_guard.py").read_text()
+    assert "not atomic" in (ROOT / "docs" / "auto-deploy.md").read_text()
 
 
 # --- called from scripts/ci_deploy.sh ----------------------------------------------

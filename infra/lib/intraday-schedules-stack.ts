@@ -83,10 +83,11 @@ export class IntradaySchedulesStack extends cdk.Stack {
       resourceName: `${worker.valueAsString}:${version.valueAsString}`,
       arnFormat: cdk.ArnFormat.COLON_RESOURCE_NAME,
     });
-    // The role may invoke published versions of this one worker function. The
-    // schedules themselves pin one numeric version (workerArn). Allowing the worker's
-    // versions here means the policy doesn't change when the pin moves, so no run is
-    // refused between the policy update and the schedule update.
+    // The role may invoke qualified ARNs of this one worker function. In IAM that also
+    // matches aliases and $LATEST (the worker has no aliases); the schedules themselves
+    // pin one numeric version (workerArn), and the pipeline checks every target is one.
+    // Allowing the worker's versions here means the policy doesn't change when the pin
+    // moves, so no run is refused between the policy update and the schedule update.
     const workerVersionsArn = this.formatArn({
       service: "lambda",
       resource: "function",

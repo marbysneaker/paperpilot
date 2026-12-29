@@ -19,9 +19,18 @@ Usage (all fail closed: exit 0 only when every check passes):
   ci_schedules_guard.py check EXPECTED_JSON CHANGE_SET_JSON TEMPLATE_JSON PREVIOUS_TEMPLATE_JSON PREVIOUS_STACK_JSON --account ID
       The change set may run only if it moves the version and keeps every state.
 
+  ci_schedules_guard.py preflight EXPECTED_JSON LIVE_DIR WORKER_STACK_JSON SCHEDULES_STACK_JSON --account ID
+      Right before the change set runs: every schedule still has its planned state and
+      settings and calls the old version, and neither stack changed since the plan.
+
   ci_schedules_guard.py live EXPECTED_JSON LIVE_DIR --account ID [--pinned]
-      Every schedule still has the state it had when the plan was made. With --pinned,
-      every schedule also calls exactly the new worker version (run after the deploy).
+      Every schedule still has the state and settings it had when the plan was made, and
+      calls the old version, or with --pinned the new one (run after the deploy).
+
+Not atomic: CloudFormation rewrites each schedule's state with the planned value. A switch
+made in the seconds between the preflight read and that write is overwritten, and the
+afterwards check can't tell. The kill switches are never touched, so they still stop
+entries. See docs/auto-deploy.md.
 """
 from __future__ import annotations
 
@@ -86,6 +95,89 @@ def worker_arn(account: str, name: str, version: str) -> str:
     return f"arn:aws:lambda:{REGION}:{account}:function:{name}:{version}"
 
 
+# ---------------------------------------------------------------- live schedules
+
+# What each schedule must look like, from infra/lib/intraday-schedules-stack.ts.
+# Schedule name -> (cron fields, worker mode).
+DEFINITIONS = {
+    "paperpilot-intraday-scan": ("45 9", "scan"),
+    "paperpilot-intraday-monitor-open": ("46-59 9", "monitor"),
+    "paperpilot-intraday-monitor-midday": ("* 10-14", "monitor"),
+    "paperpilot-intraday-monitor-late": ("0-54 15", "monitor"),
+    "paperpilot-intraday-early-exit": ("55 12", "exit"),
+    "paperpilot-intraday-regular-exit": ("55 15", "exit"),
+    "paperpilot-intraday-early-flat-check": ("10 13", "flat_check"),
+    "paperpilot-intraday-regular-flat-check": ("10 16", "flat_check"),
+    "paperpilot-intraday-missed-scan-check": ("0 10", "missed_scan"),
+}
+TARGET_KEYS = {"Arn", "RoleArn", "Input", "RetryPolicy", "DeadLetterConfig"}
+# get-schedule fields that only describe the call or the clock, not what the schedule does.
+VOLATILE = {"Arn", "CreationDate", "LastModificationDate", "State", "ResponseMetadata"}
+
+
+def _settings(s: dict) -> dict:
+    """Everything a schedule does, except its state and which version it calls."""
+    out = {k: v for k, v in s.items() if k not in VOLATILE}
+    if isinstance(out.get("Target"), dict):
+        out["Target"] = {k: v for k, v in out["Target"].items() if k != "Arn"}
+    return out
+
+
+def _target_version(s: dict, account: str, name: str) -> str | None:
+    """The numeric version a schedule calls, if it calls a published version of this worker."""
+    arn = (s.get("Target") or {}).get("Arn") if isinstance(s.get("Target"), dict) else None
+    m = re.fullmatch(rf"arn:aws:lambda:{REGION}:{re.escape(account)}:function:{re.escape(name)}:(?P<v>[0-9]+)",
+                     str(arn or ""))
+    return m["v"] if m and VERSION.fullmatch(m["v"]) else None
+
+
+def schedule_problems(live: dict[str, object], account: str) -> list[str]:
+    """Each live schedule does exactly what the stack defines (its state and version aside)."""
+    found: list[str] = []
+    if set(live) != set(SCHEDULES):
+        missing, extra = sorted(set(SCHEDULES) - set(live)), sorted(set(live) - set(SCHEDULES))
+        return [f"{STACK}: expected the nine intraday schedules (missing {missing}, extra {extra})"]
+    roles, queues = set(), set()
+    for name, s in live.items():
+        if not isinstance(s, dict) or s.get("Name") != name or s.get("GroupName") != GROUP:
+            found.append(f"{STACK}: can't read schedule {name}")
+            continue
+        if s.get("State") not in STATES:
+            found.append(f"{STACK}: schedule {name} has state {s.get('State')!r}")
+        time, mode = DEFINITIONS[name]
+        t = s.get("Target") if isinstance(s.get("Target"), dict) else {}
+        try:
+            event = json.loads(t.get("Input") or "")
+        except (TypeError, json.JSONDecodeError):
+            event = None
+        if (s.get("ScheduleExpression") != f"cron({time} ? * MON-FRI *)"
+                or s.get("ScheduleExpressionTimezone") != "America/New_York"
+                or s.get("FlexibleTimeWindow") != {"Mode": "OFF"}
+                or s.get("StartDate") or s.get("EndDate") or s.get("KmsKeyArn")
+                or s.get("ActionAfterCompletion", "NONE") != "NONE"
+                or set(t) != TARGET_KEYS
+                or event != {"workflow": "paperpilot-intraday-paper-v1", "mode": mode,
+                             "scheduled_at": "<aws.scheduler.scheduled-time>"}
+                or t.get("RetryPolicy") != {"MaximumEventAgeInSeconds": 60, "MaximumRetryAttempts": 0}
+                or not isinstance(t.get("DeadLetterConfig"), dict)
+                or set(t["DeadLetterConfig"]) != {"Arn"}):
+            found.append(f"{STACK}: schedule {name}'s time, event, retry or delivery settings differ from the "
+                         "stack; someone changed it by hand. Fix it by hand first")
+            continue
+        roles.add(t.get("RoleArn"))
+        queues.add(t["DeadLetterConfig"].get("Arn"))
+    if found:
+        return found
+    if len(roles) != 1 or not re.fullmatch(
+            rf"arn:aws:iam::{re.escape(account)}:role/{STACK}-SchedulerRole[A-Za-z0-9-]*", str(next(iter(roles)))):
+        found.append(f"{STACK}: the schedules don't all use the stack's scheduler role")
+    if len(queues) != 1 or not re.fullmatch(
+            rf"arn:aws:sqs:{REGION}:{re.escape(account)}:{STACK}-DeliveryFailures[A-Za-z0-9-]*",
+            str(next(iter(queues)))):
+        found.append(f"{STACK}: the schedules don't all use the stack's delivery-failure queue")
+    return found
+
+
 # ---------------------------------------------------------------- plan
 
 def plan(worker_stack: object, schedules_stack: object, worker_version: object,
@@ -133,23 +225,23 @@ def plan(worker_stack: object, schedules_stack: object, worker_version: object,
         found.append(f"{STACK}: worker version {version or '?'} isn't a published version of {name or '?'} "
                      "in this account and region")
 
-    states: dict[str, str] = {}
-    if set(live) != set(SCHEDULES):
-        missing, extra = sorted(set(SCHEDULES) - set(live)), sorted(set(live) - set(SCHEDULES))
-        found.append(f"{STACK}: expected the nine intraday schedules (missing {missing}, extra {extra})")
-    for sched_name in sorted(set(live) & set(SCHEDULES)):
-        s = live[sched_name]
-        if not isinstance(s, dict) or s.get("Name") != sched_name or s.get("GroupName") != GROUP:
-            found.append(f"{STACK}: can't read schedule {sched_name}")
-            continue
-        if s.get("State") not in STATES:
-            found.append(f"{STACK}: schedule {sched_name} has state {s.get('State')!r}")
-            continue
-        states[sched_name] = s["State"]
+    sched_found = schedule_problems(live, account)
+    found.extend(sched_found)
+    if not sched_found:
+        # Every schedule must call the version the stack says it does. A different, mixed,
+        # unpublished or foreign target means someone changed it by hand: stop.
+        targets = {n: _target_version(s, account, old_name) for n, s in live.items()}
+        if any(v is None for v in targets.values()):
+            found.append(f"{STACK}: a schedule calls something other than a numbered version of {old_name}")
+        elif set(targets.values()) != {old_version}:
+            found.append(f"{STACK}: the schedules call versions {sorted(set(targets.values()), key=int)}, but the "
+                         f"stack says {old_version}; someone moved them by hand. Fix it by hand first")
     if found:
         return found, None
     expected = {"account": account, "worker_name": name, "worker_version": version,
-                "previous_version": old_version, "states": states}
+                "previous_version": old_version,
+                "states": {n: live[n]["State"] for n in SCHEDULES},
+                "settings": {n: _settings(live[n]) for n in SCHEDULES}}
     return [], expected
 
 
@@ -304,6 +396,11 @@ def change_set_problems(expected: dict, change_set: object, template: object, pr
     old = _parameters(previous_stack.get("Parameters", []))
     if new is None or old is None:
         return [f"{STACK}: the parameters can't be read"]
+    deployed = old.get("PaperWorkerVersion", ("",))[0]
+    if deployed != expected["previous_version"] or not VERSION.fullmatch(deployed) \
+            or int(deployed) > int(expected["worker_version"]):
+        found.append(f"{STACK}: the deployed stack is on version {deployed}, not the {expected['previous_version']} "
+                     "the plan read, or it is newer than the planned version")
     want = {"PaperWorkerVersion": expected["worker_version"]}
     want.update({param: expected["states"][name] for name, param in SCHEDULES.items()})
     if set(new) != set(old) | STATE_PARAMETERS:
@@ -368,27 +465,42 @@ def change_set_problems(expected: dict, change_set: object, template: object, pr
     return found
 
 
-# ---------------------------------------------------------------- live schedules
+# ---------------------------------------------------------------- before and after the run
 
 def live_problems(expected: dict, live: dict[str, object], account: str, pinned: bool) -> list[str]:
-    found: list[str] = []
+    """Each schedule still has its planned state and settings, and calls the planned version:
+    the old one before the run, the new one after it (pinned)."""
     if expected.get("account") != account:
         return [f"{STACK}: the plan is for another account"]
-    if set(live) != set(SCHEDULES):
-        return [f"{STACK}: couldn't read all nine schedules"]
-    target = worker_arn(account, expected["worker_name"], expected["worker_version"])
+    found = schedule_problems(live, account)
+    if found:
+        return found
+    want = expected["worker_version"] if pinned else expected["previous_version"]
     for name in SCHEDULES:
         s = live[name]
-        if not isinstance(s, dict) or s.get("Name") != name or s.get("GroupName") != GROUP:
-            found.append(f"{STACK}: can't read schedule {name}")
-            continue
         if s.get("State") != expected["states"][name]:
             found.append(f"{STACK}: schedule {name} is {s.get('State')}, but it was "
                          f"{expected['states'][name]} when this deploy started")
-        if pinned:
-            arn = (s.get("Target") or {}).get("Arn") if isinstance(s.get("Target"), dict) else None
-            if arn != target:
-                found.append(f"{STACK}: schedule {name} doesn't call worker version {expected['worker_version']}")
+        if _settings(s) != expected["settings"][name]:
+            found.append(f"{STACK}: schedule {name}'s settings changed since this deploy started")
+        if _target_version(s, account, expected["worker_name"]) != want:
+            found.append(f"{STACK}: schedule {name} doesn't call worker version {want}")
+    return found
+
+
+def preflight_problems(expected: dict, live: dict[str, object], worker_stack: object,
+                       schedules_stack: object, account: str) -> list[str]:
+    """Right before the change set runs: nothing moved since the plan."""
+    found = live_problems(expected, live, account, pinned=False)
+    outputs = _outputs(worker_stack)
+    if (not isinstance(worker_stack, dict) or worker_stack.get("StackStatus") not in SETTLED - {"UPDATE_ROLLBACK_COMPLETE"}
+            or outputs.get("PaperWorkerName") != expected["worker_name"]
+            or outputs.get("PaperWorkerVersion") != expected["worker_version"]):
+        found.append(f"{STACK}: the worker stack changed since the plan (another deploy?)")
+    params = _parameters(schedules_stack.get("Parameters", [])) if isinstance(schedules_stack, dict) else None
+    if (not isinstance(schedules_stack, dict) or schedules_stack.get("StackStatus") not in SETTLED or params is None
+            or params.get("PaperWorkerVersion", ("",))[0] != expected["previous_version"]):
+        found.append(f"{STACK}: the schedules stack changed since the plan (another deploy?)")
     return found
 
 
@@ -451,12 +563,16 @@ def main(argv: list[str]) -> int:
                                         account)
             return _report(found, f"{STACK}: the change set only moves the worker version and keeps every "
                                   "schedule's state; safe to deploy automatically")
+        if cmd == "preflight" and len(rest) == 4:
+            exp, live_dir, worker, schedules = rest
+            found = preflight_problems(_load(exp), _load_live(live_dir), _load(worker), _load(schedules), account)
+            return _report(found, f"{STACK}: nothing changed since the plan")
         if cmd == "live" and len(rest) == 2:
             exp, live_dir = rest
             expected = _load(exp)
             found = live_problems(expected, _load_live(live_dir), account, pinned)
             ok = (f"{STACK}: all nine schedules call worker version {expected['worker_version']} and kept "
-                  "their state" if pinned else f"{STACK}: no schedule was switched since the plan")
+                  "their state and settings" if pinned else f"{STACK}: no schedule changed since the plan")
             return _report(found, ok)
     except (OSError, json.JSONDecodeError, KeyError, TypeError, AttributeError) as exc:
         print(f"Schedules not moved: can't read the inputs ({type(exc).__name__}: {exc}).")
