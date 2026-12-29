@@ -101,13 +101,21 @@ function renderAlarms(s) {
       `${a.state}${a.since ? " · " + when(a.since) : ""}`, a.state === "ALARM" ? "bad" : a.state === "OK" ? "good" : "warn")));
 }
 
+// Whether the scanner's pick met the strict rules or was the looser fallback pick (on in paper
+// since Dec 29, 2026). Nothing is shown when the session didn't record it.
+function pickLabel(pickType) {
+  return pickType === "fallback" ? "fallback pick" : pickType === "strict" ? "strict pick" : null;
+}
+
 function renderIntraday(s) {
   const box = $("intraday");
   if (s.status !== "ok") return unavailable(box, s);
   box.replaceChildren(...s.sessions.map((d) => {
     if (!d.recorded) return row([[d.session], ["No scan recorded", "small muted"]], "–", "muted");
     const lines = [[d.session]];
-    if (d.symbol) lines.push([`${d.symbol} · range ${d.or_low}–${d.or_high} · rel. volume ${d.rel_volume ?? "–"}`, "small"]);
+    const tag = pickLabel(d.pick_type);
+    if (d.symbol) lines.push([`${d.symbol}${tag ? " · " + tag : ""} · range ${d.or_low}–${d.or_high} · rel. volume ${d.rel_volume ?? "–"}`,
+      d.pick_type === "fallback" ? "small warn" : "small"]);
     if (d.avg_entry) lines.push([`${d.filled_qty} sh · ${d.avg_entry} → ${d.exit_price ?? "open"}${d.exit_reason ? " · " + d.exit_reason : ""}`, "small muted"]);
     const skipped = Object.entries(d.skipped || {});
     if (skipped.length) lines.push([`Skipped: ${skipped.map(([k, v]) => `${k} (${v})`).join(", ")}`, "small muted"]);
@@ -134,7 +142,8 @@ function renderToday(d) {
   const daily = d.daily.status === "ok" ? d.daily.runs[0] : null;
   chips.push(daily ? `Daily bot: ${daily.result}` : "Daily bot: unavailable");
   const scan = d.intraday.status === "ok" ? d.intraday.sessions.find((s) => s.recorded) : null;
-  chips.push(scan ? `Scan ${scan.session}: ${scan.outcome || scan.phase}` : "Scanner: no recent scan");
+  const scanTag = scan && pickLabel(scan.pick_type);
+  chips.push(scan ? `Scan ${scan.session}: ${scan.outcome || scan.phase}${scanTag ? " (" + scanTag + ")" : ""}` : "Scanner: no recent scan");
   if (d.kill_switches.status === "ok") {
     for (const k of ["daily", "intraday"]) {
       const sw = d.kill_switches.switches[k];
