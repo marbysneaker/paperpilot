@@ -1286,3 +1286,110 @@ def test_dashboard_cdn_serves_only_the_page_bucket(name):
 def test_dashboard_every_resource_type_has_a_property_list():
     assert guard.DASHBOARD_TYPES - set(guard.DASHBOARD_PROPERTIES) == {
         "Custom::S3AutoDeleteObjects", "Custom::CDKBucketDeployment"}  # checked key by key above
+
+
+# ---------------------------------------------------------------- scanner heartbeat alarm
+
+ALARM = "ScheduleHeartbeatAlarm8852FF3C"
+
+
+def heartbeat_shape() -> dict:
+    return json.loads((ROOT / "tests" / "fixtures" / "heartbeat_alarm.json").read_text())
+
+
+def alarm_add(action: str = "Add", logical: str = ALARM, **over) -> dict:
+    c = {"Action": action, "LogicalResourceId": logical, "ResourceType": "AWS::CloudWatch::Alarm",
+         "Scope": [], "Details": []}
+    c.update(over)
+    return c
+
+
+def template_with_alarm(alarm=None) -> dict:
+    t = worker_template()
+    t["Resources"][ALARM] = heartbeat_shape() if alarm is None else alarm
+    return t
+
+
+def test_guard_heartbeat_shape_matches_the_synthesized_fixture():
+    # infra/test/intraday-worker-stack.test.ts checks the CDK synth against the same file
+    assert guard.HEARTBEAT_ALARM == heartbeat_shape()
+    assert guard.STACKS[W]["alarms"] == {"PaperPilotIntradayWorker/ScheduleHeartbeatAlarm": ALARM}
+
+
+def test_real_diff_adding_the_heartbeat_alarm_is_safe():
+    assert guard.problems(W, fixture("worker_heartbeat_alarm.txt")) == []
+
+
+@pytest.mark.parametrize("line", [
+    f"[-] AWS::CloudWatch::Alarm PaperPilotIntradayWorker/ScheduleHeartbeatAlarm {ALARM}",
+    f"[~] AWS::CloudWatch::Alarm PaperPilotIntradayWorker/ScheduleHeartbeatAlarm {ALARM}\n └─ [~] Threshold",
+    f"[+] AWS::CloudWatch::Alarm PaperPilotIntradayWorker/OtherAlarm {ALARM}",
+    "[+] AWS::CloudWatch::Alarm PaperPilotIntradayWorker/ScheduleHeartbeatAlarm ScheduleHeartbeatAlarm00000000",
+    "[+] AWS::CloudWatch::Alarm PaperPilotIntradayWorker/OtherAlarm OtherAlarm12345678",
+])
+def test_diff_other_alarm_changes_are_blocked(line):
+    assert guard.problems(W, f"Stack {W}\nResources\n{line}\n")
+
+
+def test_heartbeat_alarm_on_the_daily_stack_is_blocked():
+    line = f"[+] AWS::CloudWatch::Alarm PaperPilotIntradayWorker/ScheduleHeartbeatAlarm {ALARM}"
+    assert guard.problems("PaperPilot", f"Stack PaperPilot\nResources\n{line}\n")
+    assert check("PaperPilot", [alarm_add()], DAILY_TEMPLATE)
+
+
+def test_change_set_adding_the_exact_heartbeat_alarm_is_safe():
+    assert check(W, worker_release() + [alarm_add()], template_with_alarm()) == []
+    assert check(W, [alarm_add()], template_with_alarm()) == []  # on its own, too
+    # later releases with the alarm already deployed and unchanged
+    assert check(W, worker_release(), template_with_alarm()) == []
+
+
+@pytest.mark.parametrize("change", [
+    alarm_add("Modify", Replacement="False", Scope=["Properties"],
+              Details=[{"Target": {"Attribute": "Properties", "Name": "Threshold"}}]),
+    alarm_add("Remove"),
+    alarm_add("Remove", PolicyAction="Delete"),
+    alarm_add(logical="OtherAlarm12345678"),
+    alarm_add(Details=[{"Target": {"Attribute": "Properties", "Name": "AlarmActions"}}]),
+])
+def test_change_set_other_alarm_changes_are_blocked(change):
+    assert check(W, worker_release() + [change], template_with_alarm())
+
+
+def _mutate(fn):
+    a = heartbeat_shape()
+    fn(a)
+    return a
+
+
+@pytest.mark.parametrize("alarm", [
+    _mutate(lambda a: a["Properties"]["AlarmActions"].append("arn:aws:automate:us-west-2:ec2:stop")),
+    _mutate(lambda a: a["Properties"].__setitem__("AlarmActions", [{"Ref": "SomethingElse"}])),
+    _mutate(lambda a: a["Properties"].__setitem__("OKActions", [{"Ref": "Notifications87298708"}])),
+    _mutate(lambda a: a["Properties"].__setitem__("ActionsEnabled", False)),
+    _mutate(lambda a: a["Properties"].__setitem__("Threshold", 0)),
+    _mutate(lambda a: a["Properties"]["Metrics"][0].__setitem__("Expression", "FILL(invocations, 1)")),
+    _mutate(lambda a: a["Properties"]["Metrics"][1]["MetricStat"]["Metric"]["Dimensions"][0]
+            .__setitem__("Value", "paperpilot-intraday-paper")),
+    _mutate(lambda a: a.__setitem__("Type", "AWS::CloudWatch::CompositeAlarm")),
+    _mutate(lambda a: a.__setitem__("DependsOn", ["Worker11F36D0F"])),
+    _mutate(lambda a: a.__setitem__("Condition", "Never")),
+    _mutate(lambda a: a.__setitem__("Metadata", {"aws:cdk:path": "Elsewhere/Resource"})),
+    _mutate(lambda a: a["Metadata"].__setitem__("extra", "x")),
+])
+def test_change_set_heartbeat_alarm_with_any_other_content_is_blocked(alarm):
+    found = check(W, worker_release() + [alarm_add()], template_with_alarm(alarm))
+    assert any("isn't exactly the reviewed alarm" in f for f in found)
+    # and a later release can't carry a changed alarm through either
+    assert check(W, worker_release(), template_with_alarm(alarm))
+
+
+def test_heartbeat_alarm_without_path_metadata_still_passes():
+    a = heartbeat_shape()
+    del a["Metadata"]
+    assert check(W, worker_release() + [alarm_add()], template_with_alarm(a)) == []
+
+
+def test_change_set_adding_an_alarm_the_template_lacks_is_blocked():
+    found = check(W, worker_release() + [alarm_add()], worker_template())
+    assert any("template doesn't hold it" in f for f in found)
