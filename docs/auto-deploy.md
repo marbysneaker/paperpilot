@@ -23,10 +23,12 @@ Nothing touches AWS until you set the repository variable `AUTO_DEPLOY`:
   **create**: with `AUTO_DEPLOY=deploy`, the first merge after those variables are set
   creates the page bucket, CloudFront, the Cognito sign-in, the HTTP API, its Lambdas
   and their IAM roles. Later merges update it. See "The dashboard stack" below.
-- After the worker stack, moves the intraday schedules (`PaperPilotIntradaySchedules`)
-  to the worker version that deploy published, so new worker code runs on the next
-  scheduled event with no deploy by hand. Each schedule keeps the ENABLED or DISABLED
-  state it has at that moment. See "The intraday schedules follow the worker" below.
+- Once you set the repository variable `SCHEDULES_FOLLOW_WORKER` to `on`: after the worker
+  stack, moves the intraday schedules (`PaperPilotIntradaySchedules`) to the worker version
+  that deploy published, so new worker code runs on the next scheduled event with no deploy
+  by hand. Each schedule keeps the ENABLED or DISABLED state it has at that moment. Until
+  then the schedules stay on their pinned version, as before. See "The intraday schedules
+  follow the worker" below.
 - Never deletes a stack, never runs `aws lambda invoke`, never writes either kill switch.
 - Deploys automatically only when a stack's change holds nothing but:
   - a new copy of a known Lambda's code (`PaperPilot/WeeklyPaperTrade` or
@@ -68,10 +70,26 @@ trading, use the kill switch as before; deploys don't change it.
 
 ## The intraday schedules follow the worker
 
+Off until you turn it on: set the repository variable `SCHEDULES_FOLLOW_WORKER` to `on`
+(exactly that; unset or any other value leaves the schedules alone). Then
 `scripts/ci_deploy_schedules.sh` runs after the other stacks, whenever
 `PaperPilotIntradayWorker` is in the run (the default), even when the worker didn't
-change, so schedules left on an older version catch up. Set the repository variable
-`SCHEDULES_FOLLOW_WORKER` to `off` to leave the schedules where they are.
+change, so schedules left on an older version catch up. Set it back to `off` to stop.
+
+Turning it on, the first time (yours, because it changes a GitHub setting):
+
+1. Pick a time with no merge in flight and outside market hours (before 6:30 AM or after
+   1:15 PM Pacific on a market day, or any time on a weekend).
+2. While that run goes, don't switch any intraday schedule, and don't use the agent
+   operator's schedule on/off. The kill switches stay yours and work at any time.
+3. Set `SCHEDULES_FOLLOW_WORKER` to `on`, then start the workflow by hand
+   (Actions → Test and deploy → Run workflow on `main`) or merge the next PR.
+4. Read the run's "Planned" line and the final check: all nine schedules should call the
+   new version and keep the states listed.
+
+After that, every merge with a worker change does the same. The same rule holds then: a
+schedule switched while a deploy runs may be overwritten (below), so switch schedules
+between deploys, and use the kill switch for anything urgent.
 
 Each schedule's state is a parameter in the stack (`ScanState`, `MonitorOpenState`, ...,
 default `DISABLED`). The script:
@@ -107,8 +125,11 @@ run prints that window's start and end times so you can check. A switch made aft
 write makes step 6 fail and is kept. There is no shared lock: a lock would need a new
 permission for the GitHub role and every writer (you in the console, the agent operator)
 to honour it. The kill switches are the emergency stop and are never written, so a
-schedule switched back on still can't enter a trade while the kill switch is on. Set
-`SCHEDULES_FOLLOW_WORKER=off` to keep deploys away from the schedules entirely.
+schedule switched back on still can't enter a trade while the kill switch is on; the
+schedule's other work (monitoring, exits, checks) does run. Set
+`SCHEDULES_FOLLOW_WORKER=off` to keep deploys away from the schedules entirely. A later
+change could remove the gap by having the schedules call a worker alias that the worker
+stack moves, so deploys never rewrite a schedule at all.
 
 The delivery role may invoke the worker function's qualified ARNs
 (`function:paperpilot-intraday-paper:*`). In IAM that matches aliases and `$LATEST` as well

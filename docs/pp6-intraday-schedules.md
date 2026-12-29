@@ -34,8 +34,8 @@ verify the alert subscription and independently validate the worker's failure
 alerts before enabling schedules.
 
 Each schedule's state is a stack parameter (`ScanState`, `MonitorOpenState`, ...,
-`MissedScanCheckState`), `ENABLED` or `DISABLED`, default `DISABLED`. After every worker
-deploy, the merge pipeline moves `PaperWorkerVersion` to the new worker version and passes
+`MissedScanCheckState`), `ENABLED` or `DISABLED`, default `DISABLED`. Once `SCHEDULES_FOLLOW_WORKER` is `on`, after every worker
+deploy the merge pipeline moves `PaperWorkerVersion` to the new worker version and passes
 each schedule's live state back unchanged (`docs/auto-deploy.md`, "The intraday schedules
 follow the worker"), so it never switches one on or off. A deploy by hand that leaves the
 state parameters out uses their previous values, or `DISABLED` on the first deploy:

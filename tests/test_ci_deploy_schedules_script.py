@@ -106,7 +106,7 @@ def setup(tmp_path, live=MIXED, after=None, worker="5", deployed="3", final="UPD
         "FAKE_LOG": str(tmp_path / "calls.log"), "FAKE_DIR": str(fake), "FAKE_ACCOUNT": fx.ACCOUNT,
         "FAKE_CS_ID": fx.CS_ID, "FAKE_FINAL": final, "RUNNER_TEMP": str(tmp_path),
         "AWS_ACCOUNT_ID": fx.ACCOUNT, "AWS_REGION": "us-west-2", "NOTIFY_EMAIL": "alerts@example.com",
-        "INTRADAY_EXPECTED_ACCOUNT": "PA0TEST000",
+        "INTRADAY_EXPECTED_ACCOUNT": "PA0TEST000", "SCHEDULES_FOLLOW_WORKER": "on",
     }
     return fake, env
 
@@ -273,12 +273,14 @@ def test_diff_mode_shows_the_schedules_plan(tmp_path):
     assert "cdk diff PaperPilotIntradaySchedules" in log and "cdk deploy" not in log
 
 
-def test_schedules_can_be_left_out(tmp_path):
+@pytest.mark.parametrize("value", ["", "off", "true", "ON", "yes"])
+def test_schedules_stay_put_unless_the_variable_is_on(tmp_path, value):
+    # Opt-in: only the exact value "on" lets a deploy touch the schedules.
     fake, env = setup(tmp_path)
     _bot_stacks(fake)
-    r, log = run(DEPLOY, "deploy", env, tmp_path, SCHEDULES_FOLLOW_WORKER="off")
+    r, log = run(DEPLOY, "deploy", env, tmp_path, SCHEDULES_FOLLOW_WORKER=value)
     assert r.returncode == 0, r.stdout + r.stderr
-    assert "PaperPilotIntradaySchedules" not in log
+    assert "PaperPilotIntradaySchedules" not in log and "scheduler" not in log
 
 
 def test_schedules_dont_run_without_the_worker(tmp_path):

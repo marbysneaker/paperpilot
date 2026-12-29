@@ -10,7 +10,7 @@
 # It never deletes a stack, never runs `aws lambda invoke`, never writes the kill switch,
 # PaperPilotIntradaySchedules is never in DEPLOY_STACKS: after the worker stack, the
 # schedules follow the worker's new version through scripts/ci_deploy_schedules.sh, which
-# keeps every schedule ENABLED or DISABLED as it is (SCHEDULES_FOLLOW_WORKER=off skips it).
+# keeps every schedule ENABLED or DISABLED as it is. Off unless SCHEDULES_FOLLOW_WORKER=on.
 #
 # Environment (set by the workflow from GitHub secrets and variables):
 #   DEPLOY_STACKS            space-separated; default "PaperPilot PaperPilotIntradayWorker",
@@ -22,8 +22,8 @@
 #   INTRADAY_BUDGET, INTRADAY_LOSS_LIMIT, INTRADAY_SKIP_RESERVED_CONCURRENCY  optional
 #   DASHBOARD_DAILY_TABLE, DASHBOARD_INTRADAY_TABLE, DASHBOARD_AUTH_PREFIX  required for PaperPilotDashboard
 #   DASHBOARD_SIGNED_IN_DAYS                                                 optional
-#   SCHEDULES_FOLLOW_WORKER  "off" leaves the intraday schedules on their current worker
-#                            version; anything else moves them when the worker is deployed
+#   SCHEDULES_FOLLOW_WORKER  "on" moves the intraday schedules to each new worker version;
+#                            unset or anything else leaves them where they are
 set -euo pipefail
 
 MODE="${1:-}"
@@ -135,7 +135,7 @@ done
 
 # The intraday schedules follow the worker: after the worker stack, never on their own.
 follow_worker() {
-  [[ " $STACKS " == *" PaperPilotIntradayWorker "* && "${SCHEDULES_FOLLOW_WORKER:-}" != "off" ]]
+  [[ " $STACKS " == *" PaperPilotIntradayWorker "* && "${SCHEDULES_FOLLOW_WORKER:-}" == "on" ]]
 }
 
 if [[ "$MODE" == "diff" ]]; then
