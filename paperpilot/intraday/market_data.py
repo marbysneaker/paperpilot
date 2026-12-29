@@ -4,9 +4,11 @@ Keys are sent only as headers to the fixed data host, redirects are refused so
 the headers can never be forwarded, and error messages never include keys or
 the server's response body.
 
-Every call here is a read, so a busy reply (HTTP 429 or 5xx) or a failed
-connection is retried a bounded number of times, using the same limits as the
-trading client's reads (``paperpilot.alpaca``). Timeouts are not retried.
+Every call here is a read, so a busy reply (HTTP 429 or 5xx) or a refused or
+reset connection is retried with the same rules and limits as the trading
+client's reads (``paperpilot.alpaca``). Each page of a paginated request is one
+read, and all of them spend from the same retry budget, which the worker shares
+with its trading client. Timeouts, TLS errors and bad JSON are not retried.
 """
 
 from __future__ import annotations
@@ -20,8 +22,8 @@ from datetime import datetime, timezone
 from typing import Callable
 
 from paperpilot.alpaca import (
-    READ_ATTEMPTS, RETRYABLE_HTTP_STATUSES, AlpacaError, Credentials, is_retryable_connection_error,
-    read_retry_delay,
+    RETRYABLE_HTTP_STATUSES, AlpacaError, Credentials, ReadRetryBudget, RetryableRead, call_read_with_retries,
+    is_retryable_connection_error,
 )
 from paperpilot.intraday.bars import MinuteBar, NEW_YORK
 
@@ -41,7 +43,7 @@ def _iso(t: datetime) -> str:
 
 class AlpacaDataClient:
     def __init__(self, creds: Credentials, feed: str = "iex", *,
-                 sleep: Callable[[float], None] = time.sleep):
+                 sleep: Callable[[float], None] = time.sleep, retry_budget: ReadRetryBudget | None = None):
         if feed not in FEEDS:
             raise AlpacaError(f"data feed must be one of {FEEDS}")
         self.feed = feed
@@ -49,31 +51,31 @@ class AlpacaDataClient:
                          "Accept": "application/json", "User-Agent": "paperpilot/0.1"}
         self._opener = urllib.request.build_opener(_NoRedirects())
         self._sleep = sleep
+        self._retry_budget = retry_budget if retry_budget is not None else ReadRetryBudget()
 
     def _get(self, query: dict) -> dict:
         url = DATA_URL + "?" + urllib.parse.urlencode(query)
-        retry_after: str | None = None
-        for attempt in range(1, READ_ATTEMPTS + 1):
-            if attempt > 1:
-                self._sleep(read_retry_delay(attempt - 1, retry_after))
-            retry_after = None
-            last_try = attempt == READ_ATTEMPTS
+
+        def once(timeout: float) -> dict:
             req = urllib.request.Request(url, headers=self._headers)
             try:
-                with self._opener.open(req, timeout=TIMEOUT) as resp:
+                with self._opener.open(req, timeout=timeout) as resp:
                     return json.load(resp)
             except urllib.error.HTTPError as exc:
-                if exc.code in RETRYABLE_HTTP_STATUSES and not last_try:
+                error = AlpacaError(f"market data request failed: HTTP {exc.code}")
+                if exc.code in RETRYABLE_HTTP_STATUSES:
                     retry_after = exc.headers.get("Retry-After") if exc.headers is not None else None
-                    continue
-                raise AlpacaError(f"market data request failed: HTTP {exc.code}") from None
+                    raise RetryableRead(error, retry_after) from None
+                raise error from None
             except urllib.error.URLError as exc:
-                if is_retryable_connection_error(exc) and not last_try:
-                    continue
-                raise AlpacaError("market data request failed or returned invalid JSON") from None
+                error = AlpacaError("market data request failed or returned invalid JSON")
+                if is_retryable_connection_error(exc):
+                    raise RetryableRead(error) from None
+                raise error from None
             except (TimeoutError, OSError, ValueError):
                 raise AlpacaError("market data request failed or returned invalid JSON") from None
-        raise AssertionError("unreachable")  # pragma: no cover
+
+        return call_read_with_retries(once, timeout=TIMEOUT, budget=self._retry_budget, sleep=self._sleep)
 
     def get_bars(self, symbols: list[str], timeframe: str, start: datetime, end: datetime) -> dict[str, list[MinuteBar]]:
         """Bars with start time in [start, end), per symbol, in time order (New York timestamps)."""

@@ -248,8 +248,10 @@ deploys the weekly rule instead):
   next session's signal has its own order ID and is evaluated afresh.
 - **Busy broker:** reads from Alpaca (account, positions, orders, calendar, bars) are
   retried up to twice, with a short backoff, when Alpaca answers 429 or 5xx or the
-  connection fails before a reply (timeouts are not retried). Order submits and
-  cancels are sent exactly once and never retried.
+  connection is refused or reset. Retries share an 8-second budget per run, so
+  they add at most 8 seconds however many reads fail. Timeouts, TLS errors and a
+  Retry-After over 2 seconds are not retried. Order submits and cancels are sent
+  exactly once and never retried.
 - **Keys** live in Secrets Manager (`paperpilot/alpaca-paper`). They are deployed
   as placeholders and read at runtime. The Lambda refuses to trade until you
   replace them.

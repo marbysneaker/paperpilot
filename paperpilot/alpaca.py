@@ -6,11 +6,18 @@ endpoint anywhere in this project. Keys are never printed, logged or included
 in exception messages.
 
 Read calls (HTTP GET) are retried a bounded number of times when Alpaca is busy
-(HTTP 429 or 5xx) or the connection fails before any reply. Anything that can
-change the account (order submits, cancels: every non-GET method) is sent
-exactly once and never retried, so a slow or lost reply can never place or
-cancel an order twice. Timeouts are not retried either, because one retried
-30-second timeout would use up most of a Lambda run.
+(HTTP 429 or 5xx) or the connection is refused or reset before any reply.
+Anything that can change the account (order submits, cancels: every non-GET
+method) is sent exactly once and never retried, so a slow or lost reply can
+never place or cancel an order twice.
+
+Retries are bounded by time as well as count. Every retry spends from a
+``ReadRetryBudget`` (``READ_RETRY_BUDGET`` seconds, shared by every client that
+is given the same budget, as the intraday worker does for one invocation). A
+retry is made only if its wait plus a minimum attempt fits in what is left, and
+its timeout is cut to what is left. So retries add at most that many seconds
+to a whole run, however many reads fail. Timeouts, TLS errors, 4xx replies and
+a Retry-After longer than ``READ_RETRY_MAX_DELAY`` are never retried.
 """
 
 from __future__ import annotations
@@ -18,7 +25,6 @@ from __future__ import annotations
 import json
 import os
 import random
-import socket
 import time
 import urllib.error
 import urllib.parse
@@ -36,7 +42,9 @@ TIMEOUT = 30
 # Bounded retries for read calls only (see the module docstring).
 READ_ATTEMPTS = 3                      # the first try plus at most two retries
 READ_RETRY_BASE_DELAY = 0.5            # seconds before the first retry, doubled after
-READ_RETRY_MAX_DELAY = 2.0             # cap on any single wait, Retry-After included
+READ_RETRY_MAX_DELAY = 2.0             # longest single wait; a longer Retry-After is not retried
+READ_RETRY_BUDGET = 8.0                # seconds all retries together may add to one run
+READ_RETRY_MIN_TIMEOUT = 2.0           # a retry needs at least this long, or it is not made
 RETRYABLE_HTTP_STATUSES = frozenset({429, 500, 502, 503, 504})
 READ_METHODS = frozenset({"GET"})
 
@@ -49,11 +57,13 @@ class AlpacaError(RuntimeError):
     pass
 
 
-def read_retry_delay(retry_number: int, retry_after: str | None = None) -> float:
-    """Seconds to wait before read retry ``retry_number`` (1, 2, ...).
+def read_retry_delay(retry_number: int, retry_after: str | None = None) -> float | None:
+    """Seconds to wait before read retry ``retry_number`` (1, 2, ...), or None for "don't retry".
 
-    Exponential backoff with a little jitter, or Alpaca's numeric Retry-After
-    when it sends one, and never more than ``READ_RETRY_MAX_DELAY``.
+    Alpaca's numeric Retry-After is honoured as asked; if it asks for longer
+    than ``READ_RETRY_MAX_DELAY`` the read is not retried at all (None), rather
+    than retried early. Otherwise exponential backoff with a little jitter,
+    capped at ``READ_RETRY_MAX_DELAY``.
     """
     if retry_after is not None:
         try:
@@ -61,16 +71,80 @@ def read_retry_delay(retry_number: int, retry_after: str | None = None) -> float
         except (ValueError, AttributeError):
             wanted = None
         if wanted is not None and wanted >= 0:
-            return min(wanted, READ_RETRY_MAX_DELAY)
+            return wanted if wanted <= READ_RETRY_MAX_DELAY else None
     delay = READ_RETRY_BASE_DELAY * (2 ** (retry_number - 1))
     delay *= 1 + random.uniform(0, 0.25)
     return min(delay, READ_RETRY_MAX_DELAY)
 
 
 def is_retryable_connection_error(exc: urllib.error.URLError) -> bool:
-    """A connection failure worth one more read: anything but a timeout."""
-    reason = getattr(exc, "reason", None)
-    return not isinstance(reason, (TimeoutError, socket.timeout))
+    """Refused, reset or aborted before a reply. Not a timeout, TLS or DNS error."""
+    return isinstance(getattr(exc, "reason", None), ConnectionError)
+
+
+class ReadRetryBudget:
+    """Wall-clock seconds that read retries may still add. Share one per run."""
+
+    def __init__(self, seconds: float = READ_RETRY_BUDGET, *,
+                 clock: Callable[[], float] = time.monotonic):
+        self._left = float(seconds)
+        self._clock = clock
+
+    @property
+    def left(self) -> float:
+        return max(self._left, 0.0)
+
+    def now(self) -> float:
+        return self._clock()
+
+    def spend(self, seconds: float) -> None:
+        self._left -= max(seconds, 0.0)
+
+
+class RetryableRead(Exception):
+    """One read attempt failed in a way worth retrying. ``error`` is what to raise if not."""
+
+    def __init__(self, error: Exception, retry_after: str | None = None):
+        super().__init__(str(error))
+        self.error = error
+        self.retry_after = retry_after
+
+
+def call_read_with_retries(once: Callable[[float], Any], *, timeout: float,
+                           budget: ReadRetryBudget, sleep: Callable[[float], None]) -> Any:
+    """Run ``once(timeout)``; on ``RetryableRead`` retry within the attempt count and the budget.
+
+    For reads only. The first try always runs with the full ``timeout``, as
+    before retries existed, and is not charged to the budget. A retry runs only
+    if its wait plus ``READ_RETRY_MIN_TIMEOUT`` fits in what the budget has left;
+    its timeout is cut to what is left after the wait; the wait and the retry's
+    own time are both charged. When the read gives up, the last attempt's own
+    error is raised.
+    """
+    attempt_timeout = timeout
+    for attempt in range(1, READ_ATTEMPTS + 1):
+        started = budget.now()
+        try:
+            return once(attempt_timeout)
+        except RetryableRead as failed:
+            error, retry_after = failed.error, failed.retry_after
+        finally:
+            if attempt > 1:
+                budget.spend(budget.now() - started)
+        if attempt == READ_ATTEMPTS:
+            raise error
+        delay = read_retry_delay(attempt, retry_after)
+        if delay is None or delay + READ_RETRY_MIN_TIMEOUT > budget.left:
+            raise error
+        started = budget.now()
+        try:
+            sleep(delay)
+        finally:
+            budget.spend(budget.now() - started)
+        if budget.left < READ_RETRY_MIN_TIMEOUT:
+            raise error
+        attempt_timeout = min(timeout, budget.left)
+    raise AssertionError("unreachable")  # pragma: no cover
 
 
 def normalize_base_url(url: str) -> str:
@@ -141,9 +215,11 @@ def credentials_from_env(env: dict[str, str] | None = None, dotenv_path: str | P
 class AlpacaPaperClient:
     """Tiny REST client for the endpoints paperpilot needs."""
 
-    def __init__(self, creds: Credentials, *, sleep: Callable[[float], None] = time.sleep):
+    def __init__(self, creds: Credentials, *, sleep: Callable[[float], None] = time.sleep,
+                 retry_budget: ReadRetryBudget | None = None):
         self._base = require_paper_url(creds.base_url)
         self._sleep = sleep
+        self._retry_budget = retry_budget if retry_budget is not None else ReadRetryBudget()
         self._headers = {
             "APCA-API-KEY-ID": creds.key_id,
             "APCA-API-SECRET-KEY": creds.secret,
@@ -162,32 +238,35 @@ class AlpacaPaperClient:
         headers = dict(self._headers)
         if data is not None:
             headers["Content-Type"] = "application/json"
-        # Only reads are ever retried. Order submits and cancels get exactly one try.
-        attempts = READ_ATTEMPTS if method in READ_METHODS else 1
-        retry_after: str | None = None
-        for attempt in range(1, attempts + 1):
-            if attempt > 1:
-                self._sleep(read_retry_delay(attempt - 1, retry_after))
-            retry_after = None
-            last_try = attempt == attempts
+
+        def once(timeout: float) -> Any:
             req = urllib.request.Request(url, data=data, method=method, headers=headers)
             try:
-                with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
+                with urllib.request.urlopen(req, timeout=timeout) as resp:
                     raw = resp.read()
             except urllib.error.HTTPError as exc:
                 if allow_404 and exc.code == 404:
                     return None
-                if exc.code in RETRYABLE_HTTP_STATUSES and not last_try:
-                    retry_after = exc.headers.get("Retry-After") if exc.headers is not None else None
-                    continue
                 detail = exc.read()[:300].decode("utf-8", "replace")
-                raise AlpacaError(f"{method} {path} failed: HTTP {exc.code}: {detail}") from None
+                error = AlpacaError(f"{method} {path} failed: HTTP {exc.code}: {detail}")
+                if exc.code in RETRYABLE_HTTP_STATUSES:
+                    retry_after = exc.headers.get("Retry-After") if exc.headers is not None else None
+                    raise RetryableRead(error, retry_after) from None
+                raise error from None
             except urllib.error.URLError as exc:
-                if is_retryable_connection_error(exc) and not last_try:
-                    continue
-                raise AlpacaError(f"{method} {path} failed: {exc.reason}") from None
+                error = AlpacaError(f"{method} {path} failed: {exc.reason}")
+                if is_retryable_connection_error(exc):
+                    raise RetryableRead(error) from None
+                raise error from None
             return json.loads(raw) if raw else None
-        raise AssertionError("unreachable")  # pragma: no cover
+
+        if method not in READ_METHODS:
+            # Order submits, cancels and anything else that writes: exactly one try, never retried.
+            try:
+                return once(TIMEOUT)
+            except RetryableRead as failed:
+                raise failed.error from None
+        return call_read_with_retries(once, timeout=TIMEOUT, budget=self._retry_budget, sleep=self._sleep)
 
     def get_account(self) -> dict:
         return self._request("GET", "/v2/account")

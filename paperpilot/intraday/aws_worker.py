@@ -30,7 +30,7 @@ import os
 from datetime import date, datetime, timedelta, timezone
 from typing import Any
 
-from paperpilot.alpaca import AlpacaPaperClient, PaperOnlyError, require_paper_url
+from paperpilot.alpaca import AlpacaPaperClient, PaperOnlyError, ReadRetryBudget, require_paper_url
 from paperpilot.aws_lambda import ConfigError, SsmKillSwitch, _clean, read_credentials, require_real_new_york_tz
 from paperpilot.intraday import live
 from paperpilot.intraday.market_data import AlpacaDataClient
@@ -136,7 +136,10 @@ def build_deps(env: dict[str, str], aws: dict[str, Any], clock=None, sleep=None)
     require_paper_url(env.get("APCA_API_BASE_URL"))
     clock = clock or (lambda: datetime.now(timezone.utc))
     creds = read_credentials(aws["secrets"], env["SECRET_ID"], env.get("APCA_API_BASE_URL"))
-    broker = AlpacaPaperClient(creds)
+    # One retry budget for the whole invocation, shared by the trading and market-data clients:
+    # read retries add at most READ_RETRY_BUDGET seconds to this run, however many reads fail.
+    retry_budget = ReadRetryBudget()
+    broker = AlpacaPaperClient(creds, retry_budget=retry_budget)
     if broker.base_url != "https://paper-api.alpaca.markets":  # belt and braces
         raise PaperOnlyError("refusing: broker client is not on the paper endpoint")
 
@@ -149,7 +152,7 @@ def build_deps(env: dict[str, str], aws: dict[str, Any], clock=None, sleep=None)
 
     return live.Deps(
         broker=broker,
-        data=AlpacaDataClient(creds, env.get("DATA_FEED", "iex")),
+        data=AlpacaDataClient(creds, env.get("DATA_FEED", "iex"), retry_budget=retry_budget),
         store=DynamoStore(aws["table"], clock),
         kill_switch=SsmKillSwitch(aws["ssm"], env["KILL_SWITCH_PARAM"]),
         notify=notify, metric=metric, clock=clock, sleep=sleep or _time.sleep,

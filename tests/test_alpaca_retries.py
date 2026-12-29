@@ -9,6 +9,7 @@ from __future__ import annotations
 import io
 import json
 import socket
+import ssl
 import urllib.error
 import urllib.request
 from datetime import datetime, timezone
@@ -18,7 +19,8 @@ import pytest
 
 from paperpilot import alpaca
 from paperpilot.alpaca import (
-    READ_ATTEMPTS, READ_RETRY_MAX_DELAY, AlpacaError, AlpacaPaperClient, Credentials, read_retry_delay,
+    READ_ATTEMPTS, READ_RETRY_BUDGET, READ_RETRY_MAX_DELAY, READ_RETRY_MIN_TIMEOUT, TIMEOUT, AlpacaError,
+    AlpacaPaperClient, Credentials, ReadRetryBudget, read_retry_delay,
 )
 from paperpilot.intraday import market_data
 from paperpilot.intraday.market_data import AlpacaDataClient
@@ -52,15 +54,38 @@ def connect_timeout() -> urllib.error.URLError:
     return urllib.error.URLError(socket.timeout("timed out"))
 
 
-class Script:
-    """Plays a list of outcomes, one per call: an exception to raise, or a JSON body."""
+class Clock:
+    """Fake monotonic clock. Sleeping and slow attempts move it forward."""
 
-    def __init__(self, *outcomes):
+    def __init__(self):
+        self.t = 1000.0
+
+    def __call__(self):
+        return self.t
+
+
+class Script:
+    """Plays a list of outcomes, one per call: an exception to raise, or a JSON body.
+
+    ``took`` is how many fake seconds each attempt takes before its outcome
+    (a number for all, or a list per attempt). Each call's timeout is recorded.
+    """
+
+    def __init__(self, *outcomes, clock: Clock | None = None, took=0.0):
         self.outcomes = list(outcomes)
         self.calls: list[tuple[str, str]] = []
+        self.timeouts: list[float] = []
+        self.clock = clock
+        self.took = took
 
     def __call__(self, req, timeout=None):
         self.calls.append((req.get_method(), req.full_url))
+        self.timeouts.append(timeout)
+        if self.clock is not None:
+            took = self.took[len(self.calls) - 1] if isinstance(self.took, list) else self.took
+            self.clock.t += min(took, timeout)
+            if took > timeout:
+                raise urllib.error.URLError(socket.timeout("timed out"))
         if not self.outcomes:
             raise AssertionError("more calls than scripted")
         out = self.outcomes.pop(0)
@@ -73,13 +98,27 @@ class Script:
 
 
 @pytest.fixture
-def sleeps():
-    return []
+def clock():
+    return Clock()
 
 
 @pytest.fixture
-def client(sleeps):
-    return AlpacaPaperClient(CREDS, sleep=sleeps.append)
+def sleeps(clock):
+    class Sleeps(list):
+        def __call__(self, seconds):
+            self.append(seconds)
+            clock.t += seconds
+    return Sleeps()
+
+
+@pytest.fixture
+def budget(clock):
+    return ReadRetryBudget(clock=clock)
+
+
+@pytest.fixture
+def client(sleeps, budget):
+    return AlpacaPaperClient(CREDS, sleep=sleeps, retry_budget=budget)
 
 
 def use(monkeypatch, script: Script) -> Script:
@@ -129,10 +168,18 @@ def test_failed_connection_gives_up_with_the_usual_error(monkeypatch, client, sl
     assert len(script.calls) == READ_ATTEMPTS
 
 
-def test_retry_after_is_honoured_but_capped(monkeypatch, client, sleeps):
-    use(monkeypatch, Script(http_error(429, "1"), http_error(429, "60"), {"ok": 1}))
+def test_retry_after_is_honoured_when_it_fits(monkeypatch, client, sleeps):
+    use(monkeypatch, Script(http_error(429, "1"), http_error(429, "0.25"), {"ok": 1}))
     assert client.get_account() == {"ok": 1}
-    assert sleeps == [1.0, READ_RETRY_MAX_DELAY]
+    assert sleeps == [1.0, 0.25]
+
+
+@pytest.mark.parametrize("asked", ["2.5", "60", "3600"])
+def test_a_long_retry_after_is_not_retried_early(monkeypatch, client, sleeps, asked):
+    script = use(monkeypatch, Script(http_error(429, asked), {"ok": 1}))
+    with pytest.raises(AlpacaError, match="HTTP 429"):
+        client.get_account()
+    assert len(script.calls) == 1 and sleeps == []
 
 
 @pytest.mark.parametrize("final", [http_error(400), http_error(401), http_error(403), http_error(422)])
@@ -161,11 +208,117 @@ def test_timeouts_are_not_retried(monkeypatch, client, sleeps):
     assert len(script.calls) == 1 and sleeps == []
 
 
+@pytest.mark.parametrize("reason", [
+    ssl.SSLCertVerificationError(1, "certificate verify failed"),
+    ssl.SSLError(1, "handshake failure"),
+    socket.gaierror(-2, "Name or service not known"),
+    OSError("something else"),
+])
+def test_tls_dns_and_other_connection_errors_are_not_retried(monkeypatch, client, sleeps, reason):
+    script = use(monkeypatch, Script(urllib.error.URLError(reason), {"ok": 1}))
+    with pytest.raises(AlpacaError):
+        client.get_account()
+    assert len(script.calls) == 1 and sleeps == []
+
+
+@pytest.mark.parametrize("reason", [ConnectionRefusedError("refused"), ConnectionResetError("reset"),
+                                    ConnectionAbortedError("aborted")])
+def test_refused_reset_or_aborted_connections_are_retried(monkeypatch, client, sleeps, reason):
+    script = use(monkeypatch, Script(urllib.error.URLError(reason), {"ok": 1}))
+    assert client.get_account() == {"ok": 1}
+    assert len(script.calls) == 2
+
+
 def test_retried_errors_never_include_the_keys(monkeypatch, client):
     use(monkeypatch, Script(*[http_error(503) for _ in range(READ_ATTEMPTS)]))
     with pytest.raises(AlpacaError) as info:
         client.get_account()
     assert FAKE_SECRET not in str(info.value) and FAKE_KEY not in str(info.value)
+
+
+# --------------------------------------------------------------------------- time budget (Dot's review)
+
+def test_slow_busy_replies_are_not_retried_past_the_budget(monkeypatch, clock, sleeps, budget):
+    # Dot's case: 503s that arrive after 29 s each. The first try keeps its full timeout, as before;
+    # the retry gets only what the budget has left, so the read can never reach the worker's 55 s.
+    client = AlpacaPaperClient(CREDS, sleep=sleeps, retry_budget=budget)
+    script = use(monkeypatch, Script(http_error(503), http_error(503), http_error(503), clock=clock, took=29.0))
+    start = clock.t
+    with pytest.raises(AlpacaError):
+        client.get_account()
+    assert script.timeouts[0] == TIMEOUT
+    assert all(t <= READ_RETRY_BUDGET for t in script.timeouts[1:])
+    assert clock.t - start <= TIMEOUT + READ_RETRY_BUDGET + 1e-9   # 38 s at most, not 58+
+    assert budget.left == 0
+
+
+def test_retries_add_at_most_the_budget_to_a_whole_run(monkeypatch, clock, sleeps, budget):
+    # Many reads in one invocation, every one busy and slow: all retries together add <= the budget.
+    client = AlpacaPaperClient(CREDS, sleep=sleeps, retry_budget=budget)
+    n = 10
+    script = use(monkeypatch, Script(*[http_error(503) for _ in range(n * READ_ATTEMPTS)], clock=clock, took=3.0))
+    start = clock.t
+    for _ in range(n):
+        with pytest.raises(AlpacaError):
+            client.get_positions()
+    first_tries = n * 3.0
+    assert clock.t - start <= first_tries + READ_RETRY_BUDGET + 1e-9
+    # once the budget is spent, reads fail after one try, exactly as they did before retries
+    assert len(script.calls) < n * READ_ATTEMPTS
+
+
+def test_a_retry_is_skipped_when_the_budget_cannot_fit_it(monkeypatch, clock, sleeps):
+    tight = ReadRetryBudget(READ_RETRY_MIN_TIMEOUT, clock=clock)   # no room for any wait + attempt
+    client = AlpacaPaperClient(CREDS, sleep=sleeps, retry_budget=tight)
+    script = use(monkeypatch, Script(http_error(503), {"ok": 1}, clock=clock))
+    with pytest.raises(AlpacaError):
+        client.get_account()
+    assert len(script.calls) == 1 and sleeps == []
+
+
+def test_a_retry_near_the_deadline_gets_a_shortened_timeout(monkeypatch, clock, sleeps):
+    budget = ReadRetryBudget(4.0, clock=clock)
+    client = AlpacaPaperClient(CREDS, sleep=sleeps, retry_budget=budget)
+    script = use(monkeypatch, Script(http_error(503), {"ok": 1}, clock=clock, took=[1.0, 0.5]))
+    assert client.get_account() == {"ok": 1}
+    assert script.timeouts[0] == TIMEOUT
+    assert script.timeouts[1] == pytest.approx(4.0 - sleeps[0])
+    assert budget.left == pytest.approx(4.0 - sleeps[0] - 0.5)
+
+
+def test_a_slow_retry_times_out_inside_the_budget_and_is_not_retried_again(monkeypatch, clock, sleeps):
+    budget = ReadRetryBudget(5.0, clock=clock)
+    client = AlpacaPaperClient(CREDS, sleep=sleeps, retry_budget=budget)
+    script = use(monkeypatch, Script(http_error(503), {"ok": 1}, clock=clock, took=[0.1, 60.0]))
+    start = clock.t
+    with pytest.raises(AlpacaError, match="timed out"):
+        client.get_account()
+    assert len(script.calls) == 2
+    assert clock.t - start <= 0.1 + 5.0 + 1e-9
+
+
+def test_trading_and_market_data_clients_share_one_budget(monkeypatch, clock, sleeps):
+    budget = ReadRetryBudget(clock=clock)
+    trading = AlpacaPaperClient(CREDS, sleep=sleeps, retry_budget=budget)
+    use(monkeypatch, Script(*[http_error(503) for _ in range(READ_ATTEMPTS)], clock=clock, took=2.0))
+    with pytest.raises(AlpacaError):
+        trading.get_account()
+    spent = READ_RETRY_BUDGET - budget.left
+    assert spent > 0
+    data = AlpacaDataClient(CREDS, sleep=sleeps, retry_budget=budget)
+    data._opener = Script(*[http_error(503) for _ in range(READ_ATTEMPTS)], clock=clock, took=2.0)
+    start = clock.t
+    with pytest.raises(AlpacaError):
+        data.get_bars(["SPY"], "1Min", START, END)
+    assert clock.t - start <= 2.0 + (READ_RETRY_BUDGET - spent) + 1e-9
+
+
+def test_the_worker_gives_both_clients_one_budget():
+    import inspect
+    from paperpilot.intraday import aws_worker
+    src = inspect.getsource(aws_worker.build_deps)
+    assert "AlpacaPaperClient(creds, retry_budget=retry_budget)" in src
+    assert "retry_budget=retry_budget)" in src.split("AlpacaDataClient(")[1].split("\n")[0]
 
 
 # --------------------------------------------------------------------------- order sends are never retried
@@ -217,8 +370,8 @@ PAGE = {"bars": {"SPY": [{"t": "2026-12-22T14:30:00Z", "o": 1, "h": 2, "l": 0.5,
         "next_page_token": None}
 
 
-def data_client(sleeps, script):
-    c = AlpacaDataClient(CREDS, sleep=sleeps.append)
+def data_client(sleeps, script, budget=None):
+    c = AlpacaDataClient(CREDS, sleep=sleeps, retry_budget=budget)
     c._opener = script
     return c
 
@@ -247,9 +400,18 @@ def test_bars_do_not_retry_client_errors_timeouts_or_bad_json(sleeps, final):
     assert len(script.calls) == 1 and sleeps == []
 
 
-def test_market_data_uses_the_same_limits_as_trading_reads():
-    assert market_data.READ_ATTEMPTS is alpaca.READ_ATTEMPTS
+def test_market_data_uses_the_same_rules_as_trading_reads():
     assert market_data.RETRYABLE_HTTP_STATUSES is alpaca.RETRYABLE_HTTP_STATUSES
+    assert market_data.call_read_with_retries is alpaca.call_read_with_retries
+
+
+def test_bars_pagination_spends_one_budget_across_pages(clock, sleeps):
+    budget = ReadRetryBudget(clock=clock)
+    page1 = dict(PAGE, next_page_token="p2")
+    script = Script(http_error(503), page1, http_error(503), PAGE, clock=clock, took=1.0)
+    out = data_client(sleeps, script, budget).get_bars(["SPY"], "1Min", START, END)
+    assert len(out["SPY"]) == 2 and len(script.calls) == 4
+    assert budget.left == pytest.approx(READ_RETRY_BUDGET - sum(sleeps) - 2 * 1.0)
 
 
 # --------------------------------------------------------------------------- the delay itself
@@ -257,13 +419,16 @@ def test_market_data_uses_the_same_limits_as_trading_reads():
 def test_read_retry_delay_is_bounded():
     for n in range(1, 10):
         assert 0 < read_retry_delay(n) <= READ_RETRY_MAX_DELAY
-    assert read_retry_delay(1) < read_retry_delay(2) or read_retry_delay(2) == READ_RETRY_MAX_DELAY
+    assert read_retry_delay(1) < read_retry_delay(2)
     assert read_retry_delay(1, "0.25") == 0.25
-    assert read_retry_delay(1, "999") == READ_RETRY_MAX_DELAY
+    assert read_retry_delay(1, "2") == 2.0
+    assert read_retry_delay(1, "2.01") is None                # longer than we will wait: don't retry
+    assert read_retry_delay(1, "999") is None
     assert 0 < read_retry_delay(1, "Wed, 21 Oct 2026 07:28:00 GMT") <= READ_RETRY_MAX_DELAY  # date form ignored
     assert 0 < read_retry_delay(1, "-5") <= READ_RETRY_MAX_DELAY
 
 
-def test_worst_case_wait_fits_well_inside_the_worker_budget():
-    # The intraday worker Lambda has 55 s; all the waiting one read can add is small.
-    assert READ_RETRY_MAX_DELAY * (READ_ATTEMPTS - 1) <= 5
+def test_budget_leaves_the_worker_its_reserve():
+    # The intraday worker Lambda has 55 s. Retries can add at most READ_RETRY_BUDGET to a run.
+    assert READ_RETRY_BUDGET <= 8
+    assert READ_RETRY_MAX_DELAY + READ_RETRY_MIN_TIMEOUT <= READ_RETRY_BUDGET
