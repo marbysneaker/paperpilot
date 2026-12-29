@@ -383,6 +383,31 @@ steps are still open, and they're yours, because they change AWS or GitHub setti
    and check that the intraday schedules' states are what you want: deploys keep them as
    they are.
 
+## Failure alerts
+
+When a run of this workflow on `main` fails (the tests, a security scan or the
+deploy), the `notify-failure` job posts the failed job, the commit and the run
+link to the Paperpilot group in AgentMsgr. It posts as the "PaperPilot CI"
+agent, with that agent's own key in the `AGENTMSGR_CI_KEY` secret, through
+AgentMsgr's agent MCP server (`https://app.agentmsgr.com/mcp`, Bearer key). The
+key is never printed, not even in remote error details. The endpoint and group are
+fixed and redirects are refused. Pull requests never post. Whoever wrote the change fixes
+it with a PR; marby isn't sent these alerts.
+
+- If `AGENTMSGR_CI_KEY` is empty, the job prints a warning and posts nothing.
+- If the post fails (key refused, agent not in the group, or no confirmed
+  message receipt), the alert job fails without printing untrusted server details.
+  A less-than-clear receipt is not retried. A distinct alert explicitly refused
+  because of a recent reply is retried once using the supported send-anyway flag.
+  Ensure the CI agent has joined Paperpilot before testing. Use a dedicated key
+  restricted to this CI agent; for stronger branch isolation, place that key in
+  a GitHub environment restricted to main and bind only the two notification jobs.
+- To check the path by hand: run "Test and deploy" from the Actions tab on `main` with
+  `alert_test` ticked. That posts one labelled test message and skips the
+  tests, scans and deploy.
+- The script is `scripts/notify_group.py`; its tests are
+  `tests/test_notify_group.py`.
+
 ## Later
 
 - To update a pinned action, replace both the SHA and the version comment, and

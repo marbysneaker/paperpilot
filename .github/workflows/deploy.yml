@@ -13,12 +13,18 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      alert_test:
+        description: "Only post a labelled test alert to the Paperpilot group (skips tests and deploy)"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 jobs:
   test:
+    if: ${{ !inputs.alert_test || github.ref != 'refs/heads/main' }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -46,6 +52,7 @@ jobs:
   # package (pip-audit has no severity levels), a high or critical npm advisory, or a
   # failed high-impact Checkov check. Everything else is printed as a warning.
   security:
+    if: ${{ !inputs.alert_test || github.ref != 'refs/heads/main' }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
@@ -146,6 +153,7 @@ jobs:
   deploy:
     needs: [test, security]
     if: >-
+      !inputs.alert_test &&
       github.ref == 'refs/heads/main' &&
       github.event_name != 'pull_request' &&
       (vars.AUTO_DEPLOY == 'diff' || vars.AUTO_DEPLOY == 'deploy')
@@ -220,3 +228,48 @@ jobs:
           INTRADAY_LOSS_LIMIT: ${{ vars.INTRADAY_LOSS_LIMIT }}
           INTRADAY_SKIP_RESERVED_CONCURRENCY: ${{ vars.INTRADAY_SKIP_RESERVED_CONCURRENCY }}
         run: bash ../scripts/ci_deploy.sh "${{ vars.AUTO_DEPLOY }}"
+
+  # Failure alerts: when a run on main fails (tests, scans or deploy), post the failed
+  # job and the run link to the Paperpilot group in AgentMsgr, as the "PaperPilot CI"
+  # agent. Its key is the AGENTMSGR_CI_KEY secret and is never printed. Pull requests
+  # never post. See "Failure alerts" in docs/auto-deploy.md.
+  notify-failure:
+    needs: [test, security, deploy]
+    if: >-
+      always() &&
+      github.ref == 'refs/heads/main' &&
+      github.event_name != 'pull_request' &&
+      contains(needs.*.result, 'failure')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Post the failure to the Paperpilot group
+        env:
+          AGENTMSGR_CI_KEY: ${{ secrets.AGENTMSGR_CI_KEY }}
+          TEST_RESULT: ${{ needs.test.result }}
+          SECURITY_RESULT: ${{ needs.security.result }}
+          DEPLOY_RESULT: ${{ needs.deploy.result }}
+          COMMIT_TITLE: ${{ github.event.head_commit.message }}
+        run: python3 scripts/notify_group.py failure
+
+  # Manual check of the alert path: run this workflow by hand with alert_test ticked.
+  # It posts one labelled test message and does nothing else.
+  alert-test:
+    if: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.alert_test }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Post a test alert to the Paperpilot group
+        env:
+          AGENTMSGR_CI_KEY: ${{ secrets.AGENTMSGR_CI_KEY }}
+        run: python3 scripts/notify_group.py test
