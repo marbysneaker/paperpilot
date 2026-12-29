@@ -76,6 +76,7 @@ class Trade:
     fees: float
     slippage_cost: float
     pick_type: str = PICK_STRICT  # "strict", or "fallback" for the looser pick on days strict found nothing
+    fill_gap: bool = False  # early exit only: the sell filled on a bar more than one minute after the signal bar
 
 
 def next_session(d: date, extra_closures=()) -> date:
@@ -116,13 +117,15 @@ def simulate_trade(sig: Signal, bars: list[MinuteBar], rule: RuleConfig, cash: f
     target = entry + rule.target_r * risk if rule.target_r > 0 else None
     exit_at = rule.exit_time(sig.day)
     exit_px, exit_ts, reason = None, None, None
-    back_inside = False  # early exit: the previous completed bar closed back inside the range
+    back_inside = None  # early exit: the completed bar that closed back inside the range
+    fill_gap = False
     for b in bars[sig.fill_index:]:
         if b.ts >= exit_at:
             exit_px, exit_ts, reason = b.open - costs.slippage, b.ts, "time"
             break
-        if back_inside:  # the sell goes in after that bar completed, so it fills at this open
+        if back_inside is not None:  # the sell goes in after that bar completed, so it fills at this open
             exit_px, exit_ts, reason = b.open - costs.slippage, b.ts, "early"
+            fill_gap = b.ts - back_inside.ts > timedelta(minutes=1)
             break
         if b.low <= stop:  # stop first if both are inside the bar (conservative)
             exit_px, exit_ts, reason = min(b.open, stop) - costs.slippage, b.ts, "stop"
@@ -131,7 +134,7 @@ def simulate_trade(sig: Signal, bars: list[MinuteBar], rule: RuleConfig, cash: f
             exit_px, exit_ts, reason = max(b.open, target), b.ts, "target"
             break
         if early_exit and b.close <= sig.or_high:
-            back_inside = True
+            back_inside = b
     if exit_px is None:  # data ended before the time exit
         last = bars[-1]
         exit_px, exit_ts, reason = last.close - costs.slippage, last.ts, "last_bar"
@@ -140,7 +143,7 @@ def simulate_trade(sig: Signal, bars: list[MinuteBar], rule: RuleConfig, cash: f
     slip = shares * costs.slippage * (2 if reason != "target" else 1)
     pnl = shares * (exit_px - entry) - fees
     return Trade(sig.symbol, sig.day, sig.signal_ts, fill_bar.ts, entry, exit_ts, exit_px, shares, stop,
-                 target, reason, pnl, fees, slip)
+                 target, reason, pnl, fees, slip, fill_gap=fill_gap)
 
 
 @dataclass
@@ -316,6 +319,11 @@ def compare_exits(today: Result, early: Result) -> dict:
         wins = [t.pnl for t in ts if t.pnl > 0]
         losses = [t.pnl for t in ts if t.pnl <= 0]
         return {"trades": len(ts), "pnl": sum(t.pnl for t in ts), "wins": len(wins),
+                # size-free: price move per share, and return on each entry's own cost
+                # (slippage inside the prices, fees left out), so the two exits compare
+                # even where settled cash sized a trade differently
+                "per_share": sum(t.exit_price - t.entry_price for t in ts),
+                "return_per_entry": sum(t.exit_price / t.entry_price - 1.0 for t in ts),
                 "avg_win": sum(wins) / len(wins) if wins else None,
                 "avg_loss": sum(losses) / len(losses) if losses else None,
                 "worst_trade": min((t.pnl for t in ts), default=0.0),
@@ -328,6 +336,12 @@ def compare_exits(today: Result, early: Result) -> dict:
         "today": side([a[d] for d in both]), "early": side([b[d] for d in both]),
         "changed_today_pnl": sum(a[d].pnl for d in changed),
         "changed_early_pnl": sum(b[d].pnl for d in changed),
+        "changed_today_per_share": sum(a[d].exit_price - a[d].entry_price for d in changed),
+        "changed_early_per_share": sum(b[d].exit_price - b[d].entry_price for d in changed),
+        # early exits whose fill bar wasn't the very next minute (a gap in the data): the
+        # fill is the next bar that exists, so check these before trusting the result
+        "early_fill_gaps": sum(1 for d in changed if b[d].fill_gap),
+        "same_size": sum(1 for d in both if abs(a[d].shares - b[d].shares) < 1e-9),
         "changed_today_reasons": {r: sum(a[d].reason == r for d in changed)
                                   for r in sorted({a[d].reason for d in changed})},
         "net_return_today": today.net_return, "net_return_early": early.net_return,

@@ -102,15 +102,19 @@ def _money(x: float | None) -> str:
 def render_comparison(scen: str, name: str, c: dict) -> list[str]:
     t, e = c["today"], c["early"]
     out = [f"{scen:<11} {name}: today's exit vs early exit on the same {c['matched']} entries "
-           f"({c['changed']} left early" + (f"; unpaired: {c['only_today']} today-only, {c['only_early']} early-only"
-                                            if c["only_today"] or c["only_early"] else "") + ")"]
+           f"({c['changed']} left early, {c['same_size']} same size" + (
+               f"; unpaired: {c['only_today']} today-only, {c['only_early']} early-only"
+               if c["only_today"] or c["only_early"] else "") + ")"]
     for label, v in (("today's exit", t), ("early exit", e)):
         out.append(f"{'':<11}   {label:<13} P&L {_money(v['pnl']):>9}, {v['wins']:>3} wins, avg win "
                    f"{_money(v['avg_win']):>7}, avg loss {_money(v['avg_loss']):>7}, worst {_money(v['worst_trade']):>7}, "
-                   f"fees+slip {_money(v['fees_and_slippage'])}, {v['minutes_held']:.0f} min held")
+                   f"fees+slip {_money(v['fees_and_slippage'])}, {v['minutes_held']:.0f} min held; size-free: "
+                   f"{_money(v['per_share'])}/share, {_pct(v['return_per_entry'])} summed per entry")
     reasons = ", ".join(f"{k} {n}" for k, n in c["changed_today_reasons"].items()) or "none"
     out.append(f"{'':<11}   on the {c['changed']} changed trades: today {_money(c['changed_today_pnl'])} "
-               f"(today's exits: {reasons}), early {_money(c['changed_early_pnl'])}")
+               f"({_money(c['changed_today_per_share'])}/share; today's exits: {reasons}), early "
+               f"{_money(c['changed_early_pnl'])} ({_money(c['changed_early_per_share'])}/share); "
+               f"{c['early_fill_gaps']} early fills after a data gap")
     return out
 
 
@@ -157,7 +161,7 @@ def to_json(reports: list[PeriodReport], meta: dict) -> str:
                          "entry": t.entry_ts.isoformat(), "entry_price": t.entry_price,
                          "exit": t.exit_ts.isoformat(), "exit_price": t.exit_price, "shares": t.shares,
                          "stop": t.stop, "target": t.target, "reason": t.reason, "pnl": t.pnl,
-                         "pick_type": t.pick_type}
+                         "pick_type": t.pick_type, "fill_gap": t.fill_gap}
                         for t in r.trades
                     ],
                 }

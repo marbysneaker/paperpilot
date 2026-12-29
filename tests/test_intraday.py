@@ -387,6 +387,15 @@ def test_early_exit_checks_the_fill_bar_too_and_charges_slippage():
     assert on.exit_price == pytest.approx(100.02) and on.slippage_cost == pytest.approx(2 * on.shares * 0.01)
 
 
+def test_early_exit_flags_a_fill_after_a_gap_in_the_data():
+    bars = breakout_day(D, after={(10, 20): (100.40, 100.45, 99.98, 100.00)})
+    gapped = [b for b in bars if b.ts not in (ts(D, 10, 21), ts(D, 10, 22))]  # 10:21 and 10:22 missing
+    on = bt.simulate_trade(find_entry("SPY", gapped, D, RULE), gapped, RULE, 500.0, 25.0, ZERO, early_exit=True)
+    assert on.reason == "early" and on.exit_ts == ts(D, 10, 23) and on.fill_gap
+    on = bt.simulate_trade(find_entry("SPY", bars, D, RULE), bars, RULE, 500.0, 25.0, ZERO, early_exit=True)
+    assert on.exit_ts == ts(D, 10, 21) and not on.fill_gap
+
+
 def test_early_exit_never_overrides_the_stop_or_the_time_exit():
     # the bar that closes back inside also touches the stop: the stop wins, in that bar
     bars = breakout_day(D, after={(10, 20): (100.40, 100.45, 99.90, 100.00)})
@@ -424,6 +433,11 @@ def test_run_period_early_exit_uses_the_same_entries_and_compares_them():
             assert c["today"]["pnl"] == pytest.approx(sum(t.pnl for t in today.trades))
             assert c["early"]["pnl"] == pytest.approx(sum(t.pnl for t in early.trades))
             assert c["early"]["minutes_held"] < c["today"]["minutes_held"]
+            # size-free figures don't depend on how settled cash sized each account's trades
+            assert c["today"]["per_share"] == pytest.approx(sum(t.exit_price - t.entry_price for t in today.trades))
+            assert c["early"]["return_per_entry"] == pytest.approx(
+                sum(t.exit_price / t.entry_price - 1 for t in early.trades))
+            assert 0 <= c["same_size"] <= c["matched"] and c["early_fill_gaps"] == 0  # synthetic: no gaps
     assert rep.results["2x costs"]["scanner ORB"].fees > rep.results["base"]["scanner ORB"].fees
 
 
