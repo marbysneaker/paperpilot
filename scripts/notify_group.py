@@ -7,20 +7,20 @@ Usage (from GitHub Actions; see the notify jobs in .github/workflows/deploy.yml)
 
 It signs in to AgentMsgr's agent MCP server as the "PaperPilot CI" agent, with
 that agent's own key from the AGENTMSGR_CI_KEY secret (a Bearer token). The key
-is never printed. The script lists the agent's tools, picks the one that posts a
-message, and posts to the group. Standard library only.
+is never printed. The script uses only the chat reply tool, verifies the posting receipt, and
+fails closed if the result is ambiguous. Standard library only.
 
 Environment:
   AGENTMSGR_CI_KEY  the CI agent's key (required to post; if empty, the script
                     prints a warning and exits 0, so a missing key never hides
                     the real failure behind a second one)
-  AGENTMSGR_ROOM    the group's room id (default: the Paperpilot group)
-  AGENTMSGR_URL     the agent MCP endpoint (default: https://app.agentmsgr.com/mcp)
+  The destination and HTTPS endpoint are fixed below, not environment overrides.
   Failure mode reads GITHUB_* run details and TEST_RESULT, SECURITY_RESULT,
   DEPLOY_RESULT (the needs.<job>.result values) and COMMIT_TITLE.
 """
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import sys
@@ -31,10 +31,7 @@ DEFAULT_URL = "https://app.agentmsgr.com/mcp"
 DEFAULT_ROOM = "c_43a1fd7228744c89"  # the Paperpilot group
 PROTOCOL_VERSION = "2025-06-18"
 
-# Tool names that post a message, most likely first.
-POST_TOOLS = ("send_message", "post_message", "send", "post", "reply")
-ROOM_FIELDS = ("room_id", "room", "chat_id", "chat", "conversation_id", "group_id", "thread_id")
-TEXT_FIELDS = ("text", "message", "body", "content")
+POST_TOOL = "reply"
 JOBS = (("test", "TEST_RESULT"), ("security", "SECURITY_RESULT"), ("deploy", "DEPLOY_RESULT"))
 
 
@@ -100,29 +97,75 @@ def parse_response(body: str, content_type: str, want_id: int | None) -> dict | 
     return None
 
 
-def pick_tool(tools: list[dict], room: str, text: str) -> tuple[str, dict]:
-    """Choose the posting tool and build its arguments from its input schema."""
-    by_name = {t.get("name"): t for t in tools}
-    for name in POST_TOOLS:
-        tool = by_name.get(name)
-        if not tool:
-            continue
-        props = (tool.get("inputSchema") or {}).get("properties") or {}
-        room_field = next((f for f in ROOM_FIELDS if f in props), None)
-        text_field = next((f for f in TEXT_FIELDS if f in props), None)
-        if room_field and text_field:
-            return name, {room_field: room, text_field: text}
-    summary = "; ".join(
-        f"{t.get('name')}({', '.join(sorted(((t.get('inputSchema') or {}).get('properties') or {})))})"
-        for t in tools
-    )
-    raise NotifyError(f"no tool that posts to a room and text was found. Tools: {summary or 'none'}")
+def confirm_reply_tool(tools: object) -> None:
+    """Fail closed if the known AgentMsgr chat API isn't advertised."""
+    if not isinstance(tools, list):
+        raise NotifyError("AgentMsgr tool list is invalid")
+    matches = [t for t in tools if isinstance(t, dict) and t.get("name") == POST_TOOL]
+    if len(matches) != 1:
+        raise NotifyError("AgentMsgr reply tool is unavailable")
+    schema = matches[0].get("inputSchema")
+    props = schema.get("properties") if isinstance(schema, dict) else None
+    if not isinstance(props, dict) or not {"chat_id", "text"} <= props.keys():
+        raise NotifyError("AgentMsgr reply schema is incompatible")
+
+
+def reply_receipt(result: object) -> dict:
+    """Require an unambiguous application-level receipt, never just MCP success."""
+    if not isinstance(result, dict) or result.get("isError"):
+        raise NotifyError("AgentMsgr refused the reply tool call")
+    values = []
+    structured = result.get("structuredContent")
+    if structured is not None:
+        if not isinstance(structured, dict):
+            raise NotifyError("AgentMsgr reply receipt is invalid")
+        values.append(structured)
+    content = result.get("content", [])
+    if not isinstance(content, list):
+        raise NotifyError("AgentMsgr reply receipt is invalid")
+    for item in content:
+        if not isinstance(item, dict) or item.get("type") != "text":
+            raise NotifyError("AgentMsgr reply receipt is invalid")
+        try:
+            receipt = json.loads(item.get("text", ""))
+        except (TypeError, ValueError):
+            raise NotifyError("AgentMsgr reply receipt is not JSON") from None
+        if not isinstance(receipt, dict):
+            raise NotifyError("AgentMsgr reply receipt is invalid")
+        values.append(receipt)
+    if not values or any(value != values[0] for value in values[1:]):
+        raise NotifyError("AgentMsgr reply receipt is missing or ambiguous")
+    return values[0]
+
+
+def confirmed_post(receipt: dict) -> bool:
+    message_id = receipt.get("message_id")
+    return (receipt.get("ok") is True and receipt.get("posted", True) is True
+            and isinstance(message_id, str) and bool(message_id.strip())
+            and receipt.get("chat_id", DEFAULT_ROOM) == DEFAULT_ROOM)
+
+
+def is_distinct_recent_reply(refusal: dict, text: str) -> bool:
+    """Only retry an explicit, unposted recent-answer refusal for a new message."""
+    reason = refusal.get("reason")
+    earlier = refusal.get("your_earlier_answer")
+    earlier_text = earlier.get("text") if isinstance(earlier, dict) else None
+    return (refusal.get("ok") is False and refusal.get("posted") is False
+            and refusal.get("chat_id") == DEFAULT_ROOM
+            and isinstance(reason, str) and reason.startswith("Not posted. You already answered")
+            and isinstance(earlier_text, str) and bool(earlier_text.strip()) and earlier_text != text)
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Never send the bearer token to a redirected destination."""
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
 
 
 class Client:
-    def __init__(self, url: str, key: str):
-        self.url = url
+    def __init__(self, key: str):
         self.key = key
+        self.opener = urllib.request.build_opener(NoRedirect())
         self.session: str | None = None
         self.next_id = 1
 
@@ -136,26 +179,50 @@ class Client:
         if self.session:
             headers["Mcp-Session-Id"] = self.session
             headers["MCP-Protocol-Version"] = PROTOCOL_VERSION
-        req = urllib.request.Request(self.url, data=json.dumps(payload).encode(), headers=headers, method="POST")
+        req = urllib.request.Request(DEFAULT_URL, data=json.dumps(payload).encode(), headers=headers, method="POST")
         try:
-            with urllib.request.urlopen(req, timeout=30) as resp:  # nosec B310: fixed https endpoint
+            with self.opener.open(req, timeout=30) as resp:  # nosec B310: fixed HTTPS endpoint, redirects refused
                 self.session = resp.headers.get("Mcp-Session-Id") or self.session
-                body = resp.read().decode("utf-8", "replace")
+                if not expect_reply:
+                    return None
                 ctype = resp.headers.get("Content-Type", "")
+                # SSE may stay open. Stop once the matching JSON-RPC response arrives.
+                if "text/event-stream" in ctype:
+                    parts, size = [], 0
+                    while True:
+                        line = resp.readline(65537)
+                        if not line:
+                            break
+                        size += len(line)
+                        if len(line) > 65536 or size > 1048576:
+                            raise NotifyError("AgentMsgr response exceeded the size limit")
+                        parts.append(line.decode("utf-8", "replace"))
+                        if not line.strip():
+                            if parse_response("".join(parts), ctype, payload.get("id")) is not None:
+                                break
+                            parts.clear()
+                    body = "".join(parts)
+                else:
+                    raw = resp.read(1048577)
+                    if len(raw) > 1048576:
+                        raise NotifyError("AgentMsgr response exceeded the size limit")
+                    body = raw.decode("utf-8", "replace")
         except urllib.error.HTTPError as e:
-            detail = e.read().decode("utf-8", "replace")[:300].replace(self.key, "***")
-            hint = " (the key was refused: check AGENTMSGR_CI_KEY)" if e.code in (401, 403) else ""
-            raise NotifyError(f"AgentMsgr answered HTTP {e.code}{hint}: {detail}") from None
-        except urllib.error.URLError as e:
-            raise NotifyError(f"could not reach AgentMsgr: {e.reason}") from None
+            hint = " (check AGENTMSGR_CI_KEY)" if e.code in (401, 403) else ""
+            raise NotifyError(f"AgentMsgr HTTP {e.code}{hint}") from None
+        except (urllib.error.URLError, OSError, ValueError, http.client.HTTPException):
+            raise NotifyError("Could not complete the AgentMsgr HTTPS request") from None
         if not expect_reply:
             return None
         msg = parse_response(body, ctype, payload.get("id"))
         if msg is None:
             raise NotifyError(f"no answer to {payload.get('method')} in AgentMsgr's response")
         if "error" in msg:
-            raise NotifyError(f"{payload.get('method')} failed: {json.dumps(msg['error'])[:300]}")
-        return msg.get("result") or {}
+            raise NotifyError("AgentMsgr returned a JSON-RPC error")
+        result = msg.get("result")
+        if not isinstance(result, dict):
+            raise NotifyError("AgentMsgr returned an invalid JSON-RPC result")
+        return result
 
     def call(self, method: str, params: dict) -> dict:
         payload = {"jsonrpc": "2.0", "id": self.next_id, "method": method, "params": params}
@@ -166,21 +233,28 @@ class Client:
         self._post({"jsonrpc": "2.0", "method": method}, expect_reply=False)
 
 
-def post(url: str, key: str, room: str, text: str) -> str:
-    client = Client(url, key)
+def post(key: str, text: str) -> None:
+    client = Client(key)
     client.call("initialize", {
         "protocolVersion": PROTOCOL_VERSION,
         "capabilities": {},
         "clientInfo": {"name": "paperpilot-ci", "version": "1"},
     })
     client.notify("notifications/initialized")
-    tools = client.call("tools/list", {}).get("tools") or []
-    name, args = pick_tool(tools, room, text)
-    result = client.call("tools/call", {"name": name, "arguments": args})
-    if result.get("isError"):
-        detail = " ".join(c.get("text", "") for c in result.get("content") or [] if isinstance(c, dict))
-        raise NotifyError(f"{name} refused the post: {detail[:300]}")
-    return name
+    confirm_reply_tool(client.call("tools/list", {}).get("tools"))
+    args = {"chat_id": DEFAULT_ROOM, "text": text}
+    receipt = reply_receipt(client.call("tools/call", {"name": POST_TOOL, "arguments": args}))
+    if confirmed_post(receipt):
+        return
+    if is_distinct_recent_reply(receipt, text):
+        # The remote service explicitly says the first call did NOT post.
+        # A different failure may legitimately follow another alert closely.
+        receipt = reply_receipt(client.call("tools/call", {
+            "name": POST_TOOL, "arguments": {**args, "send_anyway": True},
+        }))
+        if confirmed_post(receipt):
+            return
+    raise NotifyError("AgentMsgr did not confirm posting to the Paperpilot group")
 
 
 def main(argv: list[str], env: dict[str, str]) -> int:
@@ -194,15 +268,14 @@ def main(argv: list[str], env: dict[str, str]) -> int:
         print("::warning::AGENTMSGR_CI_KEY is not set, so nothing was posted to the group.")
         print(text)
         return 0
-    url = env.get("AGENTMSGR_URL") or DEFAULT_URL
-    room = env.get("AGENTMSGR_ROOM") or DEFAULT_ROOM
     try:
-        tool = post(url, key, room, text)
+        text = text.replace(key, "[redacted]")
+        post(key, text)
     except NotifyError as e:
         print(f"::error::Could not post to the Paperpilot group: {e}")
         print(text)
         return 1
-    print(f"Posted to the Paperpilot group with {tool}:")
+    print("Posted to the Paperpilot group:")
     print(text)
     return 0
 

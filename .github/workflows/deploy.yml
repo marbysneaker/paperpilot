@@ -24,7 +24,7 @@ permissions:
 
 jobs:
   test:
-    if: ${{ !inputs.alert_test }}
+    if: ${{ !inputs.alert_test || github.ref != 'refs/heads/main' }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -52,7 +52,7 @@ jobs:
   # package (pip-audit has no severity levels), a high or critical npm advisory, or a
   # failed high-impact Checkov check. Everything else is printed as a warning.
   security:
-    if: ${{ !inputs.alert_test }}
+    if: ${{ !inputs.alert_test || github.ref != 'refs/heads/main' }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
@@ -153,6 +153,7 @@ jobs:
   deploy:
     needs: [test, security]
     if: >-
+      !inputs.alert_test &&
       github.ref == 'refs/heads/main' &&
       github.event_name != 'pull_request' &&
       (vars.AUTO_DEPLOY == 'diff' || vars.AUTO_DEPLOY == 'deploy')
@@ -259,7 +260,7 @@ jobs:
   # Manual check of the alert path: run this workflow by hand with alert_test ticked.
   # It posts one labelled test message and does nothing else.
   alert-test:
-    if: ${{ github.event_name == 'workflow_dispatch' && inputs.alert_test }}
+    if: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.alert_test }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
