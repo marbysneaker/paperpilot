@@ -75,6 +75,7 @@ python -m paperpilot.intraday --synthetic          # demo on generated, clearly 
 python -m paperpilot.intraday data/minute          # real bars: one <SYMBOL>.csv per symbol (see below)
 python -m paperpilot.intraday --loss-limit 10 --target-r 2 --json
 python -m paperpilot.intraday data/minute --fallback   # also test the looser fallback pick (strict vs fallback reported apart)
+python -m paperpilot.intraday data/minute --early-exit # backtest only: also sell once a bar closes back inside the range, same entries, compared side by side
 ```
 
 - **Rule:** the opening range is the first 15 minutes (09:30 to 09:45 New

@@ -355,3 +355,90 @@ def test_cli_fallback_adds_a_separate_account(capsys):
 def test_cli_missing_data_points_to_downloader(tmp_path, capsys):
     assert main([str(tmp_path)]) == 2
     assert "download_minute_bars.py" in capsys.readouterr().err
+
+
+# --------------------------------------------------------------------------- early exit (backtest only)
+
+def test_early_exit_sells_at_the_next_open_after_a_close_back_inside_the_range():
+    # OR high 100.05; 10:20 closes at 100.00, back inside -> sell at 10:21's open
+    bars = breakout_day(D, after={(10, 20): (100.40, 100.45, 99.98, 100.00),
+                                  (10, 21): (100.02, 100.10, 99.99, 100.05)})
+    sig = find_entry("SPY", bars, D, RULE)
+    off = bt.simulate_trade(sig, bars, RULE, 500.0, 25.0, ZERO)
+    on = bt.simulate_trade(sig, bars, RULE, 500.0, 25.0, ZERO, early_exit=True)
+    assert off.reason == "time" and off.exit_ts == ts(D, 15, 55)  # default: unchanged
+    assert on.reason == "early" and on.exit_ts == ts(D, 10, 21) and on.exit_price == 100.02
+    assert (on.entry_ts, on.entry_price, on.shares) == (off.entry_ts, off.entry_price, off.shares)
+
+
+def test_early_exit_closing_exactly_at_the_range_high_counts_as_back_inside():
+    bars = breakout_day(D, after={(10, 20): (100.40, 100.45, 100.00, 100.05)})
+    on = bt.simulate_trade(find_entry("SPY", bars, D, RULE), bars, RULE, 500.0, 25.0, ZERO, early_exit=True)
+    assert on.reason == "early" and on.exit_ts == ts(D, 10, 21)
+
+
+def test_early_exit_checks_the_fill_bar_too_and_charges_slippage():
+    # the fill bar (10:01) itself closes at 100.04, inside the range -> out at 10:02's open
+    bars = breakout_day(D, after={(10, 1): (100.60, 100.70, 100.00, 100.04),
+                                  (10, 2): (100.03, 100.06, 100.00, 100.03)})
+    costs = bt.Costs(bps=0.0, slippage=0.01, commission=0.0)
+    on = bt.simulate_trade(find_entry("SPY", bars, D, RULE), bars, RULE, 500.0, 25.0, costs, early_exit=True)
+    assert on.reason == "early" and on.exit_ts == ts(D, 10, 2)
+    assert on.exit_price == pytest.approx(100.02) and on.slippage_cost == pytest.approx(2 * on.shares * 0.01)
+
+
+def test_early_exit_never_overrides_the_stop_or_the_time_exit():
+    # the bar that closes back inside also touches the stop: the stop wins, in that bar
+    bars = breakout_day(D, after={(10, 20): (100.40, 100.45, 99.90, 100.00)})
+    on = bt.simulate_trade(find_entry("SPY", bars, D, RULE), bars, RULE, 500.0, 25.0, ZERO, early_exit=True)
+    assert on.reason == "stop" and on.exit_ts == ts(D, 10, 20) and on.exit_price == 99.95
+    # a close back inside at 15:54 leaves at 15:55 as the time exit, not as an early exit
+    late = breakout_day(D, after={(15, 54): (100.40, 100.45, 99.98, 100.00)})
+    on = bt.simulate_trade(find_entry("SPY", late, D, RULE), late, RULE, 500.0, 25.0, ZERO, early_exit=True)
+    assert on.reason == "time" and on.exit_ts == ts(D, 15, 55)
+    # holding above the range all day: identical to today's exit
+    t = bt.simulate_trade(find_entry("SPY", breakout_day(D), D, RULE), breakout_day(D), RULE, 500.0, 25.0, ZERO,
+                          early_exit=True)
+    assert t.reason == "time"
+
+
+def test_run_period_early_exit_uses_the_same_entries_and_compares_them():
+    uni = synthetic_universe(date(2026, 8, 3), date(2026, 12, 18))
+    ins, _ = bt.split_periods(bt.trading_dates(uni), 20)
+    kw = dict(rule=RULE, scan=ScanConfig(), capital=500, costs=bt.Costs(), stress_factor=2, loss_limit=25)
+    plain = bt.run_period(uni, ins, **kw)
+    rep = bt.run_period(uni, ins, fallback=True, early_exit=True, **kw)
+    assert plain.exit_comparison == {} and "scanner ORB early exit" not in plain.results["base"]
+    for scen in ("base", "2x costs"):
+        accts = rep.results[scen]
+        assert set(rep.exit_comparison[scen]) == {"scanner ORB", "scanner+fallback"}
+        # the accounts without the early exit are exactly as before
+        assert accts["scanner ORB"].final_value == plain.results[scen]["scanner ORB"].final_value
+        for name in ("scanner ORB", "scanner+fallback"):
+            today, early = accts[name], accts[name + bt.EARLY_SUFFIX]
+            assert [(t.day, t.symbol, t.entry_ts, t.pick_type) for t in today.trades] == \
+                   [(t.day, t.symbol, t.entry_ts, t.pick_type) for t in early.trades]
+            c = rep.exit_comparison[scen][name]
+            assert c["matched"] == len(today.trades) and c["only_today"] == c["only_early"] == 0
+            assert c["changed"] == sum(t.reason == "early" for t in early.trades) > 0
+            assert c["today"]["pnl"] == pytest.approx(sum(t.pnl for t in today.trades))
+            assert c["early"]["pnl"] == pytest.approx(sum(t.pnl for t in early.trades))
+            assert c["early"]["minutes_held"] < c["today"]["minutes_held"]
+    assert rep.results["2x costs"]["scanner ORB"].fees > rep.results["base"]["scanner ORB"].fees
+
+
+def test_cli_early_exit_adds_twins_and_a_comparison(capsys):
+    assert main(["--synthetic"]) == 0
+    assert "early exit" not in capsys.readouterr().out
+    assert main(["--synthetic", "--early-exit"]) == 0
+    out = capsys.readouterr().out
+    assert "scanner ORB early exit" in out and "today's exit vs early exit on the same" in out
+    assert main(["--synthetic", "--early-exit", "--fallback", "--json"]) == 0
+    data = json.loads(capsys.readouterr().out)
+    assert data["meta"]["early_exit"] is True
+    per = data["periods"][1]
+    assert set(per["exit_comparison"]["2x costs"]) == {"scanner ORB", "scanner+fallback"}
+    reasons = {t["reason"] for t in per["scenarios"]["base"]["scanner ORB early exit"]["trade_list"]}
+    assert "early" in reasons
+    assert main(["--synthetic", "--json"]) == 0
+    assert "exit_comparison" not in json.loads(capsys.readouterr().out)["periods"][0]

@@ -16,6 +16,14 @@ Account model (same for every account):
   and time exits fill lower; a profit-target limit exit fills at the limit).
 - Flat at every close: the day's equity is all cash.
 
+Early exit (backtest only, off unless asked for): once a
+completed bar after the entry *closes* back at or below the opening-range high,
+sell at the next bar's open, less slippage (reason ``early``). The stop, target
+and time exit are checked first on every bar, as before. Entries, the scanner
+and sizing are unchanged, so ``run_period(..., early_exit=True)`` adds
+"... early exit" accounts on the very same entries and a side-by-side
+comparison of the two exits. The live worker does not use this rule.
+
 Buy-and-hold SPY: buys with all capital at the first session's 09:30 open,
 marked at each session's last regular-hours close, and is charged a sale at
 the last close. Price only: minute bars carry no dividends, so buy-and-hold
@@ -63,7 +71,7 @@ class Trade:
     shares: float
     stop: float
     target: float | None
-    reason: str  # stop | target | time | last_bar
+    reason: str  # stop | target | time | last_bar | early
     pnl: float  # after fees; slippage is inside the prices
     fees: float
     slippage_cost: float
@@ -95,7 +103,9 @@ def size_position(entry: float, stop: float, cash: float, loss_limit: float, cos
 
 
 def simulate_trade(sig: Signal, bars: list[MinuteBar], rule: RuleConfig, cash: float, loss_limit: float,
-                   costs: Costs, whole_shares: bool = False) -> Trade | None:
+                   costs: Costs, whole_shares: bool = False, early_exit: bool = False) -> Trade | None:
+    """One trade from ``sig``. ``early_exit``: also sell at the next bar's open once a completed
+    bar closes back at or below the opening-range high (backtest only; see the module notes)."""
     fill_bar = bars[sig.fill_index]
     entry = fill_bar.open + costs.slippage
     stop = sig.or_low
@@ -106,9 +116,13 @@ def simulate_trade(sig: Signal, bars: list[MinuteBar], rule: RuleConfig, cash: f
     target = entry + rule.target_r * risk if rule.target_r > 0 else None
     exit_at = rule.exit_time(sig.day)
     exit_px, exit_ts, reason = None, None, None
+    back_inside = False  # early exit: the previous completed bar closed back inside the range
     for b in bars[sig.fill_index:]:
         if b.ts >= exit_at:
             exit_px, exit_ts, reason = b.open - costs.slippage, b.ts, "time"
+            break
+        if back_inside:  # the sell goes in after that bar completed, so it fills at this open
+            exit_px, exit_ts, reason = b.open - costs.slippage, b.ts, "early"
             break
         if b.low <= stop:  # stop first if both are inside the bar (conservative)
             exit_px, exit_ts, reason = min(b.open, stop) - costs.slippage, b.ts, "stop"
@@ -116,6 +130,8 @@ def simulate_trade(sig: Signal, bars: list[MinuteBar], rule: RuleConfig, cash: f
         if target is not None and b.high >= target:
             exit_px, exit_ts, reason = max(b.open, target), b.ts, "target"
             break
+        if early_exit and b.close <= sig.or_high:
+            back_inside = True
     if exit_px is None:  # data ended before the time exit
         last = bars[-1]
         exit_px, exit_ts, reason = last.close - costs.slippage, last.ts, "last_bar"
@@ -182,9 +198,11 @@ class Result:
 
 def run_orb(universe: dict[str, SymbolData], dates: list[date], *, name: str, rule: RuleConfig,
             scan: ScanConfig, capital: float, costs: Costs, loss_limit: float, symbol: str | None = None,
-            whole_shares: bool = False, extra_closures=(), fallback: bool = False) -> Result:
+            whole_shares: bool = False, extra_closures=(), fallback: bool = False,
+            early_exit: bool = False) -> Result:
     """Simulate one account over ``dates``. ``symbol`` fixes the traded symbol; None uses the scanner.
-    ``fallback``: on days the strict scan picks nothing, take the looser fallback pick (tagged)."""
+    ``fallback``: on days the strict scan picks nothing, take the looser fallback pick (tagged).
+    ``early_exit``: the backtest-only early exit (see the module notes); entries are unchanged."""
     settled = capital
     pending: list[tuple[date, float]] = []
     equity: list[tuple[date, float]] = []
@@ -212,7 +230,7 @@ def run_orb(universe: dict[str, SymbolData], dates: list[date], *, name: str, ru
             bars = universe[chosen].days[d]
             sig = find_entry(chosen, bars, d, rule)
             if sig is not None:
-                t = simulate_trade(sig, bars, rule, settled, loss_limit, costs, whole_shares)
+                t = simulate_trade(sig, bars, rule, settled, loss_limit, costs, whole_shares, early_exit)
                 if t is not None:
                     t = replace(t, pick_type=kind)
                     trades.append(t)
@@ -279,26 +297,75 @@ def truncate(universe: dict[str, SymbolData], end: date) -> dict[str, SymbolData
             for s, v in universe.items()}
 
 
+EARLY_SUFFIX = " early exit"
+
+
+def compare_exits(today: Result, early: Result) -> dict:
+    """Today's exit vs the early exit on the same entries: trades matched by session (one a day).
+
+    ``changed`` counts matched trades whose early-exit version left early; the P&L figures are
+    after fees, with slippage inside the prices. A session with a trade in only one account
+    (possible only if settled cash sized one of them to nothing) is counted, never paired.
+    """
+    a = {t.day: t for t in today.trades}
+    b = {t.day: t for t in early.trades}
+    both = sorted(set(a) & set(b))
+    changed = [d for d in both if b[d].reason == "early"]
+
+    def side(ts: list[Trade]) -> dict:
+        wins = [t.pnl for t in ts if t.pnl > 0]
+        losses = [t.pnl for t in ts if t.pnl <= 0]
+        return {"trades": len(ts), "pnl": sum(t.pnl for t in ts), "wins": len(wins),
+                "avg_win": sum(wins) / len(wins) if wins else None,
+                "avg_loss": sum(losses) / len(losses) if losses else None,
+                "worst_trade": min((t.pnl for t in ts), default=0.0),
+                "fees_and_slippage": sum(t.fees + t.slippage_cost for t in ts),
+                "minutes_held": sum((t.exit_ts - t.entry_ts).total_seconds() / 60 for t in ts)}
+
+    return {
+        "matched": len(both), "only_today": len(set(a) - set(b)), "only_early": len(set(b) - set(a)),
+        "changed": len(changed),
+        "today": side([a[d] for d in both]), "early": side([b[d] for d in both]),
+        "changed_today_pnl": sum(a[d].pnl for d in changed),
+        "changed_early_pnl": sum(b[d].pnl for d in changed),
+        "changed_today_reasons": {r: sum(a[d].reason == r for d in changed)
+                                  for r in sorted({a[d].reason for d in changed})},
+        "net_return_today": today.net_return, "net_return_early": early.net_return,
+        "max_drawdown_today": today.max_drawdown, "max_drawdown_early": early.max_drawdown,
+    }
+
+
 @dataclass
 class PeriodReport:
     period: Period
     results: dict[str, dict[str, Result]]  # scenario -> account -> Result
+    # scenario -> account -> compare_exits(account, its early-exit twin); empty without early_exit
+    exit_comparison: dict[str, dict[str, dict]] = field(default_factory=dict)
 
 
 def run_period(universe: dict[str, SymbolData], period: Period, *, rule: RuleConfig, scan: ScanConfig,
                capital: float, costs: Costs, stress_factor: float, loss_limit: float,
-               whole_shares: bool = False, extra_closures=(), fallback: bool = False) -> PeriodReport:
-    """``fallback`` adds a "scanner+fallback" account next to the strict scanner."""
+               whole_shares: bool = False, extra_closures=(), fallback: bool = False,
+               early_exit: bool = False) -> PeriodReport:
+    """``fallback`` adds a "scanner+fallback" account next to the strict scanner. ``early_exit``
+    adds an "... early exit" twin of each scanner account, on the same entries, and compares them."""
     visible = truncate(universe, period.dates[-1])
     dates = list(period.dates)
-    results = {}
+    results, comparison = {}, {}
     for label, c in {"base": costs, f"{stress_factor:g}x costs": costs.scaled(stress_factor)}.items():
         kw = dict(rule=rule, scan=scan, capital=capital, costs=c, loss_limit=loss_limit,
                   whole_shares=whole_shares, extra_closures=extra_closures)
         accts = {"scanner ORB": run_orb(visible, dates, name="scanner ORB", **kw)}
         if fallback:
             accts["scanner+fallback"] = run_orb(visible, dates, name="scanner+fallback", fallback=True, **kw)
+        if early_exit:
+            comparison[label] = {}
+            for name in list(accts):
+                twin = name + EARLY_SUFFIX
+                accts[twin] = run_orb(visible, dates, name=twin, fallback=name == "scanner+fallback",
+                                      early_exit=True, **kw)
+                comparison[label][name] = compare_exits(accts[name], accts[twin])
         accts["SPY-only ORB"] = run_orb(visible, dates, name="SPY-only ORB", symbol=BENCHMARK, **kw)
         accts["SPY buy and hold"] = run_buy_and_hold(visible[BENCHMARK], dates, capital=capital, costs=c)
         results[label] = accts
-    return PeriodReport(period, results)
+    return PeriodReport(period, results, comparison)
