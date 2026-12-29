@@ -1182,6 +1182,16 @@ AGENT_ACTIONS = json.loads((Path(__file__).resolve().parent.parent / "infra" / "
                            .read_text(encoding="utf-8"))
 AGENT_ALLOWED = set(AGENT_ACTIONS["agent_allowed"])
 OPERATOR_ALLOWED = set(AGENT_ACTIONS["operator_allowed"])
+# The operator's pinned schedule definitions; the deploy variables fill in names, roles and targets.
+AGENT_PINNED = json.loads((Path(__file__).resolve().parent.parent / "infra" / "agent-operator-schedules.json")
+                          .read_text(encoding="utf-8"))
+# The only agent actions that may be allowed on "*": listing and metric reads that take no resource.
+AGENT_ANY_RESOURCE = {
+    "cloudformation:ListStacks", "lambda:ListFunctions", "scheduler:ListSchedules", "scheduler:ListScheduleGroups",
+    "cloudwatch:DescribeAlarms", "cloudwatch:DescribeAlarmHistory", "cloudwatch:GetMetricData",
+    "cloudwatch:GetMetricStatistics", "cloudwatch:ListMetrics", "logs:DescribeLogGroups", "logs:GetQueryResults",
+    "logs:StopQuery",
+}
 # Every kind of resource the agent access stack may hold. An access key, login profile,
 # group, bot resource or anything else is never on this list.
 AGENT_TYPES = {
@@ -1194,6 +1204,9 @@ AGENT_USER_NAME = "paperpilot-local-agent"
 AGENT_ROLE_NAME = "PaperPilotLocalAgent"
 FREEZE_POLICY_NAME = "PaperPilotLocalAgentFreeze"
 OPERATOR_FUNCTION_NAME = "paperpilot-agent-operator"
+INTRADAY_FUNCTION_NAME = "paperpilot-intraday-paper"
+AGENT_BUDGET_NAME = "PaperPilotMonthly"
+AGENT_DEFAULT_MONTHLY_LIMIT = 50
 INTRADAY_SCHEDULE_GROUP = "paperpilot-intraday-paper"
 INTRADAY_SCHEDULE_NAMES = (
     "scan", "monitor-open", "monitor-midday", "monitor-late", "early-exit", "regular-exit",
@@ -1231,7 +1244,12 @@ def agent_expected_from_env(env: dict) -> dict | None:
     if not all(env.get(k) for k in keys):
         return None
     daily = [n.strip() for n in env["AGENT_DAILY_SCHEDULES"].split(",") if n.strip()]
-    return {"daily_function": env["AGENT_DAILY_FUNCTION"], "daily_schedules": daily,
+    limit: object = env.get("AGENT_MONTHLY_LIMIT") or AGENT_DEFAULT_MONTHLY_LIMIT
+    try:
+        limit = float(limit)
+    except ValueError:
+        pass  # left as text, so it matches no budget amount and the deploy stops
+    return {"daily_function": env["AGENT_DAILY_FUNCTION"], "daily_schedules": daily, "monthly_limit": limit,
             "daily_role": env["AGENT_DAILY_SCHEDULER_ROLE"], "intraday_role": env["AGENT_INTRADAY_SCHEDULER_ROLE"],
             "tables": (env["DASHBOARD_DAILY_TABLE"], env["DASHBOARD_INTRADAY_TABLE"])}
 
@@ -1293,6 +1311,14 @@ def _agent_change_set_problems(stack: str, changes: list, template: object, acco
             found.append(f"{stack}: has a kind of resource the agent stack never has: {label}")
         elif action == "Modify" and rc.get("Replacement") in ("True", "Conditional"):
             found.append(f"{stack}: may replace a resource (the freeze or the fence could be lost): {label}")
+    actions = [(item.get("ResourceChange") or {}).get("Action") for item in changes if isinstance(item, dict)]
+    if changes and all(a == "Add" for a in actions) and isinstance(template, dict) \
+            and isinstance(template.get("Resources"), dict):
+        # A create must make every resource in the template: none may be left out of it.
+        added = {(item.get("ResourceChange") or {}).get("LogicalResourceId") for item in changes}
+        missing = sorted(set(template["Resources"]) - added)
+        if missing:
+            found.append(f"{stack}: creating the stack leaves out {', '.join(missing)}")
     found.extend(agent_template_problems(stack, template, account, expected))
     return found
 
@@ -1336,9 +1362,13 @@ def agent_template_problems(stack: str, template: object, account: str | None, e
     if expected is None:
         return [f"{stack}: the deploy didn't say which bot function, tables, schedules and roles the agent is for"]
     found: list[str] = []
+    if "Conditions" in template:
+        found.append(f"{stack}: the template has conditions, so a resource such as the freeze could be left out")
     of: dict[str, list[str]] = {}
     for logical, r in resources.items():
         rtype = r["Type"]
+        if "Condition" in r:
+            found.append(f"{stack}: {logical} is created only on a condition; every agent resource is unconditional")
         of.setdefault(rtype, []).append(logical)
         if rtype not in AGENT_TYPES:
             found.append(f"{stack}: has a kind of resource the agent stack never has: {rtype} {logical}")
@@ -1438,12 +1468,35 @@ def agent_template_problems(stack: str, template: object, account: str | None, e
 
     # The agent: its one write is invoking the operator, and the required denies stay.
     operator_arn = names[("GetAtt", fn, "Arn")]
+    pre = f"arn:aws:{{}}:{REGION}:{account}:"
+    fns = [f"{pre.format('lambda')}function:{n}" for n in
+           (expected["daily_function"], INTRADAY_FUNCTION_NAME, OPERATOR_FUNCTION_NAME)]
+    readable = {
+        "cloudformation": {f"{pre.format('cloudformation')}stack/PaperPilot*/*"},
+        "lambda": set(fns) | {f"{f}:*" for f in fns},
+        "scheduler": {f"{pre.format('scheduler')}{x}" for x in (
+            "schedule/default/*", f"schedule/{INTRADAY_SCHEDULE_GROUP}/*",
+            "schedule-group/default", f"schedule-group/{INTRADAY_SCHEDULE_GROUP}")},
+        "dynamodb": {f"{pre.format('dynamodb')}table/{t}{x}" for t in expected["tables"] for x in ("", "/index/*")},
+        "ssm": {f"arn:aws:ssm:{REGION}:{account}{x}" for x in KILL_SWITCH_SUFFIXES},
+        "logs": {f"{pre.format('logs')}log-group:PaperPilot*", f"{pre.format('logs')}log-group:PaperPilot*:*"},
+    }
     for s in allows(docs[agent_role], AGENT_ALLOWED, "the agent role"):
-        if "lambda:InvokeFunction" in _actions(s) and (
-                _actions(s) != ["lambda:InvokeFunction"] or spelled(s.get("Resource")) != [operator_arn]):
-            found.append(f"{stack}: the agent may invoke something other than the operator")
-        if s.get("Condition"):
-            found.append(f"{stack}: an agent allow statement has conditions, which it never needs")
+        acts, res = _actions(s), spelled(s.get("Resource"))
+        if "lambda:InvokeFunction" in acts:
+            if acts != ["lambda:InvokeFunction"] or res != [operator_arn]:
+                found.append(f"{stack}: the agent may invoke something other than the operator")
+        elif not res or any(r is None for r in res):
+            found.append(f"{stack}: an agent allow statement names resources that can't be spelled out")
+        else:
+            for a in acts:
+                ok = {"*"} if a in AGENT_ANY_RESOURCE else readable.get(a.split(":")[0], set())
+                wide = sorted(r for r in res if r not in ok)
+                if wide:
+                    found.append(f"{stack}: the agent role may use {a} on {', '.join(wide)}, "
+                                 f"beyond the bots' own resources")
+        if s.get("Condition") or set(s) - {"Sid", "Effect", "Action", "Resource"}:
+            found.append(f"{stack}: an agent allow statement has conditions or other keys, which it never needs")
     deny_all = [s for s in docs[agent_role] if s.get("Effect") == "Deny" and s.get("Resource") == "*"
                 and _actions(s) is not None and not s.get("Condition")]
     denied = {a for s in deny_all for a in _actions(s)}
@@ -1497,15 +1550,48 @@ def agent_template_problems(stack: str, template: object, account: str | None, e
         found.append(f"{stack}: the operator function isn't {OPERATOR_FUNCTION_NAME}")
     if fp.get("ReservedConcurrentExecutions") not in (None, 1):
         found.append(f"{stack}: the operator may run more than one request at a time")
+    if fp.get("Handler") != "handler.handler" or fp.get("Runtime") != "python3.13" \
+            or not isinstance(fp.get("Timeout"), int) or not 0 < fp["Timeout"] <= 60:
+        found.append(f"{stack}: the operator's handler, runtime or timeout isn't the reviewed one")
+    code = fp.get("Code") or {}
+    if set(code) != {"S3Bucket", "S3Key"} or code.get("S3Bucket") != {
+            "Fn::Sub": "cdk-hnb659fds-assets-${AWS::AccountId}-${AWS::Region}"} \
+            or not isinstance(code.get("S3Key"), str) or not code["S3Key"].endswith(".zip"):
+        found.append(f"{stack}: the operator's code doesn't come from this repository's CDK asset bucket")
+    logs = (fp.get("LoggingConfig") or {})
+    if set(logs) != {"LogGroup"} or _ref(logs.get("LogGroup")) not in of.get("AWS::Logs::LogGroup", []):
+        found.append(f"{stack}: the operator doesn't log to its own log group")
     env_vars = ((fp.get("Environment") or {}).get("Variables") or {})
-    if set(env_vars) - {"SCHEDULES", "MIN_INTERVAL_SECONDS", "SERIALIZED"}:
-        found.append(f"{stack}: the operator has unexpected settings")
+    if set(env_vars) != {"SCHEDULES", "MIN_INTERVAL_SECONDS", "SERIALIZED"}:
+        found.append(f"{stack}: the operator has unexpected or missing settings")
+    if env_vars.get("MIN_INTERVAL_SECONDS") != str(AGENT_PINNED["min_interval_seconds"]):
+        found.append(f"{stack}: the operator's wait between changes isn't "
+                     f"{AGENT_PINNED['min_interval_seconds']} seconds")
+    want_groups = json.loads(json.dumps(AGENT_PINNED["groups"]))
+    daily_group, intraday_group = want_groups
+    daily_group.update(role_arn=f"arn:aws:iam::{account}:role/{expected['daily_role']}",
+                       target_arn=f"{pre.format('lambda')}function:{expected['daily_function']}")
+    if len(expected["daily_schedules"]) == len(daily_group["schedules"]):
+        daily_group["schedules"] = [[n, m, e] for n, (_, m, e) in zip(expected["daily_schedules"], daily_group["schedules"])]
+    intraday_group.update(role_arn=f"arn:aws:iam::{account}:role/{expected['intraday_role']}",
+                          target_function_arn=f"{pre.format('lambda')}function:{INTRADAY_FUNCTION_NAME}")
+    pinned = _render(env_vars.get("SCHEDULES"), account, names)
+    try:
+        pinned_groups = json.loads(pinned) if isinstance(pinned, str) else None
+    except json.JSONDecodeError:
+        pinned_groups = None
+    if pinned_groups != want_groups:
+        found.append(f"{stack}: the operator's schedule definitions (times, targets, roles, retries) "
+                     f"aren't the reviewed ones in infra/agent-operator-schedules.json")
     serialized = env_vars.get("SERIALIZED")
     if serialized not in ("true", "false") or (serialized == "true") != (fp.get("ReservedConcurrentExecutions") == 1):
         found.append(f"{stack}: the operator says it runs one request at a time but isn't set up to")
-    for logical in of.get("AWS::Lambda::EventInvokeConfig", []):
+    invoke_configs = of.get("AWS::Lambda::EventInvokeConfig", [])
+    if len(invoke_configs) != 1:
+        found.append(f"{stack}: expected exactly one operator no-retry setting, found {len(invoke_configs)}")
+    for logical in invoke_configs:
         c = P(logical)
-        if _ref(c.get("FunctionName")) != fn or c.get("MaximumRetryAttempts") != 0:
+        if _ref(c.get("FunctionName")) != fn or c.get("MaximumRetryAttempts") != 0 or c.get("Qualifier") != "$LATEST":
             found.append(f"{stack}: an invoke setting isn't the operator's no-retry setting")
 
     # The budget budgets real money and the freeze stays armed.
@@ -1514,20 +1600,39 @@ def agent_template_problems(stack: str, template: object, account: str | None, e
     if b.get("BudgetType") != "COST" or b.get("TimeUnit") != "MONTHLY" or limit.get("Unit") != "USD" \
             or not isinstance(limit.get("Amount"), (int, float)) or not 0 < limit["Amount"] <= 1000:
         found.append(f"{stack}: the budget isn't a monthly cost budget in US dollars of at most $1,000")
+    elif limit["Amount"] != expected["monthly_limit"]:
+        want = expected["monthly_limit"]
+        want = f"{want:g}" if isinstance(want, float) else repr(want)
+        found.append(f"{stack}: the budget is ${limit['Amount']:g}, not the ${want} "
+                     f"the deploy asked for (AGENT_MONTHLY_LIMIT, $50 when unset)")
+    if set(b) != {"BudgetLimit", "BudgetName", "BudgetType", "TimeUnit"} or set(limit) != {"Amount", "Unit"} \
+            or b.get("BudgetName") != AGENT_BUDGET_NAME:
+        found.append(f"{stack}: the budget has filters or settings that could leave spending out of it")
+    notes = P(budget).get("NotificationsWithSubscribers") or []
+    if not any(isinstance(n, dict) and (n.get("Notification") or {}) == {
+            "ComparisonOperator": "GREATER_THAN", "NotificationType": "ACTUAL", "Threshold": 100,
+            "ThresholdType": "PERCENTAGE"} for n in notes) or not all(
+            isinstance(n, dict) and n.get("Subscribers") and all(
+                isinstance(x, dict) and x.get("SubscriptionType") == "EMAIL" and x.get("Address") for x in n["Subscribers"])
+            for n in notes):
+        found.append(f"{stack}: the budget no longer emails when spending passes the limit")
     a = P(action)
     d = ((a.get("Definition") or {}).get("IamActionDefinition") or {})
     th = a.get("ActionThreshold") or {}
     if (a.get("ActionType") != "APPLY_IAM_POLICY" or a.get("ApprovalModel") != "AUTOMATIC"
             or a.get("NotificationType") != "ACTUAL" or th.get("Type") != "PERCENTAGE"
-            or not isinstance(th.get("Value"), (int, float)) or not 0 < th["Value"] <= 100
+            or th.get("Value") != 100 or set(th) != {"Type", "Value"}
             or a.get("BudgetName") != b.get("BudgetName") or _ref(d.get("PolicyArn")) != freeze
             or [_ref(x) for x in _as_list(d.get("Roles") or [])] != [agent_role]
-            or [_ref(x) for x in _as_list(d.get("Users") or [])] != [user] or set(d) - {"PolicyArn", "Roles", "Users"}):
+            or [_ref(x) for x in _as_list(d.get("Users") or [])] != [user] or set(d) - {"PolicyArn", "Roles", "Users"}
+            or set(a.get("Definition") or {}) != {"IamActionDefinition"}
+            or not a.get("Subscribers") or not all(isinstance(x, dict) and x.get("Type") == "EMAIL" and x.get("Address")
+                                                    for x in a["Subscribers"])):
         found.append(f"{stack}: the budget action no longer freezes the agent role and user automatically")
     fpd = P(freeze)
-    if fpd.get("ManagedPolicyName") != FREEZE_POLICY_NAME or [(_actions(s), s.get("Effect"), s.get("Resource"))
-                                                              for s in _statements(fpd.get("PolicyDocument")) or []] \
-            != [(["*"], "Deny", "*")]:
+    if fpd.get("ManagedPolicyName") != FREEZE_POLICY_NAME or fpd.get("Path", "/") != "/" or [
+            (_actions(s), s.get("Effect"), s.get("Resource"), set(s) - {"Sid"})
+            for s in _statements(fpd.get("PolicyDocument")) or []] != [(["*"], "Deny", "*", {"Effect", "Action", "Resource"})]:
         found.append(f"{stack}: the freeze policy isn't a single deny-everything statement")
     for s in allows(docs[budget_role], {"iam:AttachRolePolicy", "iam:DetachRolePolicy", "iam:AttachUserPolicy",
                                         "iam:DetachUserPolicy"}, "the budget action's role"):

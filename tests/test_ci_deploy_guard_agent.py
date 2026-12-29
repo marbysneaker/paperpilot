@@ -174,7 +174,7 @@ def test_widening_the_operator_is_blocked():
     blocked(lambda t: of(t, "AWS::Lambda::Function")[0][1]["Properties"]["Environment"]["Variables"]
             .__setitem__("SERIALIZED", "false"), "isn't set up to")
     blocked(lambda t: of(t, "AWS::Lambda::Function")[0][1]["Properties"]["Environment"]["Variables"]
-            .__setitem__("EXTRA", "1"), "unexpected settings")
+            .__setitem__("EXTRA", "1"), "unexpected or missing settings")
     blocked(lambda t: of(t, "AWS::Lambda::Function")[0][1]["Properties"].__setitem__("FunctionName", "other"),
             "isn't paperpilot-agent-operator")
 
@@ -216,3 +216,107 @@ def test_diff_text_rules():
     assert g._agent_diff_problems(STACK, {"Resources": [
         "[+] AWS::SSM::Parameter PaperPilotAgentAccess/KillSwitch KillSwitch1"]})
     assert g._agent_diff_problems(STACK, {"Outputs": ["[+] Output SecretKey SecretKey: {\"Value\":\"x\"}"]})
+
+
+# The cases from Dot's review of PR 35: each loosens the fence or the freeze while the rest stays valid.
+def fn_props(t):
+    return of(t, "AWS::Lambda::Function")[0][1]["Properties"]
+
+
+def budget_props(t):
+    return of(t, "AWS::Budgets::Budget")[0][1]["Properties"]
+
+
+@pytest.mark.parametrize("sid", ["ReadBotTables", "ReadKillSwitches", "ReadBots", "ReadStacks", "ReadSchedules", "ReadLogs"])
+def test_agent_reads_on_any_resource_are_blocked(sid):
+    blocked(lambda t: by_sid(agent_role(t), sid).__setitem__("Resource", "*"), "beyond the bots' own resources")
+
+
+def test_agent_reads_on_another_table_or_parameter_are_blocked():
+    other = "arn:aws:dynamodb:us-west-2:123456789012:table/SomeoneElsesTable"
+    blocked(lambda t: by_sid(agent_role(t), "ReadBotTables").__setitem__("Resource", [other]),
+            "beyond the bots' own resources")
+    blocked(lambda t: by_sid(agent_role(t), "ListOnly")["Action"].append("dynamodb:Scan"),
+            "dynamodb:Scan on *")
+
+
+def test_a_conditional_freeze_is_blocked():
+    def condition_on_deny(t):
+        of(t, "AWS::IAM::ManagedPolicy")[0][1]["Properties"]["PolicyDocument"]["Statement"][0]["Condition"] = {
+            "Bool": {"aws:ViaAWSService": "true"}}
+    blocked(condition_on_deny, "isn't a single deny-everything statement")
+
+
+def test_a_freeze_left_out_by_a_condition_is_blocked():
+    def skip_action(t):
+        t["Conditions"] = {"Never": {"Fn::Equals": ["a", "b"]}}
+        of(t, "AWS::Budgets::BudgetsAction")[0][1]["Condition"] = "Never"
+    tpl = copy.deepcopy(TEMPLATE)
+    skip_action(tpl)
+    cs = change_set(tpl)
+    cs["Changes"] = [c for c in cs["Changes"] if c["ResourceChange"]["ResourceType"] != "AWS::Budgets::BudgetsAction"]
+    found = g.change_set_problems(STACK, cs, tpl, ACCOUNT, agent_expected=EXPECTED)
+    assert any("template has conditions" in f for f in found), found
+    assert any("created only on a condition" in f for f in found), found
+    assert any("leaves out FreezeAgentAction" in f for f in found), found
+
+
+def test_a_create_that_leaves_out_a_resource_is_blocked():
+    cs = change_set(TEMPLATE)
+    cs["Changes"] = [c for c in cs["Changes"] if c["ResourceChange"]["ResourceType"] != "AWS::Budgets::Budget"]
+    found = g.change_set_problems(STACK, cs, TEMPLATE, ACCOUNT, agent_expected=EXPECTED)
+    assert any("creating the stack leaves out MonthlyBudget" in f for f in found), found
+
+
+def test_the_budget_must_be_the_one_asked_for():
+    blocked(lambda t: budget_props(t)["Budget"]["BudgetLimit"].__setitem__("Amount", 1000), "not the $50 ")
+    raised = copy.deepcopy(TEMPLATE)
+    budget_props(raised)["Budget"]["BudgetLimit"]["Amount"] = 75
+    assert check(raised, expected=g.agent_expected_from_env({**ENV, "AGENT_MONTHLY_LIMIT": "75"})) == []
+    assert any("not the $50 " in f for f in check(raised))
+
+
+def test_a_budget_that_leaves_spending_out_is_blocked():
+    blocked(lambda t: budget_props(t)["Budget"].__setitem__(
+        "CostFilters", {"Service": ["Amazon Simple Storage Service"]}), "could leave spending out")
+    blocked(lambda t: budget_props(t)["Budget"].__setitem__("CostTypes", {"IncludeTax": False}), "could leave spending out")
+    blocked(lambda t: budget_props(t).__setitem__("NotificationsWithSubscribers", []), "no longer emails")
+
+
+def test_the_freeze_fires_at_the_limit():
+    blocked(lambda t: of(t, "AWS::Budgets::BudgetsAction")[0][1]["Properties"]["ActionThreshold"].__setitem__("Value", 99),
+            "no longer freezes")
+    blocked(lambda t: of(t, "AWS::Budgets::BudgetsAction")[0][1]["Properties"].__setitem__("Subscribers", []),
+            "no longer freezes")
+
+
+def test_the_operator_settings_are_pinned():
+    env = lambda t: fn_props(t)["Environment"]["Variables"]  # noqa: E731
+    blocked(lambda t: env(t).__setitem__("MIN_INTERVAL_SECONDS", "0"), "wait between changes isn't 600 seconds")
+    blocked(lambda t: env(t).pop("MIN_INTERVAL_SECONDS"), "wait between changes isn't 600 seconds")
+
+    def edit_schedules(t, old, new):
+        parts = env(t)["SCHEDULES"]["Fn::Join"][1]
+        hits = [i for i, p in enumerate(parts) if isinstance(p, str) and old in p]
+        assert hits, old
+        parts[hits[0]] = parts[hits[0]].replace(old, new, 1)
+    for old, new in [("cron(15 17 ? * MON-FRI *)", "cron(* * ? * * *)"), ('"MaximumRetryAttempts":0', '"MaximumRetryAttempts":9'),
+                     ('"Mode":"OFF"', '"Mode":"FLEXIBLE"'), ('"trade"', '"scan"'),
+                     ("paperpilot-intraday-paper-v1", "x"), ('"dead_letter":true', '"dead_letter":false')]:
+        tpl = copy.deepcopy(TEMPLATE)
+        edit_schedules(tpl, old, new)
+        assert any("aren't the reviewed ones" in f for f in check(tpl)), old
+    blocked(lambda t: fn_props(t).__setitem__("Handler", "evil.handler"), "handler, runtime or timeout")
+    blocked(lambda t: fn_props(t)["Code"].__setitem__("S3Bucket", "someone-elses-bucket"), "CDK asset bucket")
+    blocked(lambda t: fn_props(t)["Code"].__setitem__("ZipFile", "print(1)"), "CDK asset bucket")
+    blocked(lambda t: of(t, "AWS::Lambda::EventInvokeConfig")[0][1]["Properties"].__setitem__("Qualifier", "1"),
+            "no-retry setting")
+
+    def drop_invoke_config(t):
+        del t["Resources"][of(t, "AWS::Lambda::EventInvokeConfig")[0][0]]
+    blocked(drop_invoke_config, "exactly one operator no-retry setting")
+
+
+def test_pinned_schedules_need_the_daily_names_from_the_deploy():
+    other = g.agent_expected_from_env({**ENV, "AGENT_DAILY_SCHEDULES": "A,B,C"})
+    assert any("aren't the reviewed ones" in f for f in check(expected=other))

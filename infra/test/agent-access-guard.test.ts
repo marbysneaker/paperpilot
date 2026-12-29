@@ -155,3 +155,43 @@ test("without reserved concurrency (list only) the stack still passes", () => {
   const r = guard(template({ skipOperatorReservedConcurrency: true }));
   assert.equal(r.ok, true, r.out);
 });
+
+// The cases from Dot's review of PR 35, on the real synthesized template.
+const fnProps = (t: any) => byType(t, "AWS::Lambda::Function")[0][1].Properties;
+const bySid = (role: any, sid: string) => statements(role).find((s: any) => s.Sid === sid);
+
+test("agent reads on any resource are blocked", () => {
+  for (const sid of ["ReadBotTables", "ReadKillSwitches", "ReadBots", "ReadStacks", "ReadSchedules", "ReadLogs"]) {
+    blocked((t) => { bySid(agentRole(t), sid).Resource = "*"; }, /beyond the bots' own resources/);
+  }
+});
+
+test("a conditional or skipped freeze is blocked", () => {
+  blocked((t) => {
+    byType(t, "AWS::IAM::ManagedPolicy")[0][1].Properties.PolicyDocument.Statement[0].Condition =
+      { Bool: { "aws:ViaAWSService": "true" } };
+  }, /isn't a single deny-everything statement/);
+  blocked((t) => {
+    t.Conditions = { Never: { "Fn::Equals": ["a", "b"] } };
+    byType(t, "AWS::Budgets::BudgetsAction")[0][1].Condition = "Never";
+  }, /created only on a condition/);
+});
+
+test("the budget must be the one the deploy asked for, over all spending", () => {
+  blocked((t) => { byType(t, "AWS::Budgets::Budget")[0][1].Properties.Budget.BudgetLimit.Amount = 1000; }, /not the \$50/);
+  blocked((t) => {
+    byType(t, "AWS::Budgets::Budget")[0][1].Properties.Budget.CostFilters = { Service: ["Amazon Simple Storage Service"] };
+  }, /could leave spending out/);
+  const r = guard(template({ monthlyLimitUsd: 75 }), { ...ENV, AGENT_MONTHLY_LIMIT: "75" });
+  assert.equal(r.ok, true, r.out);
+});
+
+test("the operator's settings are pinned", () => {
+  blocked((t) => { fnProps(t).Environment.Variables.MIN_INTERVAL_SECONDS = "0"; }, /wait between changes isn't 600 seconds/);
+  blocked((t) => {
+    const parts = fnProps(t).Environment.Variables.SCHEDULES["Fn::Join"][1];
+    const i = parts.findIndex((p: any) => typeof p === "string" && p.includes("cron(15 17 ? * MON-FRI *)"));
+    parts[i] = parts[i].replace("cron(15 17 ? * MON-FRI *)", "cron(* * ? * * *)");
+  }, /aren't the reviewed ones/);
+  blocked((t) => { fnProps(t).Handler = "evil.handler"; }, /handler, runtime or timeout/);
+});

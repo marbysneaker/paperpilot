@@ -17,8 +17,12 @@ the bots or anything else in the account from spending.
 
 **Auto-deploy.** CI deploys this stack once the repository variables below are set; until
 then it skips it. Its change set must pass its own full template check in
-`scripts/ci_deploy_guard.py` (only adds and in-place changes, the fence and the freeze intact,
-the operator limited to the names in the variables), and it never makes an access key. The
+`scripts/ci_deploy_guard.py` (only adds and in-place changes, no conditional resources, every
+agent read limited to the bots' own resources, the freeze unconditional and the budget exactly
+`AGENT_MONTHLY_LIMIT` over all spending, the operator limited to the names in the variables
+with the schedule definitions and cooldown pinned in `infra/agent-operator-schedules.json`), and
+it never makes an access key. A change to a bot schedule's time or settings has to be made in
+that file too, or the guard stops the deploy. The
 freeze test and the agent's key stay marby's, by hand. First add
 `arn:aws:cloudformation:us-west-2:ACCOUNT_ID:stack/PaperPilotAgentAccess/*` to the
 `PaperPilotGitHubDeploy` role's stack-reading statement (as in `infra/iam/github-deploy-policy.json`),

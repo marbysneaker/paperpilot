@@ -590,7 +590,7 @@
        "Fn::Join": [
         "",
         [
-         "[{\\\"group\\\":\\\"default\\\",\\\"role_arn\\\":\\\"arn:",
+         "[{\"group\":\"default\",\"role_arn\":\"arn:",
          {
           "Ref": "AWS::Partition"
          },
@@ -598,7 +598,7 @@
          {
           "Ref": "AWS::AccountId"
          },
-         ":role/PaperPilot-SchedulerRole-TEST\\\",\\\"target_arn\\\":\\\"arn:",
+         ":role/PaperPilot-SchedulerRole-TEST\",\"target_arn\":\"arn:",
          {
           "Ref": "AWS::Partition"
          },
@@ -610,7 +610,7 @@
          {
           "Ref": "AWS::AccountId"
          },
-         ":function:PaperPilot-WeeklyPaperTrade-TEST\\\",\\\"timezone\\\":\\\"America/New_York\\\",\\\"event\\\":{},\\\"flexible\\\":{\\\"Mode\\\":\\\"OFF\\\"},\\\"retry\\\":{\\\"MaximumRetryAttempts\\\":2,\\\"MaximumEventAgeInSeconds\\\":3600},\\\"dead_letter\\\":false,\\\"schedules\\\":[[\\\"PaperPilot-AfterClose-TEST\\\",\\\"trade\\\",\\\"cron(15 17 ? * MON-FRI *)\\\"],[\\\"PaperPilot-PreOpenRetry-TEST\\\",\\\"trade\\\",\\\"cron(15 7 ? * * *)\\\"],[\\\"PaperPilot-PreOpenCheck-TEST\\\",\\\"check\\\",\\\"cron(0 8 ? * MON-FRI *)\\\"]]},{\\\"group\\\":\\\"paperpilot-intraday-paper\\\",\\\"role_arn\\\":\\\"arn:",
+         ":function:PaperPilot-WeeklyPaperTrade-TEST\",\"timezone\":\"America/New_York\",\"event\":{},\"flexible\":{\"Mode\":\"OFF\"},\"retry\":{\"MaximumRetryAttempts\":2,\"MaximumEventAgeInSeconds\":3600},\"dead_letter\":false,\"schedules\":[[\"PaperPilot-AfterClose-TEST\",\"trade\",\"cron(15 17 ? * MON-FRI *)\"],[\"PaperPilot-PreOpenRetry-TEST\",\"trade\",\"cron(15 7 ? * * *)\"],[\"PaperPilot-PreOpenCheck-TEST\",\"check\",\"cron(0 8 ? * MON-FRI *)\"]]},{\"group\":\"paperpilot-intraday-paper\",\"role_arn\":\"arn:",
          {
           "Ref": "AWS::Partition"
          },
@@ -618,7 +618,7 @@
          {
           "Ref": "AWS::AccountId"
          },
-         ":role/PaperPilotIntradaySchedules-SchedulerRole-TEST\\\",\\\"target_function_arn\\\":\\\"arn:",
+         ":role/PaperPilotIntradaySchedules-SchedulerRole-TEST\",\"target_function_arn\":\"arn:",
          {
           "Ref": "AWS::Partition"
          },
@@ -630,7 +630,7 @@
          {
           "Ref": "AWS::AccountId"
          },
-         ":function:paperpilot-intraday-paper\\\",\\\"timezone\\\":\\\"America/New_York\\\",\\\"event\\\":{\\\"workflow\\\":\\\"paperpilot-intraday-paper-v1\\\",\\\"scheduled_at\\\":\\\"<aws.scheduler.scheduled-time>\\\"},\\\"flexible\\\":{\\\"Mode\\\":\\\"OFF\\\"},\\\"retry\\\":{\\\"MaximumRetryAttempts\\\":0,\\\"MaximumEventAgeInSeconds\\\":60},\\\"dead_letter\\\":true,\\\"schedules\\\":[[\\\"paperpilot-intraday-scan\\\",\\\"scan\\\",\\\"cron(45 9 ? * MON-FRI *)\\\"],[\\\"paperpilot-intraday-monitor-open\\\",\\\"monitor\\\",\\\"cron(46-59 9 ? * MON-FRI *)\\\"],[\\\"paperpilot-intraday-monitor-midday\\\",\\\"monitor\\\",\\\"cron(* 10-14 ? * MON-FRI *)\\\"],[\\\"paperpilot-intraday-monitor-late\\\",\\\"monitor\\\",\\\"cron(0-54 15 ? * MON-FRI *)\\\"],[\\\"paperpilot-intraday-early-exit\\\",\\\"exit\\\",\\\"cron(55 12 ? * MON-FRI *)\\\"],[\\\"paperpilot-intraday-regular-exit\\\",\\\"exit\\\",\\\"cron(55 15 ? * MON-FRI *)\\\"],[\\\"paperpilot-intraday-early-flat-check\\\",\\\"flat_check\\\",\\\"cron(10 13 ? * MON-FRI *)\\\"],[\\\"paperpilot-intraday-regular-flat-check\\\",\\\"flat_check\\\",\\\"cron(10 16 ? * MON-FRI *)\\\"],[\\\"paperpilot-intraday-missed-scan-check\\\",\\\"missed_scan\\\",\\\"cron(0 10 ? * MON-FRI *)\\\"]]}]"
+         ":function:paperpilot-intraday-paper\",\"timezone\":\"America/New_York\",\"event\":{\"workflow\":\"paperpilot-intraday-paper-v1\",\"scheduled_at\":\"<aws.scheduler.scheduled-time>\"},\"flexible\":{\"Mode\":\"OFF\"},\"retry\":{\"MaximumRetryAttempts\":0,\"MaximumEventAgeInSeconds\":60},\"dead_letter\":true,\"schedules\":[[\"paperpilot-intraday-scan\",\"scan\",\"cron(45 9 ? * MON-FRI *)\"],[\"paperpilot-intraday-monitor-open\",\"monitor\",\"cron(46-59 9 ? * MON-FRI *)\"],[\"paperpilot-intraday-monitor-midday\",\"monitor\",\"cron(* 10-14 ? * MON-FRI *)\"],[\"paperpilot-intraday-monitor-late\",\"monitor\",\"cron(0-54 15 ? * MON-FRI *)\"],[\"paperpilot-intraday-early-exit\",\"exit\",\"cron(55 12 ? * MON-FRI *)\"],[\"paperpilot-intraday-regular-exit\",\"exit\",\"cron(55 15 ? * MON-FRI *)\"],[\"paperpilot-intraday-early-flat-check\",\"flat_check\",\"cron(10 13 ? * MON-FRI *)\"],[\"paperpilot-intraday-regular-flat-check\",\"flat_check\",\"cron(10 16 ? * MON-FRI *)\"],[\"paperpilot-intraday-missed-scan-check\",\"missed_scan\",\"cron(0 10 ? * MON-FRI *)\"]]}]"
         ]
        ]
       },
