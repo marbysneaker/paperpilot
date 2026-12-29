@@ -3,6 +3,9 @@
 Issue #17. One phone-friendly page for the owner that shows what the bots already
 store: the daily SPY bot's recent runs, each intraday session's scan, pick, fills and
 P&L before fees, both kill switches (read live) and every `PaperPilot*` alarm.
+Each intraday pick is tagged "strict pick" or "fallback pick" (the looser pick, on in paper
+since Dec 29, 2026, shown in the warning colour), from the `pick_type` the worker saves; a
+session that didn't record one shows no tag.
 
 **Deploying:** the auto-deploy pipeline creates and updates this stack once its
 `DASHBOARD_*` repository variables are set and `AUTO_DEPLOY=deploy` (see

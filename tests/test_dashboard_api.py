@@ -103,7 +103,7 @@ INTRADAY = {
                                     skipped={"AMD": "incomplete opening range"})],
     "INTRA#2026-12-23": [state_item("2026-12-23", phase="done", outcome="exited", symbol="NVDA",
                                     or_high=141.0, or_low=139.0, filled_qty=3.5, avg_entry=141.2,
-                                    exit_price=142.0, rel_volume=1.8, gap=0.004)],
+                                    exit_price=142.0, rel_volume=1.8, gap=0.004, pick_type="fallback")],
 }
 
 ALARMS = [
@@ -150,6 +150,21 @@ def test_intraday_sessions_with_pick_pnl_and_missing_day():
     assert rows["2026-12-24"]["skipped"] == {"AMD": "incomplete opening range"}
     assert rows["2026-12-23"]["pnl_before_fees"] == pytest.approx(2.8)
     assert rows["2026-12-22"] == {"session": "2026-12-22", "recorded": False}  # missing, not zero
+
+
+def test_intraday_sessions_carry_the_pick_type_and_never_guess_it():
+    rows = {r["session"]: r for r in api.dashboard(deps())["intraday"]["sessions"]}
+    assert rows["2026-12-23"]["pick_type"] == "fallback"
+    assert rows["2026-12-24"]["pick_type"] is None  # no pick that day
+    strict = ReadOnlyTable({"INTRA#2026-12-24": [state_item("2026-12-24", phase="watching", symbol="AMD",
+                                                            pick_type="strict")],
+                            "INTRA#2026-12-23": [state_item("2026-12-23", phase="done", symbol="SPY")],
+                            "INTRA#2026-12-22": [state_item("2026-12-22", phase="done", symbol="SPY",
+                                                            pick_type="something else")]})
+    rows = {r["session"]: r for r in api.dashboard(deps(intraday_table=strict))["intraday"]["sessions"]}
+    assert rows["2026-12-24"]["pick_type"] == "strict"
+    assert rows["2026-12-23"]["pick_type"] is None  # saved before the worker recorded it
+    assert rows["2026-12-22"]["pick_type"] is None  # unknown values are not passed through
 
 
 def test_kill_switches_and_alarms():
