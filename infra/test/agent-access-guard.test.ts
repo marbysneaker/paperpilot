@@ -7,7 +7,6 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import * as cdk from "aws-cdk-lib";
-import { Template } from "aws-cdk-lib/assertions";
 import { AgentAccessStack } from "../lib/agent-access-stack";
 
 const ACCOUNT = "123456789012";
@@ -24,9 +23,17 @@ const ENV = {
 const GUARD = [path.resolve(__dirname, "..", "..", "scripts", "ci_deploy_guard.py"),
   path.resolve(__dirname, "..", "..", "..", "scripts", "ci_deploy_guard.py")].find((f) => fs.existsSync(f))!;
 
+// The assets manifest that each synthesized template came with, as CI passes it to the guard.
+const ASSETS = new WeakMap<object, string>();
+
 function template(props: Record<string, unknown> = {}): any {
-  const app = new cdk.App({ context: { "aws:cdk:bundling-stacks": [] } });
-  return Template.fromStack(new AgentAccessStack(app, "PaperPilotAgentAccess", { ...PROPS, ...props } as any)).toJSON();
+  const outdir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-synth-"));
+  const app = new cdk.App({ outdir, context: { "aws:cdk:bundling-stacks": [] } });
+  new AgentAccessStack(app, "PaperPilotAgentAccess", { ...PROPS, ...props } as any);
+  app.synth();
+  const tpl = JSON.parse(fs.readFileSync(path.join(outdir, "PaperPilotAgentAccess.template.json"), "utf8"));
+  ASSETS.set(tpl, path.join(outdir, "PaperPilotAgentAccess.assets.json"));
+  return tpl;
 }
 
 /** Runs the guard's change-set check on a new-stack change set for this template. */
@@ -45,7 +52,8 @@ function guard(tpl: any, env: Record<string, string> = ENV): { ok: boolean; out:
   fs.writeFileSync(path.join(dir, "tpl.json"), JSON.stringify(tpl));
   try {
     const out = execFileSync("python3", [GUARD, "--change-set", "PaperPilotAgentAccess", path.join(dir, "cs.json"),
-      path.join(dir, "tpl.json"), "--account", ACCOUNT], { env: { ...process.env, ...env }, encoding: "utf8" });
+      path.join(dir, "tpl.json"), "--account", ACCOUNT, ...(ASSETS.has(tpl) ? ["--assets", ASSETS.get(tpl)!] : [])],
+      { env: { ...process.env, ...env }, encoding: "utf8" });
     return { ok: true, out };
   } catch (e: any) {
     return { ok: false, out: `${e.stdout ?? ""}${e.stderr ?? ""}` };
@@ -194,4 +202,31 @@ test("the operator's settings are pinned", () => {
     parts[i] = parts[i].replace("cron(15 17 ? * MON-FRI *)", "cron(* * ? * * *)");
   }, /aren't the reviewed ones/);
   blocked((t) => { fnProps(t).Handler = "evil.handler"; }, /handler, runtime or timeout/);
+});
+
+test("the budget action's role must be able to attach the freeze", () => {
+  const budgetRole = (t: any) => {
+    const [, action] = byType(t, "AWS::Budgets::BudgetsAction")[0];
+    return t.Resources[action.Properties.ExecutionRoleArn["Fn::GetAtt"][0]];
+  };
+  blocked((t) => { budgetRole(t).Properties.Policies = []; }, /isn't exactly allowed to attach/);
+  blocked((t) => { addStatement(budgetRole(t), { Effect: "Deny", Action: "iam:Attach*", Resource: "*" }); },
+    /isn't exactly allowed to attach/);
+  blocked((t) => {
+    budgetRole(t).Properties.AssumeRolePolicyDocument.Statement[0].Condition.StringEquals["aws:SourceArn"] = "none";
+  }, /trusted by something other than AWS Budgets/);
+});
+
+test("the operator's code must be the code in this commit", () => {
+  const tpl = template();
+  const manifest = JSON.parse(fs.readFileSync(ASSETS.get(tpl)!, "utf8"));
+  const staged = Object.values(manifest.files).map((f: any) => path.join(path.dirname(ASSETS.get(tpl)!), f.source.path));
+  assert.equal(staged.length, 1);
+  fs.writeFileSync(path.join(staged[0], "handler.py"), "def handler(event, context):\n    return 'other code'\n");
+  const r = guard(tpl);
+  assert.equal(r.ok, false, r.out);
+  assert.match(r.out, /differs from paperpilot\/agent_operator/);
+  const unknown = template();
+  ASSETS.delete(unknown);
+  assert.match(guard(unknown).out, /isn't an asset this run built/);
 });

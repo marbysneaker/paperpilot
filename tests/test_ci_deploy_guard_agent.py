@@ -26,7 +26,14 @@ ENV = {"AGENT_DAILY_FUNCTION": "PaperPilot-WeeklyPaperTrade-TEST",
        "AGENT_INTRADAY_SCHEDULER_ROLE": "PaperPilotIntradaySchedules-SchedulerRole-TEST",
        "DASHBOARD_DAILY_TABLE": "PaperPilot-AuditTable-TEST",
        "DASHBOARD_INTRADAY_TABLE": "PaperPilotIntradayWorker-StateTable-TEST"}
-EXPECTED = g.agent_expected_from_env(ENV)
+ASSETS = {"asset.zip": g.OPERATOR_SOURCE}  # the fixture's S3Key, staged from this commit's operator
+
+
+def expected_for(env):
+    return {**g.agent_expected_from_env(env), "operator_assets": ASSETS}
+
+
+EXPECTED = expected_for(ENV)
 
 
 def change_set(tpl, action="Add", replacement="False"):
@@ -272,7 +279,7 @@ def test_the_budget_must_be_the_one_asked_for():
     blocked(lambda t: budget_props(t)["Budget"]["BudgetLimit"].__setitem__("Amount", 1000), "not the $50 ")
     raised = copy.deepcopy(TEMPLATE)
     budget_props(raised)["Budget"]["BudgetLimit"]["Amount"] = 75
-    assert check(raised, expected=g.agent_expected_from_env({**ENV, "AGENT_MONTHLY_LIMIT": "75"})) == []
+    assert check(raised, expected=expected_for({**ENV, "AGENT_MONTHLY_LIMIT": "75"})) == []
     assert any("not the $50 " in f for f in check(raised))
 
 
@@ -318,5 +325,52 @@ def test_the_operator_settings_are_pinned():
 
 
 def test_pinned_schedules_need_the_daily_names_from_the_deploy():
-    other = g.agent_expected_from_env({**ENV, "AGENT_DAILY_SCHEDULES": "A,B,C"})
+    other = expected_for({**ENV, "AGENT_DAILY_SCHEDULES": "A,B,C"})
     assert any("aren't the reviewed ones" in f for f in check(expected=other))
+
+
+def test_the_budget_role_must_be_able_to_attach_the_freeze():
+    blocked(lambda t: budget_role(t)["Properties"].__setitem__("Policies", []), "isn't exactly allowed to attach")
+    blocked(lambda t: budget_role(t)["Properties"]["Policies"][0]["PolicyDocument"]["Statement"].pop(),
+            "isn't exactly allowed to attach")
+    blocked(lambda t: budget_role(t)["Properties"]["Policies"][0]["PolicyDocument"]["Statement"].append(
+        {"Effect": "Deny", "Action": "iam:Attach*", "Resource": "*"}), "isn't exactly allowed to attach")
+
+    def impossible_trust(t):
+        st = budget_role(t)["Properties"]["AssumeRolePolicyDocument"]["Statement"][0]
+        st["Condition"]["StringEquals"]["aws:SourceArn"] = "arn:aws:budgets::000000000000:budget/none"
+    blocked(impossible_trust, "trusted by something other than AWS Budgets")
+
+    def other_condition(t):
+        st = budget_role(t)["Properties"]["AssumeRolePolicyDocument"]["Statement"][0]
+        st["Condition"]["Bool"] = {"aws:SecureTransport": "false"}
+    blocked(other_condition, "trusted by something other than AWS Budgets")
+
+
+def test_the_operator_code_must_be_this_commits(tmp_path):
+    assert any("isn't an asset this run built" in f
+               for f in check(expected={**EXPECTED, "operator_assets": {}}))
+    staged = tmp_path / "asset.x"
+    staged.mkdir()
+    for f in g.OPERATOR_SOURCE.iterdir():
+        if f.is_file() and f.suffix != ".pyc":
+            (staged / f.name).write_bytes(f.read_bytes())
+    assert check(expected={**EXPECTED, "operator_assets": {"asset.zip": staged}}) == []
+    (staged / "handler.py").write_text("def handler(event, context):\n    return 'not the reviewed code'\n")
+    assert any("differs from paperpilot/agent_operator" in f
+               for f in check(expected={**EXPECTED, "operator_assets": {"asset.zip": staged}}))
+    (staged / "handler.py").write_bytes((g.OPERATOR_SOURCE / "handler.py").read_bytes())
+    (staged / "extra.py").write_text("import os\n")
+    assert any("differs from paperpilot/agent_operator" in f
+               for f in check(expected={**EXPECTED, "operator_assets": {"asset.zip": staged}}))
+
+
+def test_assets_manifest_is_read(tmp_path):
+    (tmp_path / "asset.abc").mkdir()
+    manifest = {"version": "39.0.0", "dockerImages": {}, "files": {"abc": {
+        "source": {"path": "asset.abc", "packaging": "zip"},
+        "destinations": {"current_account-current_region": {
+            "bucketName": "cdk-hnb659fds-assets-${AWS::AccountId}-${AWS::Region}", "objectKey": "abc.zip"}}}}}
+    (tmp_path / "PaperPilotAgentAccess.assets.json").write_text(json.dumps(manifest))
+    assert g.agent_assets_from_manifest(str(tmp_path / "PaperPilotAgentAccess.assets.json")) == {
+        "abc.zip": (tmp_path / "asset.abc").resolve()}

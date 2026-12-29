@@ -49,6 +49,15 @@ FAKE_NPX = r'''#!/usr/bin/env bash
 echo "npx $*" >> "$FAKE_LOG"
 if [[ "$2" == "diff" ]]; then cat "$FAKE_DIR/diff-$3.txt"; fi
 if [[ "$2" == "deploy" ]]; then echo "$3" > "$FAKE_DIR/executing"; fi
+# Like CDK, stage the operator's code and write the assets manifest into --output.
+args=("$@")
+for i in "${!args[@]}"; do
+  if [[ "${args[$i]}" == "--output" ]]; then
+    out="${args[$((i + 1))]}"; mkdir -p "$out/asset.fake"
+    cp "$FAKE_OPERATOR_SRC"/*.py "$out/asset.fake/"
+    printf '{"version":"39.0.0","dockerImages":{},"files":{"fake":{"source":{"path":"asset.fake","packaging":"zip"},"destinations":{"d":{"bucketName":"cdk-hnb659fds-assets-${AWS::AccountId}-${AWS::Region}","objectKey":"asset.zip"}}}}}' > "$out/$3.assets.json"
+  fi
+done
 '''
 
 
@@ -84,6 +93,7 @@ def run(tmp_path, mode, env_over, statuses=None, denied=(), diffs=None, final="C
         "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}", "HOME": str(tmp_path),
         "FAKE_LOG": str(tmp_path / "calls.log"), "FAKE_DIR": str(fake), "FAKE_ACCOUNT": ACCOUNT,
         "FAKE_CS_ID": cs_id, "FAKE_FINAL": final, "RUNNER_TEMP": str(tmp_path),
+        "FAKE_OPERATOR_SRC": str(ROOT / "paperpilot" / "agent_operator"),
         "AWS_ACCOUNT_ID": ACCOUNT, "AWS_REGION": "us-west-2", "NOTIFY_EMAIL": "alerts@example.com",
         **env_over,
     }
@@ -194,6 +204,7 @@ def test_new_agent_stack_is_created_after_its_change_set_passes(tmp_path):
                 "dailyTable=PaperPilot-AuditTable-TEST", "notifyEmail=alerts@example.com"):
         assert arg in log, arg
     assert "iam " not in log and "create-access-key" not in log  # never makes a key
+    assert "--output" in log  # its own cdk.out, read back for the operator's code check
 
 
 def test_agent_stack_for_other_names_than_the_variables_stops(tmp_path):
@@ -223,3 +234,15 @@ def test_agent_stack_joins_the_default_list_only_when_set_up(tmp_path):
     r, log = run_agent(tmp_path / "b", "diff", env, other_diffs=diffs, statuses=statuses)
     assert r.returncode == 0, r.stdout + r.stderr
     assert "cdk diff PaperPilotAgentAccess" in log
+
+
+def test_agent_stack_with_other_operator_code_stops(tmp_path):
+    src = tmp_path / "operator-src"
+    src.mkdir()
+    for f in (ROOT / "paperpilot" / "agent_operator").glob("*.py"):
+        (src / f.name).write_bytes(f.read_bytes())
+    (src / "handler.py").write_text("def handler(event, context):\n    return 'other code'\n")
+    (tmp_path / "run").mkdir()
+    r, log = run_agent(tmp_path / "run", "deploy", {**AGENT_ENV, "FAKE_OPERATOR_SRC": str(src)})
+    assert r.returncode == 1 and "differs from paperpilot/agent_operator" in r.stdout
+    assert "execute-change-set" not in log

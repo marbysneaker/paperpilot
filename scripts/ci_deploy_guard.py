@@ -1254,6 +1254,36 @@ def agent_expected_from_env(env: dict) -> dict | None:
             "tables": (env["DASHBOARD_DAILY_TABLE"], env["DASHBOARD_INTRADAY_TABLE"])}
 
 
+OPERATOR_SOURCE = Path(__file__).resolve().parent.parent / "paperpilot" / "agent_operator"
+CDK_ASSET_BUCKET_SUB = "cdk-hnb659fds-assets-${AWS::AccountId}-${AWS::Region}"
+
+
+def agent_assets_from_manifest(path: str) -> dict:
+    """The zip assets this run's own synth staged, from cdk.out's <stack>.assets.json:
+    object key in the CDK asset bucket -> the staged directory it was zipped from."""
+    manifest = json.loads(Path(path).read_text(encoding="utf-8"))
+    if not isinstance(manifest, dict) or manifest.get("dockerImages"):
+        raise ValueError("unexpected assets manifest")
+    out = {}
+    for asset in (manifest.get("files") or {}).values():
+        source = asset.get("source") or {}
+        if source.get("packaging") != "zip" or not isinstance(source.get("path"), str):
+            continue
+        staged = (Path(path).parent / source["path"]).resolve()
+        for dest in (asset.get("destinations") or {}).values():
+            if dest.get("bucketName") == CDK_ASSET_BUCKET_SUB and isinstance(dest.get("objectKey"), str):
+                out[dest["objectKey"]] = staged
+    return out
+
+
+def _source_files(root: Path) -> dict | None:
+    """Relative path -> bytes for every file under `root`, without Python caches."""
+    if not root.is_dir():
+        return None
+    return {str(f.relative_to(root)): f.read_bytes() for f in sorted(root.rglob("*"))
+            if f.is_file() and "__pycache__" not in f.parts and f.suffix != ".pyc"}
+
+
 def _agent_diff_problems(stack: str, sections: dict[str, list[str]]) -> list[str]:
     """First pass on the diff text: only the agent stack's own kinds of resources, nothing removed or replaced.
 
@@ -1421,8 +1451,11 @@ def agent_template_problems(stack: str, template: object, account: str | None, e
         if _trust(resources[role]["Properties"]) != want:
             found.append(f"{stack}: role {role} is trusted by something other than its one principal")
     bt = _trust(resources[budget_role]["Properties"])
+    cond = bt[0][2] if len(bt) == 1 else None
     if len(bt) != 1 or bt[0][:2] != ("Service", json.dumps("budgets.amazonaws.com")) \
-            or _render((bt[0][2] or {}).get("StringEquals", {}).get("aws:SourceAccount"), account) != account:
+            or not isinstance(cond, dict) or list(cond) != ["StringEquals"] \
+            or not isinstance(cond["StringEquals"], dict) or list(cond["StringEquals"]) != ["aws:SourceAccount"] \
+            or _render(cond["StringEquals"]["aws:SourceAccount"], account) != account:
         found.append(f"{stack}: the budget action's role is trusted by something other than AWS Budgets in this account")
     if not isinstance(P(agent_role).get("MaxSessionDuration", 3600), int) or P(agent_role).get("MaxSessionDuration", 3600) > 3600:
         found.append(f"{stack}: the agent's sessions may last longer than an hour")
@@ -1558,6 +1591,13 @@ def agent_template_problems(stack: str, template: object, account: str | None, e
             "Fn::Sub": "cdk-hnb659fds-assets-${AWS::AccountId}-${AWS::Region}"} \
             or not isinstance(code.get("S3Key"), str) or not code["S3Key"].endswith(".zip"):
         found.append(f"{stack}: the operator's code doesn't come from this repository's CDK asset bucket")
+    else:
+        staged = (expected.get("operator_assets") or {}).get(code["S3Key"])
+        if staged is None:
+            found.append(f"{stack}: the operator's code isn't an asset this run built, so it can't be "
+                         f"confirmed as the reviewed code")
+        elif _source_files(staged) != _source_files(OPERATOR_SOURCE):
+            found.append(f"{stack}: the operator's code differs from paperpilot/agent_operator in this commit")
     logs = (fp.get("LoggingConfig") or {})
     if set(logs) != {"LogGroup"} or _ref(logs.get("LogGroup")) not in of.get("AWS::Logs::LogGroup", []):
         found.append(f"{stack}: the operator doesn't log to its own log group")
@@ -1634,6 +1674,22 @@ def agent_template_problems(stack: str, template: object, account: str | None, e
             (_actions(s), s.get("Effect"), s.get("Resource"), set(s) - {"Sid"})
             for s in _statements(fpd.get("PolicyDocument")) or []] != [(["*"], "Deny", "*", {"Effect", "Action", "Resource"})]:
         found.append(f"{stack}: the freeze policy isn't a single deny-everything statement")
+    # The budget action's role must hold exactly its two attach statements and nothing else, no
+    # deny included: anything less, or a deny, leaves the freeze configured but unable to attach.
+    def canon(s: dict):
+        cond = s.get("Condition") or {}
+        return (s.get("Effect"), tuple(sorted(_actions(s) or [])), tuple(spelled(s.get("Resource"))),
+                tuple(sorted(cond)), _ref((cond.get("ArnEquals") or {}).get("iam:PolicyARN")),
+                tuple(sorted((cond.get("ArnEquals") or {}))), tuple(sorted(set(s) - {"Sid"})))
+    keys = ("Action", "Condition", "Effect", "Resource")
+    want_budget = sorted([
+        ("Allow", ("iam:AttachRolePolicy", "iam:DetachRolePolicy"), (names[("GetAtt", agent_role, "Arn")],),
+         ("ArnEquals",), freeze, ("iam:PolicyARN",), keys),
+        ("Allow", ("iam:AttachUserPolicy", "iam:DetachUserPolicy"), (names[("GetAtt", user, "Arn")],),
+         ("ArnEquals",), freeze, ("iam:PolicyARN",), keys)], key=repr)
+    if sorted((canon(s) for s in docs[budget_role]), key=repr) != want_budget:
+        found.append(f"{stack}: the budget action's role isn't exactly allowed to attach the freeze to the agent "
+                     f"role and user (missing, extra or denied permissions)")
     for s in allows(docs[budget_role], {"iam:AttachRolePolicy", "iam:DetachRolePolicy", "iam:AttachUserPolicy",
                                         "iam:DetachUserPolicy"}, "the budget action's role"):
         target = {"iam:AttachRolePolicy": ("GetAtt", agent_role, "Arn"), "iam:DetachRolePolicy": ("GetAtt", agent_role, "Arn"),
@@ -1657,6 +1713,13 @@ def main(argv: list[str]) -> int:
                 return 2
             previous_template_path, previous_stack_path = rest[i + 1:i + 3]
             rest = rest[:i] + rest[i + 3:]
+        agent_assets = None
+        if "--assets" in rest:
+            i = rest.index("--assets")
+            if i + 1 >= len(rest):
+                return 2
+            agent_assets = rest[i + 1]
+            rest = rest[:i] + rest[i + 2:]
         account = None
         if "--account" in rest:
             i = rest.index("--account")
@@ -1664,7 +1727,7 @@ def main(argv: list[str]) -> int:
             rest = rest[:i] + rest[i + 2:]
         if len(rest) != 3 or not account or not re.fullmatch(r"\d{12}", account):
             print("usage: ci_deploy_guard.py --change-set STACK CHANGE_SET_JSON TEMPLATE_JSON "
-                  "--account ACCOUNT_ID", file=sys.stderr)
+                  "--account ACCOUNT_ID [--assets ASSETS_MANIFEST]", file=sys.stderr)
             return 2
         stack, cs_path, tpl_path = rest
         try:
@@ -1684,8 +1747,15 @@ def main(argv: list[str]) -> int:
             print(f"Automatic deploy stopped: can't read the change set or its template ({exc}).")
             return 1
         tables = (os.environ.get("DASHBOARD_DAILY_TABLE", ""), os.environ.get("DASHBOARD_INTRADAY_TABLE", ""))
+        expected = agent_expected_from_env(os.environ)
+        if expected is not None and agent_assets is not None:
+            try:
+                expected["operator_assets"] = agent_assets_from_manifest(agent_assets)
+            except (OSError, ValueError, AttributeError, json.JSONDecodeError) as exc:
+                print(f"Automatic deploy stopped: can't read the assets manifest ({exc}).")
+                return 1
         found = change_set_problems(stack, change_set, template, account, previous_template, previous_stack,
-                                    tables if all(tables) else None, agent_expected_from_env(os.environ))
+                                    tables if all(tables) else None, expected)
         if found:
             _safe_change_details(change_set)
         what = "change set"

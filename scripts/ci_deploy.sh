@@ -96,6 +96,8 @@ stack_args() {
         return 1
       fi
       ARGS+=(--app "npx ts-node --prefer-ts-exts bin/paperpilot-agent-access.ts")
+      # Its own output folder, so the guard can check the operator's code against this commit.
+      ARGS+=(--output "$OUT_DIR/cdk.out.$stack")
       ARGS+=(-c "notifyEmail=$NOTIFY_EMAIL" -c "dailyFunction=$AGENT_DAILY_FUNCTION")
       ARGS+=(-c "dailyTable=$DASHBOARD_DAILY_TABLE" -c "intradayTable=$DASHBOARD_INTRADAY_TABLE")
       ARGS+=(-c "dailySchedules=$AGENT_DAILY_SCHEDULES" -c "dailySchedulerRole=$AGENT_DAILY_SCHEDULER_ROLE")
@@ -217,8 +219,10 @@ for stack in $STACKS; do
     cfn describe-stacks --stack-name "$stack" --query 'Stacks[0]' --output json > "$OUT_DIR/$stack.previous-stack.json"
     PREVIOUS=(--previous "$OUT_DIR/$stack.previous-template.json" "$OUT_DIR/$stack.previous-stack.json")
   fi
+  ASSETS=()
+  [[ "$stack" == PaperPilotAgentAccess ]] && ASSETS=(--assets "$OUT_DIR/cdk.out.$stack/$stack.assets.json")
   if ! python3 "$GUARD" --change-set "$stack" "$OUT_DIR/$stack.changeset.json" \
-      "$OUT_DIR/$stack.template.json" --account "$ACCOUNT" "${PREVIOUS[@]}"; then
+      "$OUT_DIR/$stack.template.json" --account "$ACCOUNT" "${PREVIOUS[@]}" "${ASSETS[@]}"; then
     cfn delete-change-set --change-set-name "$cs_id" || true
     exit 1
   fi
