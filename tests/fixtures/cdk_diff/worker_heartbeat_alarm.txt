@@ -1,0 +1,31 @@
+[0mStack PaperPilotIntradayWorker
+Resources
+[-] AWS::Lambda::Version PaperPilotIntradayWorker/Worker/CurrentVersion WorkerCurrentVersion8AEC97ECc5b216b222ea7db98b93c1d0c58ca159 orphan
+[+] AWS::Lambda::Version PaperPilotIntradayWorker/Worker/CurrentVersion WorkerCurrentVersion8AEC97EC91f85d8f119e5862977ed07ec21e3d42
+[+] AWS::CloudWatch::Alarm PaperPilotIntradayWorker/ScheduleHeartbeatAlarm ScheduleHeartbeatAlarm8852FF3C
+[~] AWS::Lambda::Function PaperPilotIntradayWorker/Worker Worker11F36D0F
+ ├─ [~] Code
+ │   └─ [~] .S3Key:
+ │       ├─ [-] 7f5ffce89f46eb9aaee9b00fa1ea0db522414d5a4c9fe18b833310fb10c8e2d0.zip
+ │       └─ [+] 25380b21b147053c6e917d0b818f84c3eca094beb612b1fe26253cac33de9c54.zip
+ └─ [~] Metadata
+     └─ [~] .aws:asset:path:
+         ├─ [-] asset.7f5ffce89f46eb9aaee9b00fa1ea0db522414d5a4c9fe18b833310fb10c8e2d0
+         └─ [+] asset.25380b21b147053c6e917d0b818f84c3eca094beb612b1fe26253cac33de9c54
+[~] AWS::Lambda::EventInvokeConfig PaperPilotIntradayWorker/Worker/CurrentVersion/EventInvokeConfig WorkerCurrentVersionEventInvokeConfig213850B8 replace
+ └─ [~] Qualifier (requires replacement)
+     └─ [~] .Fn::GetAtt:
+         └─ @@ -1,4 +1,4 @@
+            [ ] [
+            [-]   "WorkerCurrentVersion8AEC97ECc5b216b222ea7db98b93c1d0c58ca159",
+            [+]   "WorkerCurrentVersion8AEC97EC91f85d8f119e5862977ed07ec21e3d42",
+            [ ]   "Version"
+            [ ] ]
+
+Outputs
+[~] Output PaperWorkerVersion PaperWorkerVersion: {"Value":{"Fn::GetAtt":["WorkerCurrentVersion8AEC97ECc5b216b222ea7db98b93c1d0c58ca159","Version"]}} to {"Value":{"Fn::GetAtt":["WorkerCurrentVersion8AEC97EC91f85d8f119e5862977ed07ec21e3d42","Version"]}}
+
+
+
+✨  Number of stacks with differences: 1
+

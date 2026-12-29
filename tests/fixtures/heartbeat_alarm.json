@@ -1,0 +1,47 @@
+{
+  "Type": "AWS::CloudWatch::Alarm",
+  "Properties": {
+    "AlarmActions": [
+      {
+        "Ref": "Notifications87298708"
+      }
+    ],
+    "AlarmDescription": "PaperPilot intraday: the scanner schedules stopped invoking the worker (no runs in two market hours in a row on a weekday)",
+    "ComparisonOperator": "LessThanThreshold",
+    "DatapointsToAlarm": 2,
+    "EvaluationPeriods": 2,
+    "Metrics": [
+      {
+        "Expression": "IF(DAY(FILL(invocations, 0)) < 6 AND HOUR(FILL(invocations, 0)) >= 15 AND HOUR(FILL(invocations, 0)) <= 19, FILL(invocations, 0), 1)",
+        "Id": "expr_1",
+        "Label": "Worker invocations in market hours (1 outside them)",
+        "ReturnData": true
+      },
+      {
+        "Id": "invocations",
+        "MetricStat": {
+          "Metric": {
+            "Dimensions": [
+              {
+                "Name": "FunctionName",
+                "Value": {
+                  "Ref": "Worker11F36D0F"
+                }
+              }
+            ],
+            "MetricName": "Invocations",
+            "Namespace": "AWS/Lambda"
+          },
+          "Period": 3600,
+          "Stat": "Sum"
+        },
+        "ReturnData": false
+      }
+    ],
+    "Threshold": 1,
+    "TreatMissingData": "breaching"
+  },
+  "Metadata": {
+    "aws:cdk:path": "PaperPilotIntradayWorker/ScheduleHeartbeatAlarm/Resource"
+  }
+}

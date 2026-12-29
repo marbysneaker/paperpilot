@@ -157,7 +157,11 @@ duplicate or overlapping runs can't double an order.
   optimistic version check.
 - Alerts (SNS email): every run that does something, every problem, and unexpected exceptions (re-raised for the
   Lambda Errors alarm). Async failures go to the SNS on-failure destination. Alarms cover Errors, Throttles, `WorkerProblem`,
-  `ScanMissing`, `FlatCheckExposure` and `EventRejected`.
+  `ScanMissing`, `FlatCheckExposure` and `EventRejected`, plus `ScheduleHeartbeatAlarm`: if the worker gets no
+  invocations at all in two market hours in a row (15:00 to 19:59 UTC) on a weekday, the PP-6 schedules have stopped
+  (disabled, deleted or failing to deliver), which `ScanMissing` can't catch because a scheduled run raises it.
+  Holidays don't trip it, since the schedules still fire and the worker skips the day itself. It also fires if
+  someone turns the schedules off on purpose on a weekday.
 - Async invoke: 0 retries, 60 s maximum event age, on both the function and the published version. Never replay an old event.
 
 ## Deploy (not done here; needs the owner's explicit go)

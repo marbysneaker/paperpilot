@@ -75,6 +75,7 @@ python -m paperpilot.intraday --synthetic          # demo on generated, clearly 
 python -m paperpilot.intraday data/minute          # real bars: one <SYMBOL>.csv per symbol (see below)
 python -m paperpilot.intraday --loss-limit 10 --target-r 2 --json
 python -m paperpilot.intraday data/minute --fallback   # also test the looser fallback pick (strict vs fallback reported apart)
+python -m paperpilot.intraday data/minute --early-exit # backtest only: also sell once a bar closes back inside the range, same entries, compared side by side
 ```
 
 - **Rule:** the opening range is the first 15 minutes (09:30 to 09:45 New
@@ -246,6 +247,13 @@ deploys the weekly rule instead):
   rejected, canceled or expired, the run alerts you and never places a
   replacement for that day automatically. The CLI refuses the same way. The
   next session's signal has its own order ID and is evaluated afresh.
+- **Busy broker:** reads from Alpaca (account, positions, orders, calendar, bars) are
+  retried up to twice, with a short backoff, when Alpaca answers 429 or 5xx or the
+  connection is refused or reset. Retries share an 8-second budget per run, so
+  they add at most about 8 seconds however many reads fail, and the intraday
+  worker starts none unless its Lambda keeps 15 seconds for state writes and
+  alerts. Timeouts, TLS errors and a Retry-After that isn't 0 to 2 seconds are
+  not retried. Order submits and cancels are sent exactly once and never retried.
 - **Keys** live in Secrets Manager (`paperpilot/alpaca-paper`). They are deployed
   as placeholders and read at runtime. The Lambda refuses to trade until you
   replace them.
@@ -359,7 +367,7 @@ kept (delete them in the console if you want them gone).
 
 ## Live intraday paper worker (PP-5)
 
-The `paperpilot-intraday-paper` Lambda runs the intraday breakout on Alpaca **paper** when the PP-6 schedules invoke it, with a $500 budget and a $25 daily loss limit. Its kill switch starts on. On days the strict scan finds nothing, it takes a looser, tagged "fallback" pick (on for paper since Dec 29, 2026; `PAPER_FALLBACK_DEFAULT` in `paperpilot/intraday/aws_worker.py`). See [docs/pp5-intraday-worker.md](docs/pp5-intraday-worker.md) for the event contract, the entry rule (identical to the backtest), the fallback pick, failure handling and deploy steps. Nothing is deployed or enabled by merging it.
+The `paperpilot-intraday-paper` Lambda runs the intraday breakout on Alpaca **paper** when the PP-6 schedules invoke it, with a $500 budget and a $25 daily loss limit. Its kill switch starts on. On days the strict scan finds nothing, it takes a looser, tagged "fallback" pick (on for paper since Dec 29, 2026; `PAPER_FALLBACK_DEFAULT` in `paperpilot/intraday/aws_worker.py`). See [docs/pp5-intraday-worker.md](docs/pp5-intraday-worker.md) for the event contract, the entry rule (identical to the backtest), the fallback pick, failure handling and deploy steps. A merge to `main` deploys a new worker version automatically (see [docs/auto-deploy.md](docs/auto-deploy.md)); it never turns the kill switch off or switches a schedule on.
 
 A private, read-only dashboard for the owner's phone (issue #17) lives in `paperpilot/dashboard`, `web/dashboard` and `infra/lib/dashboard-stack.ts`. It only reads the bots' tables, kill switches and alarms; see [docs/pp17-dashboard.md](docs/pp17-dashboard.md). The auto-deploy creates and updates it once its `DASHBOARD_*` variables are set (see [docs/auto-deploy.md](docs/auto-deploy.md)).
 

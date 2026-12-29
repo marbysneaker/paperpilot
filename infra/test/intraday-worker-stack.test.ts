@@ -1,5 +1,7 @@
 import { test } from "node:test";
 import * as assert from "node:assert/strict";
+import * as fs from "node:fs";
+import * as path from "node:path";
 import * as cdk from "aws-cdk-lib";
 import { Match, Template } from "aws-cdk-lib/assertions";
 import { INTRADAY_KILL_SWITCH_PARAM, IntradayWorkerStack, WORKER_NAME } from "../lib/intraday-worker-stack";
@@ -79,4 +81,20 @@ test("limits are validated", () => {
   const t = synth({ skipReservedConcurrency: true });
   const fn: any = Object.values(t.findResources("AWS::Lambda::Function"))[0];
   assert.equal(fn.Properties.ReservedConcurrentExecutions, undefined);
+});
+
+test("scanner heartbeat alarm is exactly the one the deploy guard allows", () => {
+  // Named like the real stack, so the logical ID and path metadata match what deploys.
+  const app = new cdk.App({ context: { "aws:cdk:bundling-stacks": [] } });
+  const stack = new IntradayWorkerStack(app, "PaperPilotIntradayWorker", { expectedAccount: ACCOUNT });
+  const resources = Template.fromStack(stack).toJSON().Resources;
+  // infra/test compiles to infra/dist/test, so the repo root is three levels up.
+  const fixture = JSON.parse(fs.readFileSync(
+    path.join(__dirname, "..", "..", "..", "tests", "fixtures", "heartbeat_alarm.json"), "utf8"));
+  // Template.fromStack leaves out CDK's path metadata; `cdk synth` adds exactly fixture.Metadata.
+  const { Metadata, ...shape } = fixture;
+  assert.deepEqual(resources.ScheduleHeartbeatAlarm8852FF3C, shape);
+  assert.deepEqual(Metadata, { "aws:cdk:path": "PaperPilotIntradayWorker/ScheduleHeartbeatAlarm/Resource" });
+  const topic = Object.entries(resources).find(([, r]: any) => r.Type === "AWS::SNS::Topic")![0];
+  assert.deepEqual(fixture.Properties.AlarmActions, [{ Ref: topic }]);
 });

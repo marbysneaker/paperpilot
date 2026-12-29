@@ -37,6 +37,10 @@ Nothing touches AWS until you set the repository variable `AUTO_DEPLOY`:
     `Worker/CurrentVersion` added and one old one removed **and kept** (`orphan` /
     `Retain`, never deleted), its `EventInvokeConfig` moving its `Qualifier` from the
     old version to the new one, and the `PaperWorkerVersion` output following it.
+  - on the worker stack only, adding the scanner heartbeat alarm (`ScheduleHeartbeatAlarm`),
+    once, exactly as reviewed: the change-set check compares it field by field with
+    `HEARTBEAT_ALARM` in `scripts/ci_deploy_guard.py` (its one action is the stack's own
+    notifications topic). Changing or removing it, or any other alarm, still stops the deploy.
   Any other change stops the deploy and fails the run, and needs a reviewed deploy by
   hand. That includes any other Lambda setting, such as an environment variable (kill
   switch parameter, secret name, broker address, budget, loss limit, account) or

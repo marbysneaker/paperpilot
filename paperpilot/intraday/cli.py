@@ -83,6 +83,10 @@ def build_parser() -> argparse.ArgumentParser:
                    help="add a 'scanner+fallback' account: on days the strict scan picks nothing, take the "
                         "top symbol by the looser fallback scan (no relative-volume or gap minimum); "
                         "strict and fallback trades are reported separately")
+    p.add_argument("--early-exit", action="store_true",
+                   help="backtest only: add an 'early exit' twin of each scanner account that also sells at the "
+                        "next bar's open once a completed bar closes back at or below the opening-range high, "
+                        "on the same entries, and compare the two exits; the live worker never uses it")
     p.add_argument("--json", action="store_true")
     return p
 
@@ -91,23 +95,50 @@ def _pct(x: float) -> str:
     return f"{x * 100:+.2f}%"
 
 
+def _money(x: float | None) -> str:
+    return "-" if x is None else f"${x:.2f}"
+
+
+def render_comparison(scen: str, name: str, c: dict) -> list[str]:
+    t, e = c["today"], c["early"]
+    out = [f"{scen:<11} {name}: today's exit vs early exit on the same {c['matched']} entries "
+           f"({c['changed']} left early, {c['same_size']} same size" + (
+               f"; unpaired: {c['only_today']} today-only, {c['only_early']} early-only"
+               if c["only_today"] or c["only_early"] else "") + ")"]
+    for label, v in (("today's exit", t), ("early exit", e)):
+        out.append(f"{'':<11}   {label:<13} P&L {_money(v['pnl']):>9}, {v['wins']:>3} wins, avg win "
+                   f"{_money(v['avg_win']):>7}, avg loss {_money(v['avg_loss']):>7}, worst {_money(v['worst_trade']):>7}, "
+                   f"fees+slip {_money(v['fees_and_slippage'])}, {v['minutes_held']:.0f} min held; size-free: "
+                   f"{_money(v['per_share'])}/share, {_pct(v['return_per_entry'])} summed per entry")
+    reasons = ", ".join(f"{k} {n}" for k, n in c["changed_today_reasons"].items()) or "none"
+    out.append(f"{'':<11}   on the {c['changed']} changed trades: today {_money(c['changed_today_pnl'])} "
+               f"({_money(c['changed_today_per_share'])}/share; today's exits: {reasons}), early "
+               f"{_money(c['changed_early_pnl'])} ({_money(c['changed_early_per_share'])}/share); "
+               f"{c['early_fill_gaps']} early fills after a data gap")
+    return out
+
+
 def render_text(reports: list[PeriodReport], header: list[str]) -> str:
     lines = list(header)
+    width = max([17] + [len(n) for rep in reports for accts in rep.results.values() for n in accts])
     for rep in reports:
         ds = rep.period.dates
         lines += ["", f"== {rep.period.label.upper()}: {ds[0]} -> {ds[-1]} ({len(ds)} sessions) =="]
-        lines.append(f"{'scenario':<11} {'account':<17} {'net return':>10} {'max DD':>8} {'end value':>10} "
+        lines.append(f"{'scenario':<11} {'account':<{width}} {'net return':>10} {'max DD':>8} {'end value':>10} "
                      f"{'worst day':>9} {'trades':>6} {'win %':>6} {'worst trade':>11} {'fees+slip':>9}")
         for scen, accts in rep.results.items():
             for name, r in accts.items():
                 win = f"{r.win_rate * 100:5.1f}" if r.win_rate is not None else "    -"
-                lines.append(f"{scen:<11} {name:<17} {_pct(r.net_return):>10} {-r.max_drawdown * 100:>7.2f}% "
+                lines.append(f"{scen:<11} {name:<{width}} {_pct(r.net_return):>10} {-r.max_drawdown * 100:>7.2f}% "
                              f"${r.final_value:>9.2f} ${r.worst_day:>8.2f} {len(r.trades):>6} {win:>6} "
                              f"${r.worst_trade:>10.2f} ${r.fees + r.slippage_cost:>8.2f}")
-                if name == "scanner+fallback":
+                if name.startswith("scanner+fallback"):
                     for kind, v in r.by_pick_type().items():
                         lines.append(f"{'':<11}   {kind + ' picks':<15} {v['picks']:>4} picks, {v['trades']:>4} trades, "
                                      f"{v['wins']:>4} wins, P&L ${v['pnl']:>8.2f}, worst trade ${v['worst_trade']:.2f}")
+        for scen, pairs in rep.exit_comparison.items():
+            for name, c in pairs.items():
+                lines += render_comparison(scen, name, c)
     lines += ["", "Each period starts from the same capital and is simulated on its own; held-out results are "
                   "never combined with in-sample results. Buy-and-hold is price only (no dividends)."]
     return "\n".join(lines)
@@ -130,12 +161,14 @@ def to_json(reports: list[PeriodReport], meta: dict) -> str:
                          "entry": t.entry_ts.isoformat(), "entry_price": t.entry_price,
                          "exit": t.exit_ts.isoformat(), "exit_price": t.exit_price, "shares": t.shares,
                          "stop": t.stop, "target": t.target, "reason": t.reason, "pnl": t.pnl,
-                         "pick_type": t.pick_type}
+                         "pick_type": t.pick_type, "fill_gap": t.fill_gap}
                         for t in r.trades
                     ],
                 }
                 for name, r in accts.items()
             }
+        if rep.exit_comparison:
+            per["exit_comparison"] = rep.exit_comparison
         out["periods"].append(per)
     return json.dumps(out, indent=2)
 
@@ -174,14 +207,15 @@ def main(argv: list[str] | None = None) -> int:
     reports = [run_period(universe, per, rule=rule, scan=scan, capital=args.capital, costs=costs,
                           stress_factor=args.stress_factor, loss_limit=args.loss_limit,
                           whole_shares=args.whole_shares, extra_closures=args.extra_closure,
-                          fallback=args.fallback)
+                          fallback=args.fallback, early_exit=args.early_exit)
                for per in periods]
     meta = {
         "source": source, "synthetic": synthetic, "watchlist": sorted(universe), "capital": args.capital,
         "loss_limit": args.loss_limit, "range_minutes": args.range_minutes, "last_entry": str(args.last_entry),
         "exit_buffer_minutes": args.exit_buffer, "target_r": args.target_r,
         "costs": {"bps": args.cost_bps, "slippage_per_share": args.slippage, "commission": args.commission},
-        "stress_factor": args.stress_factor, "fallback": args.fallback, "account": "cash, settled funds only (T+1), long only, flat every close",
+        "stress_factor": args.stress_factor, "fallback": args.fallback, "early_exit": args.early_exit,
+        "account": "cash, settled funds only (T+1), long only, flat every close",
     }
     if args.json:
         print(to_json(reports, meta))
