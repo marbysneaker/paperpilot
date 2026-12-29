@@ -71,37 +71,17 @@ export const ALERT_PERCENTS = [80, 100];
 /** The credential freeze runs when actual spend reaches this percentage. */
 export const FREEZE_PERCENT = 100;
 
-/** Every action the agent role's own policies may allow. Anything else fails synth. */
-export const AGENT_ALLOWED_ACTIONS = [
-  // CloudFormation: read only
-  "cloudformation:DescribeStacks", "cloudformation:DescribeStackResource", "cloudformation:DescribeStackResources",
-  "cloudformation:ListStackResources", "cloudformation:DescribeStackEvents", "cloudformation:GetTemplate",
-  "cloudformation:GetTemplateSummary", "cloudformation:ListChangeSets", "cloudformation:DescribeChangeSet",
-  "cloudformation:ListStacks",
-  // Lambda: read both bots and the operator; invoke the operator, nothing else
-  "lambda:ListFunctions", "lambda:GetFunction", "lambda:GetFunctionConfiguration", "lambda:ListVersionsByFunction",
-  "lambda:ListAliases", "lambda:GetPolicy", "lambda:GetFunctionConcurrency", "lambda:GetFunctionEventInvokeConfig",
-  "lambda:ListFunctionEventInvokeConfigs",
-  "lambda:InvokeFunction",
-  // EventBridge Scheduler: read only (changes go through the operator)
-  "scheduler:ListSchedules", "scheduler:ListScheduleGroups", "scheduler:GetSchedule", "scheduler:GetScheduleGroup",
-  // DynamoDB: read only, the two bot tables
-  "dynamodb:DescribeTable", "dynamodb:GetItem", "dynamodb:BatchGetItem", "dynamodb:Query", "dynamodb:Scan",
-  // Kill switches: read only
-  "ssm:GetParameter", "ssm:GetParameterHistory",
-  // CloudWatch alarms and metrics: read only
-  "cloudwatch:DescribeAlarms", "cloudwatch:DescribeAlarmHistory", "cloudwatch:GetMetricData",
-  "cloudwatch:GetMetricStatistics", "cloudwatch:ListMetrics",
-  // CloudWatch Logs: read only, PaperPilot log groups
-  "logs:DescribeLogGroups", "logs:DescribeLogStreams", "logs:GetLogEvents", "logs:FilterLogEvents",
-  "logs:StartQuery", "logs:StopQuery", "logs:GetQueryResults",
-];
-
-/** Every action the operator's own role may allow. Anything else fails synth. */
-export const OPERATOR_ALLOWED_ACTIONS = [
-  "scheduler:GetSchedule", "scheduler:UpdateSchedule", "iam:PassRole",
-  "logs:CreateLogStream", "logs:PutLogEvents",
-];
+/**
+ * Every action the agent role's and the operator role's own policies may allow. Anything else
+ * fails synth here, and fails the auto-deploy guard (scripts/ci_deploy_guard.py), which reads
+ * the same file: infra/agent-access-actions.json.
+ */
+const ACTIONS_FILE = [path.resolve(__dirname, "..", "agent-access-actions.json"),
+  path.resolve(__dirname, "..", "..", "agent-access-actions.json")].find((f) => fs.existsSync(f))
+  ?? (() => { throw new Error("cannot find infra/agent-access-actions.json"); })();
+const SHARED_ACTIONS = JSON.parse(fs.readFileSync(ACTIONS_FILE, "utf8"));
+export const AGENT_ALLOWED_ACTIONS: string[] = SHARED_ACTIONS.agent_allowed;
+export const OPERATOR_ALLOWED_ACTIONS: string[] = SHARED_ACTIONS.operator_allowed;
 
 /** Denied outright to both the agent and the operator, on every resource. */
 export const BASE_DENIED_ACTIONS = [

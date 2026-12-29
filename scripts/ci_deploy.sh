@@ -6,7 +6,9 @@
 #                                 # check that change set, and execute exactly it
 #
 # Only updates stacks that already exist in the account and region, except the
-# read-only dashboard (PaperPilotDashboard), which it may also create the first time.
+# read-only dashboard (PaperPilotDashboard) and the local agent's fenced access
+# (PaperPilotAgentAccess), which it may also create the first time. It never makes an
+# access key: the agent's key, and the freeze test before it, stay a person's steps.
 # It never deletes a stack, never runs `aws lambda invoke`, never writes the kill switch,
 # and never deploys PaperPilotIntradaySchedules (that one stays a reviewed, manual step).
 #
@@ -20,6 +22,11 @@
 #   INTRADAY_BUDGET, INTRADAY_LOSS_LIMIT, INTRADAY_SKIP_RESERVED_CONCURRENCY  optional
 #   DASHBOARD_DAILY_TABLE, DASHBOARD_INTRADAY_TABLE, DASHBOARD_AUTH_PREFIX  required for PaperPilotDashboard
 #   DASHBOARD_SIGNED_IN_DAYS                                                 optional
+#   AGENT_DAILY_FUNCTION, AGENT_DAILY_SCHEDULES, AGENT_DAILY_SCHEDULER_ROLE,
+#   AGENT_INTRADAY_SCHEDULER_ROLE, plus DASHBOARD_DAILY_TABLE and DASHBOARD_INTRADAY_TABLE
+#                            required for PaperPilotAgentAccess (joins the default list
+#                            when AGENT_DAILY_FUNCTION is set)
+#   AGENT_MONTHLY_LIMIT, AGENT_SKIP_OPERATOR_CONCURRENCY                     optional
 set -euo pipefail
 
 MODE="${1:-}"
@@ -32,9 +39,11 @@ GUARD="$REPO_ROOT/scripts/ci_deploy_guard.py"
 OUT_DIR="${RUNNER_TEMP:-/tmp}/cdk-diff"
 mkdir -p "$OUT_DIR"
 
-STACKS="${DEPLOY_STACKS:-PaperPilot PaperPilotIntradayWorker${DASHBOARD_AUTH_PREFIX:+ PaperPilotDashboard}}"
-# The only stack this script may create the first time: the read-only dashboard.
-CREATABLE="PaperPilotDashboard"
+STACKS="${DEPLOY_STACKS:-PaperPilot PaperPilotIntradayWorker${DASHBOARD_AUTH_PREFIX:+ PaperPilotDashboard}${AGENT_DAILY_FUNCTION:+ PaperPilotAgentAccess}}"
+# The only stacks this script may create the first time: the read-only dashboard and the
+# agent's access stack. Each has its own full template check in the guard.
+CREATABLE=" PaperPilotDashboard PaperPilotAgentAccess "
+creatable() { [[ "$CREATABLE" == *" $1 "* ]]; }
 if [[ -z "${NOTIFY_EMAIL:-}" ]]; then
   echo "NOTIFY_EMAIL secret is missing: deploying without it would remove the alert emails." >&2
   exit 1
@@ -76,12 +85,30 @@ stack_args() {
       ARGS+=(-c "authDomainPrefix=$DASHBOARD_AUTH_PREFIX")
       [[ -n "${DASHBOARD_SIGNED_IN_DAYS:-}" ]] && ARGS+=(-c "signedInDays=$DASHBOARD_SIGNED_IN_DAYS")
       ;;
+    PaperPilotAgentAccess)
+      local missing=""
+      for v in AGENT_DAILY_FUNCTION AGENT_DAILY_SCHEDULES AGENT_DAILY_SCHEDULER_ROLE AGENT_INTRADAY_SCHEDULER_ROLE \
+          DASHBOARD_DAILY_TABLE DASHBOARD_INTRADAY_TABLE; do
+        [[ -z "${!v:-}" ]] && missing="$missing $v"
+      done
+      if [[ -n "$missing" ]]; then
+        echo "Variables missing for PaperPilotAgentAccess:$missing" >&2
+        return 1
+      fi
+      ARGS+=(--app "npx ts-node --prefer-ts-exts bin/paperpilot-agent-access.ts")
+      ARGS+=(-c "notifyEmail=$NOTIFY_EMAIL" -c "dailyFunction=$AGENT_DAILY_FUNCTION")
+      ARGS+=(-c "dailyTable=$DASHBOARD_DAILY_TABLE" -c "intradayTable=$DASHBOARD_INTRADAY_TABLE")
+      ARGS+=(-c "dailySchedules=$AGENT_DAILY_SCHEDULES" -c "dailySchedulerRole=$AGENT_DAILY_SCHEDULER_ROLE")
+      ARGS+=(-c "intradaySchedulerRole=$AGENT_INTRADAY_SCHEDULER_ROLE")
+      [[ -n "${AGENT_MONTHLY_LIMIT:-}" ]] && ARGS+=(-c "monthlyLimit=$AGENT_MONTHLY_LIMIT")
+      [[ "${AGENT_SKIP_OPERATOR_CONCURRENCY:-}" == "true" ]] && ARGS+=(-c "skipOperatorReservedConcurrency=true")
+      ;;
     PaperPilotIntradaySchedules)
       echo "PaperPilotIntradaySchedules is never deployed automatically: an update can switch enabled schedules off. Deploy it by hand." >&2
       return 1
       ;;
     *)
-      echo "Unknown stack '$stack'. Allowed: PaperPilot PaperPilotIntradayWorker PaperPilotDashboard" >&2
+      echo "Unknown stack '$stack'. Allowed: PaperPilot PaperPilotIntradayWorker PaperPilotDashboard PaperPilotAgentAccess" >&2
       return 1
       ;;
   esac
@@ -94,13 +121,13 @@ for stack in $STACKS; do
   stack_args "$stack"
   status="$(aws cloudformation describe-stacks --stack-name "$stack" \
     --query 'Stacks[0].StackStatus' --output text 2> "$OUT_DIR/$stack.describe.err" || true)"
-  if [[ "$stack" == "$CREATABLE" && -z "$status" ]] && ! grep -q "does not exist" "$OUT_DIR/$stack.describe.err"; then
+  if creatable "$stack" && [[ -z "$status" ]] && ! grep -q "does not exist" "$OUT_DIR/$stack.describe.err"; then
     # Only "does not exist" means new. Anything else, such as AccessDenied, stops here.
     echo "Can't read stack $stack:" >&2
     cat "$OUT_DIR/$stack.describe.err" >&2
     exit 1
   fi
-  if [[ "$stack" == "$CREATABLE" && ( -z "$status" || "$status" == "None" || "$status" == "REVIEW_IN_PROGRESS" ) ]]; then
+  if creatable "$stack" && [[ -z "$status" || "$status" == "None" || "$status" == "REVIEW_IN_PROGRESS" ]]; then
     # Not created yet (REVIEW_IN_PROGRESS: an earlier run prepared a change set and stopped).
     echo "$stack doesn't exist yet: this run creates it, if its change set passes the check."
     NEW="$NEW$stack "
@@ -181,9 +208,10 @@ for stack in $STACKS; do
   cfn get-template --change-set-name "$cs_id" --template-stage Original \
     --query TemplateBody --output json > "$OUT_DIR/$stack.template.json"
   PREVIOUS=()
-  if [[ "$stack" != "$CREATABLE" ]]; then
-    # The bot stacks' checks compare with what's deployed now. The dashboard's check
-    # reads only the change set and its own template, so a new stack needs no "before".
+  if ! creatable "$stack"; then
+    # The bot stacks' checks compare with what's deployed now. The dashboard's and the
+    # agent stack's checks read only the change set and its own template, so a new stack
+    # needs no "before".
     cfn get-template --stack-name "$stack" --template-stage Original \
       --query TemplateBody --output json > "$OUT_DIR/$stack.previous-template.json"
     cfn describe-stacks --stack-name "$stack" --query 'Stacks[0]' --output json > "$OUT_DIR/$stack.previous-stack.json"

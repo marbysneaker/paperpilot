@@ -1,0 +1,1673 @@
+{
+ "Resources": {
+  "OperatorLogs2FF732B9": {
+   "Type": "AWS::Logs::LogGroup",
+   "Properties": {
+    "RetentionInDays": 90
+   },
+   "UpdateReplacePolicy": "Retain",
+   "DeletionPolicy": "Retain"
+  },
+  "OperatorRole6A7B6B68": {
+   "Type": "AWS::IAM::Role",
+   "Properties": {
+    "AssumeRolePolicyDocument": {
+     "Statement": [
+      {
+       "Action": "sts:AssumeRole",
+       "Effect": "Allow",
+       "Principal": {
+        "Service": "lambda.amazonaws.com"
+       }
+      }
+     ],
+     "Version": "2012-10-17"
+    },
+    "Description": "PaperPilot agent operator: turn the bots' existing schedules on or off only",
+    "Policies": [
+     {
+      "PolicyDocument": {
+       "Statement": [
+        {
+         "Action": [
+          "scheduler:GetSchedule",
+          "scheduler:UpdateSchedule"
+         ],
+         "Effect": "Allow",
+         "Resource": [
+          {
+           "Fn::Join": [
+            "",
+            [
+             "arn:",
+             {
+              "Ref": "AWS::Partition"
+             },
+             ":scheduler:",
+             {
+              "Ref": "AWS::Region"
+             },
+             ":",
+             {
+              "Ref": "AWS::AccountId"
+             },
+             ":schedule/default/PaperPilot-AfterClose-TEST"
+            ]
+           ]
+          },
+          {
+           "Fn::Join": [
+            "",
+            [
+             "arn:",
+             {
+              "Ref": "AWS::Partition"
+             },
+             ":scheduler:",
+             {
+              "Ref": "AWS::Region"
+             },
+             ":",
+             {
+              "Ref": "AWS::AccountId"
+             },
+             ":schedule/default/PaperPilot-PreOpenRetry-TEST"
+            ]
+           ]
+          },
+          {
+           "Fn::Join": [
+            "",
+            [
+             "arn:",
+             {
+              "Ref": "AWS::Partition"
+             },
+             ":scheduler:",
+             {
+              "Ref": "AWS::Region"
+             },
+             ":",
+             {
+              "Ref": "AWS::AccountId"
+             },
+             ":schedule/default/PaperPilot-PreOpenCheck-TEST"
+            ]
+           ]
+          },
+          {
+           "Fn::Join": [
+            "",
+            [
+             "arn:",
+             {
+              "Ref": "AWS::Partition"
+             },
+             ":scheduler:",
+             {
+              "Ref": "AWS::Region"
+             },
+             ":",
+             {
+              "Ref": "AWS::AccountId"
+             },
+             ":schedule/paperpilot-intraday-paper/paperpilot-intraday-scan"
+            ]
+           ]
+          },
+          {
+           "Fn::Join": [
+            "",
+            [
+             "arn:",
+             {
+              "Ref": "AWS::Partition"
+             },
+             ":scheduler:",
+             {
+              "Ref": "AWS::Region"
+             },
+             ":",
+             {
+              "Ref": "AWS::AccountId"
+             },
+             ":schedule/paperpilot-intraday-paper/paperpilot-intraday-monitor-open"
+            ]
+           ]
+          },
+          {
+           "Fn::Join": [
+            "",
+            [
+             "arn:",
+             {
+              "Ref": "AWS::Partition"
+             },
+             ":scheduler:",
+             {
+              "Ref": "AWS::Region"
+             },
+             ":",
+             {
+              "Ref": "AWS::AccountId"
+             },
+             ":schedule/paperpilot-intraday-paper/paperpilot-intraday-monitor-midday"
+            ]
+           ]
+          },
+          {
+           "Fn::Join": [
+            "",
+            [
+             "arn:",
+             {
+              "Ref": "AWS::Partition"
+             },
+             ":scheduler:",
+             {
+              "Ref": "AWS::Region"
+             },
+             ":",
+             {
+              "Ref": "AWS::AccountId"
+             },
+             ":schedule/paperpilot-intraday-paper/paperpilot-intraday-monitor-late"
+            ]
+           ]
+          },
+          {
+           "Fn::Join": [
+            "",
+            [
+             "arn:",
+             {
+              "Ref": "AWS::Partition"
+             },
+             ":scheduler:",
+             {
+              "Ref": "AWS::Region"
+             },
+             ":",
+             {
+              "Ref": "AWS::AccountId"
+             },
+             ":schedule/paperpilot-intraday-paper/paperpilot-intraday-early-exit"
+            ]
+           ]
+          },
+          {
+           "Fn::Join": [
+            "",
+            [
+             "arn:",
+             {
+              "Ref": "AWS::Partition"
+             },
+             ":scheduler:",
+             {
+              "Ref": "AWS::Region"
+             },
+             ":",
+             {
+              "Ref": "AWS::AccountId"
+             },
+             ":schedule/paperpilot-intraday-paper/paperpilot-intraday-regular-exit"
+            ]
+           ]
+          },
+          {
+           "Fn::Join": [
+            "",
+            [
+             "arn:",
+             {
+              "Ref": "AWS::Partition"
+             },
+             ":scheduler:",
+             {
+              "Ref": "AWS::Region"
+             },
+             ":",
+             {
+              "Ref": "AWS::AccountId"
+             },
+             ":schedule/paperpilot-intraday-paper/paperpilot-intraday-early-flat-check"
+            ]
+           ]
+          },
+          {
+           "Fn::Join": [
+            "",
+            [
+             "arn:",
+             {
+              "Ref": "AWS::Partition"
+             },
+             ":scheduler:",
+             {
+              "Ref": "AWS::Region"
+             },
+             ":",
+             {
+              "Ref": "AWS::AccountId"
+             },
+             ":schedule/paperpilot-intraday-paper/paperpilot-intraday-regular-flat-check"
+            ]
+           ]
+          },
+          {
+           "Fn::Join": [
+            "",
+            [
+             "arn:",
+             {
+              "Ref": "AWS::Partition"
+             },
+             ":scheduler:",
+             {
+              "Ref": "AWS::Region"
+             },
+             ":",
+             {
+              "Ref": "AWS::AccountId"
+             },
+             ":schedule/paperpilot-intraday-paper/paperpilot-intraday-missed-scan-check"
+            ]
+           ]
+          }
+         ],
+         "Sid": "BotSchedules"
+        },
+        {
+         "Action": "iam:PassRole",
+         "Condition": {
+          "StringEquals": {
+           "iam:PassedToService": "scheduler.amazonaws.com"
+          }
+         },
+         "Effect": "Allow",
+         "Resource": [
+          {
+           "Fn::Join": [
+            "",
+            [
+             "arn:",
+             {
+              "Ref": "AWS::Partition"
+             },
+             ":iam::",
+             {
+              "Ref": "AWS::AccountId"
+             },
+             ":role/PaperPilot-SchedulerRole-TEST"
+            ]
+           ]
+          },
+          {
+           "Fn::Join": [
+            "",
+            [
+             "arn:",
+             {
+              "Ref": "AWS::Partition"
+             },
+             ":iam::",
+             {
+              "Ref": "AWS::AccountId"
+             },
+             ":role/PaperPilotIntradaySchedules-SchedulerRole-TEST"
+            ]
+           ]
+          }
+         ],
+         "Sid": "PassSchedulerRoles"
+        },
+        {
+         "Action": [
+          "logs:CreateLogStream",
+          "logs:PutLogEvents"
+         ],
+         "Effect": "Allow",
+         "Resource": [
+          {
+           "Fn::GetAtt": [
+            "OperatorLogs2FF732B9",
+            "Arn"
+           ]
+          },
+          {
+           "Fn::Join": [
+            "",
+            [
+             {
+              "Fn::GetAtt": [
+               "OperatorLogs2FF732B9",
+               "Arn"
+              ]
+             },
+             ":*"
+            ]
+           ]
+          }
+         ],
+         "Sid": "OwnLogs"
+        },
+        {
+         "Action": [
+          "iam:Add*",
+          "iam:Attach*",
+          "iam:Change*",
+          "iam:Create*",
+          "iam:Deactivate*",
+          "iam:Delete*",
+          "iam:Detach*",
+          "iam:Enable*",
+          "iam:Put*",
+          "iam:Remove*",
+          "iam:Reset*",
+          "iam:Resync*",
+          "iam:Set*",
+          "iam:Tag*",
+          "iam:Untag*",
+          "iam:Update*",
+          "iam:Upload*",
+          "sts:*",
+          "secretsmanager:*",
+          "organizations:*",
+          "account:*",
+          "budgets:*",
+          "aws-portal:*",
+          "billing:*",
+          "payments:*",
+          "purchase-orders:*",
+          "tax:*",
+          "ce:Create*",
+          "ce:Delete*",
+          "ce:Update*",
+          "cloudformation:Create*",
+          "cloudformation:Update*",
+          "cloudformation:Delete*",
+          "cloudformation:Execute*",
+          "cloudformation:Set*",
+          "cloudformation:Import*",
+          "cloudformation:Continue*",
+          "cloudformation:Cancel*",
+          "cloudformation:Rollback*",
+          "cloudformation:Signal*",
+          "dynamodb:DeleteTable",
+          "dynamodb:UpdateTable",
+          "dynamodb:DeleteBackup",
+          "dynamodb:UpdateContinuousBackups",
+          "dynamodb:PutItem",
+          "dynamodb:UpdateItem",
+          "dynamodb:DeleteItem",
+          "dynamodb:BatchWriteItem",
+          "dynamodb:TransactWriteItems",
+          "dynamodb:PartiQLDelete",
+          "dynamodb:PartiQLInsert",
+          "dynamodb:PartiQLUpdate",
+          "lambda:CreateFunction",
+          "lambda:DeleteFunction",
+          "lambda:InvokeFunctionUrl",
+          "lambda:InvokeAsync",
+          "lambda:UpdateFunctionConfiguration",
+          "lambda:PutFunctionConcurrency",
+          "lambda:DeleteFunctionConcurrency",
+          "lambda:AddPermission",
+          "lambda:RemovePermission",
+          "lambda:CreateFunctionUrlConfig",
+          "lambda:UpdateFunctionUrlConfig",
+          "lambda:DeleteFunctionUrlConfig",
+          "lambda:CreateAlias",
+          "lambda:UpdateAlias",
+          "lambda:DeleteAlias",
+          "lambda:CreateEventSourceMapping",
+          "lambda:UpdateEventSourceMapping",
+          "lambda:PutProvisionedConcurrencyConfig",
+          "lambda:PublishVersion",
+          "lambda:PutFunctionEventInvokeConfig",
+          "lambda:UpdateFunctionEventInvokeConfig",
+          "lambda:DeleteFunctionEventInvokeConfig",
+          "scheduler:CreateSchedule",
+          "scheduler:DeleteSchedule",
+          "scheduler:CreateScheduleGroup",
+          "scheduler:DeleteScheduleGroup",
+          "scheduler:TagResource",
+          "scheduler:UntagResource",
+          "cloudwatch:PutMetricAlarm",
+          "cloudwatch:DeleteAlarms",
+          "cloudwatch:SetAlarmState",
+          "cloudwatch:DisableAlarmActions",
+          "cloudwatch:PutCompositeAlarm",
+          "sns:DeleteTopic",
+          "sns:Unsubscribe",
+          "sns:SetTopicAttributes",
+          "sns:RemovePermission",
+          "logs:DeleteLogGroup",
+          "logs:DeleteLogStream",
+          "logs:PutRetentionPolicy",
+          "logs:DeleteRetentionPolicy",
+          "cloudtrail:StopLogging",
+          "cloudtrail:DeleteTrail",
+          "cloudtrail:UpdateTrail",
+          "cloudtrail:PutEventSelectors",
+          "lambda:UpdateFunctionCode",
+          "lambda:InvokeFunction"
+         ],
+         "Effect": "Deny",
+         "Resource": "*",
+         "Sid": "DenyOutright"
+        },
+        {
+         "Action": [
+          "ssm:PutParameter",
+          "ssm:DeleteParameter",
+          "ssm:DeleteParameters",
+          "ssm:LabelParameterVersion",
+          "ssm:UnlabelParameterVersion",
+          "ssm:AddTagsToResource",
+          "ssm:RemoveTagsFromResource"
+         ],
+         "Effect": "Deny",
+         "Resource": [
+          {
+           "Fn::Join": [
+            "",
+            [
+             "arn:",
+             {
+              "Ref": "AWS::Partition"
+             },
+             ":ssm:",
+             {
+              "Ref": "AWS::Region"
+             },
+             ":",
+             {
+              "Ref": "AWS::AccountId"
+             },
+             ":parameter/paperpilot/kill-switch"
+            ]
+           ]
+          },
+          {
+           "Fn::Join": [
+            "",
+            [
+             "arn:",
+             {
+              "Ref": "AWS::Partition"
+             },
+             ":ssm:",
+             {
+              "Ref": "AWS::Region"
+             },
+             ":",
+             {
+              "Ref": "AWS::AccountId"
+             },
+             ":parameter/paperpilot/intraday/kill-switch"
+            ]
+           ]
+          }
+         ],
+         "Sid": "DenyKillSwitchWrites"
+        },
+        {
+         "Action": "iam:PassRole",
+         "Effect": "Deny",
+         "NotResource": [
+          {
+           "Fn::Join": [
+            "",
+            [
+             "arn:",
+             {
+              "Ref": "AWS::Partition"
+             },
+             ":iam::",
+             {
+              "Ref": "AWS::AccountId"
+             },
+             ":role/PaperPilot-SchedulerRole-TEST"
+            ]
+           ]
+          },
+          {
+           "Fn::Join": [
+            "",
+            [
+             "arn:",
+             {
+              "Ref": "AWS::Partition"
+             },
+             ":iam::",
+             {
+              "Ref": "AWS::AccountId"
+             },
+             ":role/PaperPilotIntradaySchedules-SchedulerRole-TEST"
+            ]
+           ]
+          }
+         ],
+         "Sid": "DenyOtherPassRole"
+        },
+        {
+         "Action": "iam:PassRole",
+         "Condition": {
+          "StringNotEquals": {
+           "iam:PassedToService": "scheduler.amazonaws.com"
+          }
+         },
+         "Effect": "Deny",
+         "Resource": "*",
+         "Sid": "DenyPassRoleElsewhere"
+        }
+       ],
+       "Version": "2012-10-17"
+      },
+      "PolicyName": "Operator"
+     }
+    ]
+   }
+  },
+  "Operator41AE602D": {
+   "Type": "AWS::Lambda::Function",
+   "Properties": {
+    "Architectures": [
+     "arm64"
+    ],
+    "Code": {
+     "S3Bucket": {
+      "Fn::Sub": "cdk-hnb659fds-assets-${AWS::AccountId}-${AWS::Region}"
+     },
+     "S3Key": "asset.zip"
+    },
+    "Description": "PaperPilot agent operator: the agent's only write; turns bot schedules on or off within fixed rules",
+    "Environment": {
+     "Variables": {
+      "SCHEDULES": {
+       "Fn::Join": [
+        "",
+        [
+         "[{\\\"group\\\":\\\"default\\\",\\\"role_arn\\\":\\\"arn:",
+         {
+          "Ref": "AWS::Partition"
+         },
+         ":iam::",
+         {
+          "Ref": "AWS::AccountId"
+         },
+         ":role/PaperPilot-SchedulerRole-TEST\\\",\\\"target_arn\\\":\\\"arn:",
+         {
+          "Ref": "AWS::Partition"
+         },
+         ":lambda:",
+         {
+          "Ref": "AWS::Region"
+         },
+         ":",
+         {
+          "Ref": "AWS::AccountId"
+         },
+         ":function:PaperPilot-WeeklyPaperTrade-TEST\\\",\\\"timezone\\\":\\\"America/New_York\\\",\\\"event\\\":{},\\\"flexible\\\":{\\\"Mode\\\":\\\"OFF\\\"},\\\"retry\\\":{\\\"MaximumRetryAttempts\\\":2,\\\"MaximumEventAgeInSeconds\\\":3600},\\\"dead_letter\\\":false,\\\"schedules\\\":[[\\\"PaperPilot-AfterClose-TEST\\\",\\\"trade\\\",\\\"cron(15 17 ? * MON-FRI *)\\\"],[\\\"PaperPilot-PreOpenRetry-TEST\\\",\\\"trade\\\",\\\"cron(15 7 ? * * *)\\\"],[\\\"PaperPilot-PreOpenCheck-TEST\\\",\\\"check\\\",\\\"cron(0 8 ? * MON-FRI *)\\\"]]},{\\\"group\\\":\\\"paperpilot-intraday-paper\\\",\\\"role_arn\\\":\\\"arn:",
+         {
+          "Ref": "AWS::Partition"
+         },
+         ":iam::",
+         {
+          "Ref": "AWS::AccountId"
+         },
+         ":role/PaperPilotIntradaySchedules-SchedulerRole-TEST\\\",\\\"target_function_arn\\\":\\\"arn:",
+         {
+          "Ref": "AWS::Partition"
+         },
+         ":lambda:",
+         {
+          "Ref": "AWS::Region"
+         },
+         ":",
+         {
+          "Ref": "AWS::AccountId"
+         },
+         ":function:paperpilot-intraday-paper\\\",\\\"timezone\\\":\\\"America/New_York\\\",\\\"event\\\":{\\\"workflow\\\":\\\"paperpilot-intraday-paper-v1\\\",\\\"scheduled_at\\\":\\\"<aws.scheduler.scheduled-time>\\\"},\\\"flexible\\\":{\\\"Mode\\\":\\\"OFF\\\"},\\\"retry\\\":{\\\"MaximumRetryAttempts\\\":0,\\\"MaximumEventAgeInSeconds\\\":60},\\\"dead_letter\\\":true,\\\"schedules\\\":[[\\\"paperpilot-intraday-scan\\\",\\\"scan\\\",\\\"cron(45 9 ? * MON-FRI *)\\\"],[\\\"paperpilot-intraday-monitor-open\\\",\\\"monitor\\\",\\\"cron(46-59 9 ? * MON-FRI *)\\\"],[\\\"paperpilot-intraday-monitor-midday\\\",\\\"monitor\\\",\\\"cron(* 10-14 ? * MON-FRI *)\\\"],[\\\"paperpilot-intraday-monitor-late\\\",\\\"monitor\\\",\\\"cron(0-54 15 ? * MON-FRI *)\\\"],[\\\"paperpilot-intraday-early-exit\\\",\\\"exit\\\",\\\"cron(55 12 ? * MON-FRI *)\\\"],[\\\"paperpilot-intraday-regular-exit\\\",\\\"exit\\\",\\\"cron(55 15 ? * MON-FRI *)\\\"],[\\\"paperpilot-intraday-early-flat-check\\\",\\\"flat_check\\\",\\\"cron(10 13 ? * MON-FRI *)\\\"],[\\\"paperpilot-intraday-regular-flat-check\\\",\\\"flat_check\\\",\\\"cron(10 16 ? * MON-FRI *)\\\"],[\\\"paperpilot-intraday-missed-scan-check\\\",\\\"missed_scan\\\",\\\"cron(0 10 ? * MON-FRI *)\\\"]]}]"
+        ]
+       ]
+      },
+      "MIN_INTERVAL_SECONDS": "600",
+      "SERIALIZED": "true"
+     }
+    },
+    "FunctionName": "paperpilot-agent-operator",
+    "Handler": "handler.handler",
+    "LoggingConfig": {
+     "LogGroup": {
+      "Ref": "OperatorLogs2FF732B9"
+     }
+    },
+    "MemorySize": 128,
+    "ReservedConcurrentExecutions": 1,
+    "Role": {
+     "Fn::GetAtt": [
+      "OperatorRole6A7B6B68",
+      "Arn"
+     ]
+    },
+    "Runtime": "python3.13",
+    "Timeout": 30
+   },
+   "DependsOn": [
+    "OperatorRole6A7B6B68"
+   ]
+  },
+  "OperatorEventInvokeConfigCE09E98C": {
+   "Type": "AWS::Lambda::EventInvokeConfig",
+   "Properties": {
+    "FunctionName": {
+     "Ref": "Operator41AE602D"
+    },
+    "MaximumRetryAttempts": 0,
+    "Qualifier": "$LATEST"
+   }
+  },
+  "AgentUser4A9AC354": {
+   "Type": "AWS::IAM::User",
+   "Properties": {
+    "UserName": "paperpilot-local-agent"
+   }
+  },
+  "AgentRoleF4A42D6B": {
+   "Type": "AWS::IAM::Role",
+   "Properties": {
+    "AssumeRolePolicyDocument": {
+     "Statement": [
+      {
+       "Action": "sts:AssumeRole",
+       "Effect": "Allow",
+       "Principal": {
+        "AWS": {
+         "Fn::GetAtt": [
+          "AgentUser4A9AC354",
+          "Arn"
+         ]
+        }
+       }
+      }
+     ],
+     "Version": "2012-10-17"
+    },
+    "Description": "PaperPilot local agent: read the stacks; its only write is invoking the operator",
+    "MaxSessionDuration": 3600,
+    "Policies": [
+     {
+      "PolicyDocument": {
+       "Statement": [
+        {
+         "Action": [
+          "cloudformation:DescribeStacks",
+          "cloudformation:DescribeStackResource",
+          "cloudformation:DescribeStackResources",
+          "cloudformation:ListStackResources",
+          "cloudformation:DescribeStackEvents",
+          "cloudformation:GetTemplate",
+          "cloudformation:GetTemplateSummary",
+          "cloudformation:ListChangeSets",
+          "cloudformation:DescribeChangeSet"
+         ],
+         "Effect": "Allow",
+         "Resource": {
+          "Fn::Join": [
+           "",
+           [
+            "arn:",
+            {
+             "Ref": "AWS::Partition"
+            },
+            ":cloudformation:",
+            {
+             "Ref": "AWS::Region"
+            },
+            ":",
+            {
+             "Ref": "AWS::AccountId"
+            },
+            ":stack/PaperPilot*/*"
+           ]
+          ]
+         },
+         "Sid": "ReadStacks"
+        },
+        {
+         "Action": [
+          "cloudformation:ListStacks",
+          "lambda:ListFunctions",
+          "scheduler:ListSchedules",
+          "scheduler:ListScheduleGroups",
+          "cloudwatch:DescribeAlarms",
+          "cloudwatch:DescribeAlarmHistory",
+          "cloudwatch:GetMetricData",
+          "cloudwatch:GetMetricStatistics",
+          "cloudwatch:ListMetrics",
+          "logs:DescribeLogGroups",
+          "logs:GetQueryResults",
+          "logs:StopQuery"
+         ],
+         "Effect": "Allow",
+         "Resource": "*",
+         "Sid": "ListOnly"
+        },
+        {
+         "Action": [
+          "lambda:GetFunction",
+          "lambda:GetFunctionConfiguration",
+          "lambda:ListVersionsByFunction",
+          "lambda:ListAliases",
+          "lambda:GetPolicy",
+          "lambda:GetFunctionConcurrency",
+          "lambda:GetFunctionEventInvokeConfig",
+          "lambda:ListFunctionEventInvokeConfigs"
+         ],
+         "Effect": "Allow",
+         "Resource": [
+          {
+           "Fn::Join": [
+            "",
+            [
+             "arn:",
+             {
+              "Ref": "AWS::Partition"
+             },
+             ":lambda:",
+             {
+              "Ref": "AWS::Region"
+             },
+             ":",
+             {
+              "Ref": "AWS::AccountId"
+             },
+             ":function:PaperPilot-WeeklyPaperTrade-TEST"
+            ]
+           ]
+          },
+          {
+           "Fn::Join": [
+            "",
+            [
+             "arn:",
+             {
+              "Ref": "AWS::Partition"
+             },
+             ":lambda:",
+             {
+              "Ref": "AWS::Region"
+             },
+             ":",
+             {
+              "Ref": "AWS::AccountId"
+             },
+             ":function:PaperPilot-WeeklyPaperTrade-TEST:*"
+            ]
+           ]
+          },
+          {
+           "Fn::Join": [
+            "",
+            [
+             "arn:",
+             {
+              "Ref": "AWS::Partition"
+             },
+             ":lambda:",
+             {
+              "Ref": "AWS::Region"
+             },
+             ":",
+             {
+              "Ref": "AWS::AccountId"
+             },
+             ":function:paperpilot-intraday-paper"
+            ]
+           ]
+          },
+          {
+           "Fn::Join": [
+            "",
+            [
+             "arn:",
+             {
+              "Ref": "AWS::Partition"
+             },
+             ":lambda:",
+             {
+              "Ref": "AWS::Region"
+             },
+             ":",
+             {
+              "Ref": "AWS::AccountId"
+             },
+             ":function:paperpilot-intraday-paper:*"
+            ]
+           ]
+          },
+          {
+           "Fn::Join": [
+            "",
+            [
+             "arn:",
+             {
+              "Ref": "AWS::Partition"
+             },
+             ":lambda:",
+             {
+              "Ref": "AWS::Region"
+             },
+             ":",
+             {
+              "Ref": "AWS::AccountId"
+             },
+             ":function:paperpilot-agent-operator"
+            ]
+           ]
+          },
+          {
+           "Fn::Join": [
+            "",
+            [
+             "arn:",
+             {
+              "Ref": "AWS::Partition"
+             },
+             ":lambda:",
+             {
+              "Ref": "AWS::Region"
+             },
+             ":",
+             {
+              "Ref": "AWS::AccountId"
+             },
+             ":function:paperpilot-agent-operator:*"
+            ]
+           ]
+          }
+         ],
+         "Sid": "ReadBots"
+        },
+        {
+         "Action": "lambda:InvokeFunction",
+         "Effect": "Allow",
+         "Resource": {
+          "Fn::Join": [
+           "",
+           [
+            "arn:",
+            {
+             "Ref": "AWS::Partition"
+            },
+            ":lambda:",
+            {
+             "Ref": "AWS::Region"
+            },
+            ":",
+            {
+             "Ref": "AWS::AccountId"
+            },
+            ":function:paperpilot-agent-operator"
+           ]
+          ]
+         },
+         "Sid": "InvokeOperator"
+        },
+        {
+         "Action": [
+          "scheduler:GetSchedule",
+          "scheduler:GetScheduleGroup"
+         ],
+         "Effect": "Allow",
+         "Resource": [
+          {
+           "Fn::Join": [
+            "",
+            [
+             "arn:",
+             {
+              "Ref": "AWS::Partition"
+             },
+             ":scheduler:",
+             {
+              "Ref": "AWS::Region"
+             },
+             ":",
+             {
+              "Ref": "AWS::AccountId"
+             },
+             ":schedule/default/*"
+            ]
+           ]
+          },
+          {
+           "Fn::Join": [
+            "",
+            [
+             "arn:",
+             {
+              "Ref": "AWS::Partition"
+             },
+             ":scheduler:",
+             {
+              "Ref": "AWS::Region"
+             },
+             ":",
+             {
+              "Ref": "AWS::AccountId"
+             },
+             ":schedule/paperpilot-intraday-paper/*"
+            ]
+           ]
+          },
+          {
+           "Fn::Join": [
+            "",
+            [
+             "arn:",
+             {
+              "Ref": "AWS::Partition"
+             },
+             ":scheduler:",
+             {
+              "Ref": "AWS::Region"
+             },
+             ":",
+             {
+              "Ref": "AWS::AccountId"
+             },
+             ":schedule-group/default"
+            ]
+           ]
+          },
+          {
+           "Fn::Join": [
+            "",
+            [
+             "arn:",
+             {
+              "Ref": "AWS::Partition"
+             },
+             ":scheduler:",
+             {
+              "Ref": "AWS::Region"
+             },
+             ":",
+             {
+              "Ref": "AWS::AccountId"
+             },
+             ":schedule-group/paperpilot-intraday-paper"
+            ]
+           ]
+          }
+         ],
+         "Sid": "ReadSchedules"
+        },
+        {
+         "Action": [
+          "dynamodb:DescribeTable",
+          "dynamodb:GetItem",
+          "dynamodb:BatchGetItem",
+          "dynamodb:Query",
+          "dynamodb:Scan"
+         ],
+         "Effect": "Allow",
+         "Resource": [
+          {
+           "Fn::Join": [
+            "",
+            [
+             "arn:",
+             {
+              "Ref": "AWS::Partition"
+             },
+             ":dynamodb:",
+             {
+              "Ref": "AWS::Region"
+             },
+             ":",
+             {
+              "Ref": "AWS::AccountId"
+             },
+             ":table/PaperPilot-AuditTable-TEST"
+            ]
+           ]
+          },
+          {
+           "Fn::Join": [
+            "",
+            [
+             "arn:",
+             {
+              "Ref": "AWS::Partition"
+             },
+             ":dynamodb:",
+             {
+              "Ref": "AWS::Region"
+             },
+             ":",
+             {
+              "Ref": "AWS::AccountId"
+             },
+             ":table/PaperPilot-AuditTable-TEST/index/*"
+            ]
+           ]
+          },
+          {
+           "Fn::Join": [
+            "",
+            [
+             "arn:",
+             {
+              "Ref": "AWS::Partition"
+             },
+             ":dynamodb:",
+             {
+              "Ref": "AWS::Region"
+             },
+             ":",
+             {
+              "Ref": "AWS::AccountId"
+             },
+             ":table/PaperPilotIntradayWorker-StateTable-TEST"
+            ]
+           ]
+          },
+          {
+           "Fn::Join": [
+            "",
+            [
+             "arn:",
+             {
+              "Ref": "AWS::Partition"
+             },
+             ":dynamodb:",
+             {
+              "Ref": "AWS::Region"
+             },
+             ":",
+             {
+              "Ref": "AWS::AccountId"
+             },
+             ":table/PaperPilotIntradayWorker-StateTable-TEST/index/*"
+            ]
+           ]
+          }
+         ],
+         "Sid": "ReadBotTables"
+        },
+        {
+         "Action": [
+          "ssm:GetParameter",
+          "ssm:GetParameterHistory"
+         ],
+         "Effect": "Allow",
+         "Resource": [
+          {
+           "Fn::Join": [
+            "",
+            [
+             "arn:",
+             {
+              "Ref": "AWS::Partition"
+             },
+             ":ssm:",
+             {
+              "Ref": "AWS::Region"
+             },
+             ":",
+             {
+              "Ref": "AWS::AccountId"
+             },
+             ":parameter/paperpilot/kill-switch"
+            ]
+           ]
+          },
+          {
+           "Fn::Join": [
+            "",
+            [
+             "arn:",
+             {
+              "Ref": "AWS::Partition"
+             },
+             ":ssm:",
+             {
+              "Ref": "AWS::Region"
+             },
+             ":",
+             {
+              "Ref": "AWS::AccountId"
+             },
+             ":parameter/paperpilot/intraday/kill-switch"
+            ]
+           ]
+          }
+         ],
+         "Sid": "ReadKillSwitches"
+        },
+        {
+         "Action": [
+          "logs:DescribeLogStreams",
+          "logs:GetLogEvents",
+          "logs:FilterLogEvents",
+          "logs:StartQuery"
+         ],
+         "Effect": "Allow",
+         "Resource": [
+          {
+           "Fn::Join": [
+            "",
+            [
+             "arn:",
+             {
+              "Ref": "AWS::Partition"
+             },
+             ":logs:",
+             {
+              "Ref": "AWS::Region"
+             },
+             ":",
+             {
+              "Ref": "AWS::AccountId"
+             },
+             ":log-group:PaperPilot*"
+            ]
+           ]
+          },
+          {
+           "Fn::Join": [
+            "",
+            [
+             "arn:",
+             {
+              "Ref": "AWS::Partition"
+             },
+             ":logs:",
+             {
+              "Ref": "AWS::Region"
+             },
+             ":",
+             {
+              "Ref": "AWS::AccountId"
+             },
+             ":log-group:PaperPilot*:*"
+            ]
+           ]
+          }
+         ],
+         "Sid": "ReadLogs"
+        },
+        {
+         "Action": [
+          "iam:Add*",
+          "iam:Attach*",
+          "iam:Change*",
+          "iam:Create*",
+          "iam:Deactivate*",
+          "iam:Delete*",
+          "iam:Detach*",
+          "iam:Enable*",
+          "iam:Put*",
+          "iam:Remove*",
+          "iam:Reset*",
+          "iam:Resync*",
+          "iam:Set*",
+          "iam:Tag*",
+          "iam:Untag*",
+          "iam:Update*",
+          "iam:Upload*",
+          "sts:*",
+          "secretsmanager:*",
+          "organizations:*",
+          "account:*",
+          "budgets:*",
+          "aws-portal:*",
+          "billing:*",
+          "payments:*",
+          "purchase-orders:*",
+          "tax:*",
+          "ce:Create*",
+          "ce:Delete*",
+          "ce:Update*",
+          "cloudformation:Create*",
+          "cloudformation:Update*",
+          "cloudformation:Delete*",
+          "cloudformation:Execute*",
+          "cloudformation:Set*",
+          "cloudformation:Import*",
+          "cloudformation:Continue*",
+          "cloudformation:Cancel*",
+          "cloudformation:Rollback*",
+          "cloudformation:Signal*",
+          "dynamodb:DeleteTable",
+          "dynamodb:UpdateTable",
+          "dynamodb:DeleteBackup",
+          "dynamodb:UpdateContinuousBackups",
+          "dynamodb:PutItem",
+          "dynamodb:UpdateItem",
+          "dynamodb:DeleteItem",
+          "dynamodb:BatchWriteItem",
+          "dynamodb:TransactWriteItems",
+          "dynamodb:PartiQLDelete",
+          "dynamodb:PartiQLInsert",
+          "dynamodb:PartiQLUpdate",
+          "lambda:CreateFunction",
+          "lambda:DeleteFunction",
+          "lambda:InvokeFunctionUrl",
+          "lambda:InvokeAsync",
+          "lambda:UpdateFunctionConfiguration",
+          "lambda:PutFunctionConcurrency",
+          "lambda:DeleteFunctionConcurrency",
+          "lambda:AddPermission",
+          "lambda:RemovePermission",
+          "lambda:CreateFunctionUrlConfig",
+          "lambda:UpdateFunctionUrlConfig",
+          "lambda:DeleteFunctionUrlConfig",
+          "lambda:CreateAlias",
+          "lambda:UpdateAlias",
+          "lambda:DeleteAlias",
+          "lambda:CreateEventSourceMapping",
+          "lambda:UpdateEventSourceMapping",
+          "lambda:PutProvisionedConcurrencyConfig",
+          "lambda:PublishVersion",
+          "lambda:PutFunctionEventInvokeConfig",
+          "lambda:UpdateFunctionEventInvokeConfig",
+          "lambda:DeleteFunctionEventInvokeConfig",
+          "scheduler:CreateSchedule",
+          "scheduler:DeleteSchedule",
+          "scheduler:CreateScheduleGroup",
+          "scheduler:DeleteScheduleGroup",
+          "scheduler:TagResource",
+          "scheduler:UntagResource",
+          "cloudwatch:PutMetricAlarm",
+          "cloudwatch:DeleteAlarms",
+          "cloudwatch:SetAlarmState",
+          "cloudwatch:DisableAlarmActions",
+          "cloudwatch:PutCompositeAlarm",
+          "sns:DeleteTopic",
+          "sns:Unsubscribe",
+          "sns:SetTopicAttributes",
+          "sns:RemovePermission",
+          "logs:DeleteLogGroup",
+          "logs:DeleteLogStream",
+          "logs:PutRetentionPolicy",
+          "logs:DeleteRetentionPolicy",
+          "cloudtrail:StopLogging",
+          "cloudtrail:DeleteTrail",
+          "cloudtrail:UpdateTrail",
+          "cloudtrail:PutEventSelectors",
+          "lambda:UpdateFunctionCode",
+          "scheduler:UpdateSchedule",
+          "iam:PassRole"
+         ],
+         "Effect": "Deny",
+         "Resource": "*",
+         "Sid": "DenyOutright"
+        },
+        {
+         "Action": "lambda:InvokeFunction",
+         "Effect": "Deny",
+         "NotResource": {
+          "Fn::Join": [
+           "",
+           [
+            "arn:",
+            {
+             "Ref": "AWS::Partition"
+            },
+            ":lambda:",
+            {
+             "Ref": "AWS::Region"
+            },
+            ":",
+            {
+             "Ref": "AWS::AccountId"
+            },
+            ":function:paperpilot-agent-operator"
+           ]
+          ]
+         },
+         "Sid": "DenyInvokeExceptOperator"
+        },
+        {
+         "Action": [
+          "ssm:PutParameter",
+          "ssm:DeleteParameter",
+          "ssm:DeleteParameters",
+          "ssm:LabelParameterVersion",
+          "ssm:UnlabelParameterVersion",
+          "ssm:AddTagsToResource",
+          "ssm:RemoveTagsFromResource"
+         ],
+         "Effect": "Deny",
+         "Resource": [
+          {
+           "Fn::Join": [
+            "",
+            [
+             "arn:",
+             {
+              "Ref": "AWS::Partition"
+             },
+             ":ssm:",
+             {
+              "Ref": "AWS::Region"
+             },
+             ":",
+             {
+              "Ref": "AWS::AccountId"
+             },
+             ":parameter/paperpilot/kill-switch"
+            ]
+           ]
+          },
+          {
+           "Fn::Join": [
+            "",
+            [
+             "arn:",
+             {
+              "Ref": "AWS::Partition"
+             },
+             ":ssm:",
+             {
+              "Ref": "AWS::Region"
+             },
+             ":",
+             {
+              "Ref": "AWS::AccountId"
+             },
+             ":parameter/paperpilot/intraday/kill-switch"
+            ]
+           ]
+          }
+         ],
+         "Sid": "DenyKillSwitchWrites"
+        }
+       ],
+       "Version": "2012-10-17"
+      },
+      "PolicyName": "PaperPilotAgent"
+     }
+    ],
+    "RoleName": "PaperPilotLocalAgent"
+   }
+  },
+  "AgentUserAssumeRoleB0AECFEA": {
+   "Type": "AWS::IAM::Policy",
+   "Properties": {
+    "PolicyDocument": {
+     "Statement": [
+      {
+       "Action": "sts:AssumeRole",
+       "Effect": "Allow",
+       "Resource": {
+        "Fn::GetAtt": [
+         "AgentRoleF4A42D6B",
+         "Arn"
+        ]
+       }
+      }
+     ],
+     "Version": "2012-10-17"
+    },
+    "PolicyName": "AgentUserAssumeRoleB0AECFEA",
+    "Users": [
+     {
+      "Ref": "AgentUser4A9AC354"
+     }
+    ]
+   }
+  },
+  "FreezePolicy2388B709": {
+   "Type": "AWS::IAM::ManagedPolicy",
+   "Properties": {
+    "Description": "Attached by the PaperPilot budget action: freezes the local agent's credentials",
+    "ManagedPolicyName": "PaperPilotLocalAgentFreeze",
+    "Path": "/",
+    "PolicyDocument": {
+     "Statement": [
+      {
+       "Action": "*",
+       "Effect": "Deny",
+       "Resource": "*",
+       "Sid": "FreezeEverything"
+      }
+     ],
+     "Version": "2012-10-17"
+    }
+   }
+  },
+  "BudgetActionRoleA473BB3A": {
+   "Type": "AWS::IAM::Role",
+   "Properties": {
+    "AssumeRolePolicyDocument": {
+     "Statement": [
+      {
+       "Action": "sts:AssumeRole",
+       "Condition": {
+        "StringEquals": {
+         "aws:SourceAccount": {
+          "Ref": "AWS::AccountId"
+         }
+        }
+       },
+       "Effect": "Allow",
+       "Principal": {
+        "Service": "budgets.amazonaws.com"
+       }
+      }
+     ],
+     "Version": "2012-10-17"
+    },
+    "Description": "Lets AWS Budgets attach the freeze policy to the local agent, and nothing else",
+    "Policies": [
+     {
+      "PolicyDocument": {
+       "Statement": [
+        {
+         "Action": [
+          "iam:AttachRolePolicy",
+          "iam:DetachRolePolicy"
+         ],
+         "Condition": {
+          "ArnEquals": {
+           "iam:PolicyARN": {
+            "Ref": "FreezePolicy2388B709"
+           }
+          }
+         },
+         "Effect": "Allow",
+         "Resource": {
+          "Fn::GetAtt": [
+           "AgentRoleF4A42D6B",
+           "Arn"
+          ]
+         }
+        },
+        {
+         "Action": [
+          "iam:AttachUserPolicy",
+          "iam:DetachUserPolicy"
+         ],
+         "Condition": {
+          "ArnEquals": {
+           "iam:PolicyARN": {
+            "Ref": "FreezePolicy2388B709"
+           }
+          }
+         },
+         "Effect": "Allow",
+         "Resource": {
+          "Fn::GetAtt": [
+           "AgentUser4A9AC354",
+           "Arn"
+          ]
+         }
+        }
+       ],
+       "Version": "2012-10-17"
+      },
+      "PolicyName": "AttachFreezeOnly"
+     }
+    ]
+   }
+  },
+  "MonthlyBudget": {
+   "Type": "AWS::Budgets::Budget",
+   "Properties": {
+    "Budget": {
+     "BudgetLimit": {
+      "Amount": 50,
+      "Unit": "USD"
+     },
+     "BudgetName": "PaperPilotMonthly",
+     "BudgetType": "COST",
+     "TimeUnit": "MONTHLY"
+    },
+    "NotificationsWithSubscribers": [
+     {
+      "Notification": {
+       "ComparisonOperator": "GREATER_THAN",
+       "NotificationType": "ACTUAL",
+       "Threshold": 80,
+       "ThresholdType": "PERCENTAGE"
+      },
+      "Subscribers": [
+       {
+        "Address": "alerts@example.com",
+        "SubscriptionType": "EMAIL"
+       }
+      ]
+     },
+     {
+      "Notification": {
+       "ComparisonOperator": "GREATER_THAN",
+       "NotificationType": "ACTUAL",
+       "Threshold": 100,
+       "ThresholdType": "PERCENTAGE"
+      },
+      "Subscribers": [
+       {
+        "Address": "alerts@example.com",
+        "SubscriptionType": "EMAIL"
+       }
+      ]
+     }
+    ]
+   }
+  },
+  "FreezeAgentAction": {
+   "Type": "AWS::Budgets::BudgetsAction",
+   "Properties": {
+    "ActionThreshold": {
+     "Type": "PERCENTAGE",
+     "Value": 100
+    },
+    "ActionType": "APPLY_IAM_POLICY",
+    "ApprovalModel": "AUTOMATIC",
+    "BudgetName": "PaperPilotMonthly",
+    "Definition": {
+     "IamActionDefinition": {
+      "PolicyArn": {
+       "Ref": "FreezePolicy2388B709"
+      },
+      "Roles": [
+       {
+        "Ref": "AgentRoleF4A42D6B"
+       }
+      ],
+      "Users": [
+       {
+        "Ref": "AgentUser4A9AC354"
+       }
+      ]
+     }
+    },
+    "ExecutionRoleArn": {
+     "Fn::GetAtt": [
+      "BudgetActionRoleA473BB3A",
+      "Arn"
+     ]
+    },
+    "NotificationType": "ACTUAL",
+    "Subscribers": [
+     {
+      "Address": "alerts@example.com",
+      "Type": "EMAIL"
+     }
+    ]
+   },
+   "DependsOn": [
+    "MonthlyBudget"
+   ]
+  }
+ },
+ "Outputs": {
+  "AgentUserName": {
+   "Value": {
+    "Ref": "AgentUser4A9AC354"
+   }
+  },
+  "AgentRoleArn": {
+   "Value": {
+    "Fn::GetAtt": [
+     "AgentRoleF4A42D6B",
+     "Arn"
+    ]
+   }
+  },
+  "FreezePolicyArn": {
+   "Value": {
+    "Ref": "FreezePolicy2388B709"
+   }
+  },
+  "BudgetName": {
+   "Value": "PaperPilotMonthly"
+  },
+  "OperatorFunctionName": {
+   "Value": {
+    "Ref": "Operator41AE602D"
+   }
+  }
+ },
+ "Parameters": {
+  "BootstrapVersion": {
+   "Type": "AWS::SSM::Parameter::Value<String>",
+   "Default": "/cdk-bootstrap/hnb659fds/version",
+   "Description": "Version of the CDK Bootstrap resources in this environment, automatically retrieved from SSM Parameter Store. [cdk:skip]"
+  }
+ },
+ "Rules": {
+  "CheckBootstrapVersion": {
+   "Assertions": [
+    {
+     "Assert": {
+      "Fn::Not": [
+       {
+        "Fn::Contains": [
+         [
+          "1",
+          "2",
+          "3",
+          "4",
+          "5"
+         ],
+         {
+          "Ref": "BootstrapVersion"
+         }
+        ]
+       }
+      ]
+     },
+     "AssertDescription": "CDK bootstrap stack version 6 required. Please run 'cdk bootstrap' with a recent version of the CDK CLI."
+    }
+   ]
+  }
+ }
+}

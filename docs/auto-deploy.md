@@ -23,6 +23,13 @@ Nothing touches AWS until you set the repository variable `AUTO_DEPLOY`:
   **create**: with `AUTO_DEPLOY=deploy`, the first merge after those variables are set
   creates the page bucket, CloudFront, the Cognito sign-in, the HTTP API, its Lambdas
   and their IAM roles. Later merges update it. See "The dashboard stack" below.
+- Also deploys `PaperPilotAgentAccess`, the local agent's fenced access, once the
+  `AGENT_*` variables are set (see `docs/agent-access.md`). The pipeline may create it too,
+  but only adds and in-place changes run, its whole template is checked first, and it
+  never makes an access key. Before setting the variables, add
+  `arn:aws:cloudformation:us-west-2:ACCOUNT_ID:stack/PaperPilotAgentAccess/*` to the
+  `PaperPilotGitHubDeploy` role's stack-reading statement, as for the dashboard, or the
+  run stops with AccessDenied. The freeze test and the agent's key stay by hand.
 - Never deploys `PaperPilotIntradaySchedules`: an update can switch enabled
   schedules back to disabled. Deploy it by hand, as in `docs/pp6-intraday-schedules.md`.
   A new worker version is published on each worker deploy, but the schedules keep

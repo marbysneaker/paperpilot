@@ -52,7 +52,8 @@ if [[ "$2" == "deploy" ]]; then echo "$3" > "$FAKE_DIR/executing"; fi
 '''
 
 
-def run(tmp_path, mode, env_over, statuses=None, denied=(), diffs=None, final="CREATE_COMPLETE"):
+def run(tmp_path, mode, env_over, statuses=None, denied=(), diffs=None, final="CREATE_COMPLETE",
+        new_stack="PaperPilotDashboard", template_path=None):
     fake = tmp_path / "fake"
     bin_dir = tmp_path / "bin"
     fake.mkdir()
@@ -67,7 +68,7 @@ def run(tmp_path, mode, env_over, statuses=None, denied=(), diffs=None, final="C
         (fake / f"denied-{stack}").write_text("")
     for stack, text in (diffs or {}).items():
         (fake / f"diff-{stack}.txt").write_text(text)
-    template = json.loads((FIXTURES / "dashboard" / "template.json").read_text())
+    template = json.loads((template_path or FIXTURES / "dashboard" / "template.json").read_text())
     (fake / "template.json").write_text(json.dumps(json.dumps(template)))  # TemplateBody as a JSON string
     cs_id = (f"arn:aws:cloudformation:us-west-2:{ACCOUNT}:changeSet/paperpilot-ci-1-1/"
              "11111111-2222-3333-4444-555555555555")
@@ -75,8 +76,8 @@ def run(tmp_path, mode, env_over, statuses=None, denied=(), diffs=None, final="C
                "ResourceType": r["Type"], "Replacement": "False", "Scope": [], "Details": []}}
                for k, r in template["Resources"].items()]
     (fake / "changeset.json").write_text(json.dumps({
-        "StackName": "PaperPilotDashboard", "ChangeSetId": cs_id,
-        "StackId": f"arn:aws:cloudformation:us-west-2:{ACCOUNT}:stack/PaperPilotDashboard/"
+        "StackName": new_stack, "ChangeSetId": cs_id,
+        "StackId": f"arn:aws:cloudformation:us-west-2:{ACCOUNT}:stack/{new_stack}/"
                    "66666666-7777-8888-9999-000000000000",
         "Status": "CREATE_COMPLETE", "ExecutionStatus": "AVAILABLE", "Changes": changes}))
     env = {
@@ -157,3 +158,68 @@ def test_dashboard_joins_the_default_list_only_when_set_up(tmp_path):
     r, log = run(tmp_path / "b", "diff", env, statuses=statuses, diffs={**diffs, **DASH_DIFF})
     assert r.returncode == 0, r.stdout + r.stderr
     assert "cdk diff PaperPilotDashboard" in log
+
+
+# ---------------------------------------------------------------- local agent access stack
+
+AGENT_TEMPLATE = FIXTURES / "agent_access" / "template.json"
+# The names match the ones the fixture template was synthesized with.
+AGENT_ENV = {"DEPLOY_STACKS": "PaperPilotAgentAccess", "AGENT_DAILY_FUNCTION": "PaperPilot-WeeklyPaperTrade-TEST",
+             "AGENT_DAILY_SCHEDULES": "PaperPilot-AfterClose-TEST,PaperPilot-PreOpenRetry-TEST,PaperPilot-PreOpenCheck-TEST",
+             "AGENT_DAILY_SCHEDULER_ROLE": "PaperPilot-SchedulerRole-TEST",
+             "AGENT_INTRADAY_SCHEDULER_ROLE": "PaperPilotIntradaySchedules-SchedulerRole-TEST",
+             "DASHBOARD_DAILY_TABLE": "PaperPilot-AuditTable-TEST",
+             "DASHBOARD_INTRADAY_TABLE": "PaperPilotIntradayWorker-StateTable-TEST"}
+
+
+def _agent_diff():
+    t = json.loads(AGENT_TEMPLATE.read_text())
+    lines = ["Stack PaperPilotAgentAccess", "Resources"]
+    lines += [f"[+] {r['Type']} PaperPilotAgentAccess/{k} {k}" for k, r in t["Resources"].items()]
+    return {"PaperPilotAgentAccess": "\n".join(lines) + "\n"}
+
+
+def run_agent(tmp_path, mode, env, other_diffs=None, **kw):
+    return run(tmp_path, mode, env, diffs={**(other_diffs or {}), **_agent_diff()}, new_stack="PaperPilotAgentAccess",
+               template_path=AGENT_TEMPLATE, **kw)
+
+
+def test_new_agent_stack_is_created_after_its_change_set_passes(tmp_path):
+    r, log = run_agent(tmp_path, "deploy", AGENT_ENV)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "this run creates it" in r.stdout and "PaperPilotAgentAccess: CREATE_COMPLETE" in r.stdout
+    assert "bin/paperpilot-agent-access.ts" in log
+    for arg in ("dailyFunction=PaperPilot-WeeklyPaperTrade-TEST", "dailySchedulerRole=PaperPilot-SchedulerRole-TEST",
+                "intradaySchedulerRole=PaperPilotIntradaySchedules-SchedulerRole-TEST",
+                "dailyTable=PaperPilot-AuditTable-TEST", "notifyEmail=alerts@example.com"):
+        assert arg in log, arg
+    assert "iam " not in log and "create-access-key" not in log  # never makes a key
+
+
+def test_agent_stack_for_other_names_than_the_variables_stops(tmp_path):
+    env = {**AGENT_ENV, "AGENT_DAILY_SCHEDULER_ROLE": "SomeOtherRole"}
+    r, log = run_agent(tmp_path, "deploy", env)
+    assert r.returncode == 1 and "two scheduler roles" in r.stdout
+    assert "execute-change-set" not in log
+
+
+def test_agent_stack_needs_its_variables(tmp_path):
+    env = {**AGENT_ENV, "AGENT_INTRADAY_SCHEDULER_ROLE": ""}
+    r, log = run_agent(tmp_path, "diff", env)
+    assert r.returncode != 0 and "AGENT_INTRADAY_SCHEDULER_ROLE" in r.stderr
+    assert "cdk diff" not in log
+
+
+def test_agent_stack_joins_the_default_list_only_when_set_up(tmp_path):
+    statuses = {"PaperPilot": "UPDATE_COMPLETE", "PaperPilotIntradayWorker": "UPDATE_COMPLETE"}
+    diffs = {s: f"Stack {s}\nThere were no differences\n" for s in statuses}
+    base = {"INTRADAY_EXPECTED_ACCOUNT": "PA0TEST000"}
+    (tmp_path / "a").mkdir()
+    r, log = run(tmp_path / "a", "diff", base, statuses=statuses, diffs=diffs)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "PaperPilotAgentAccess" not in log
+    (tmp_path / "b").mkdir()
+    env = {**base, **{k: v for k, v in AGENT_ENV.items() if k != "DEPLOY_STACKS"}}
+    r, log = run_agent(tmp_path / "b", "diff", env, other_diffs=diffs, statuses=statuses)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "cdk diff PaperPilotAgentAccess" in log
