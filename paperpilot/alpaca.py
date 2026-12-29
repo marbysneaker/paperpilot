@@ -4,24 +4,41 @@ Paper only, enforced here: the client accepts exactly one base URL,
 ``PAPER_BASE_URL``, and refuses to construct otherwise. There is no live
 endpoint anywhere in this project. Keys are never printed, logged or included
 in exception messages.
+
+Read calls (HTTP GET) are retried a bounded number of times when Alpaca is busy
+(HTTP 429 or 5xx) or the connection fails before any reply. Anything that can
+change the account (order submits, cancels: every non-GET method) is sent
+exactly once and never retried, so a slow or lost reply can never place or
+cancel an order twice. Timeouts are not retried either, because one retried
+30-second timeout would use up most of a Lambda run.
 """
 
 from __future__ import annotations
 
 import json
 import os
+import random
+import socket
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 PAPER_BASE_URL = "https://paper-api.alpaca.markets"
 KEY_ID_VAR = "APCA_API_KEY_ID"
 SECRET_VAR = "APCA_API_SECRET_KEY"
 BASE_URL_VAR = "APCA_API_BASE_URL"
 TIMEOUT = 30
+
+# Bounded retries for read calls only (see the module docstring).
+READ_ATTEMPTS = 3                      # the first try plus at most two retries
+READ_RETRY_BASE_DELAY = 0.5            # seconds before the first retry, doubled after
+READ_RETRY_MAX_DELAY = 2.0             # cap on any single wait, Retry-After included
+RETRYABLE_HTTP_STATUSES = frozenset({429, 500, 502, 503, 504})
+READ_METHODS = frozenset({"GET"})
 
 
 class PaperOnlyError(RuntimeError):
@@ -30,6 +47,30 @@ class PaperOnlyError(RuntimeError):
 
 class AlpacaError(RuntimeError):
     pass
+
+
+def read_retry_delay(retry_number: int, retry_after: str | None = None) -> float:
+    """Seconds to wait before read retry ``retry_number`` (1, 2, ...).
+
+    Exponential backoff with a little jitter, or Alpaca's numeric Retry-After
+    when it sends one, and never more than ``READ_RETRY_MAX_DELAY``.
+    """
+    if retry_after is not None:
+        try:
+            wanted = float(retry_after.strip())
+        except (ValueError, AttributeError):
+            wanted = None
+        if wanted is not None and wanted >= 0:
+            return min(wanted, READ_RETRY_MAX_DELAY)
+    delay = READ_RETRY_BASE_DELAY * (2 ** (retry_number - 1))
+    delay *= 1 + random.uniform(0, 0.25)
+    return min(delay, READ_RETRY_MAX_DELAY)
+
+
+def is_retryable_connection_error(exc: urllib.error.URLError) -> bool:
+    """A connection failure worth one more read: anything but a timeout."""
+    reason = getattr(exc, "reason", None)
+    return not isinstance(reason, (TimeoutError, socket.timeout))
 
 
 def normalize_base_url(url: str) -> str:
@@ -100,8 +141,9 @@ def credentials_from_env(env: dict[str, str] | None = None, dotenv_path: str | P
 class AlpacaPaperClient:
     """Tiny REST client for the endpoints paperpilot needs."""
 
-    def __init__(self, creds: Credentials):
+    def __init__(self, creds: Credentials, *, sleep: Callable[[float], None] = time.sleep):
         self._base = require_paper_url(creds.base_url)
+        self._sleep = sleep
         self._headers = {
             "APCA-API-KEY-ID": creds.key_id,
             "APCA-API-SECRET-KEY": creds.secret,
@@ -120,18 +162,32 @@ class AlpacaPaperClient:
         headers = dict(self._headers)
         if data is not None:
             headers["Content-Type"] = "application/json"
-        req = urllib.request.Request(url, data=data, method=method, headers=headers)
-        try:
-            with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
-                raw = resp.read()
-        except urllib.error.HTTPError as exc:
-            if allow_404 and exc.code == 404:
-                return None
-            detail = exc.read()[:300].decode("utf-8", "replace")
-            raise AlpacaError(f"{method} {path} failed: HTTP {exc.code}: {detail}") from None
-        except urllib.error.URLError as exc:
-            raise AlpacaError(f"{method} {path} failed: {exc.reason}") from None
-        return json.loads(raw) if raw else None
+        # Only reads are ever retried. Order submits and cancels get exactly one try.
+        attempts = READ_ATTEMPTS if method in READ_METHODS else 1
+        retry_after: str | None = None
+        for attempt in range(1, attempts + 1):
+            if attempt > 1:
+                self._sleep(read_retry_delay(attempt - 1, retry_after))
+            retry_after = None
+            last_try = attempt == attempts
+            req = urllib.request.Request(url, data=data, method=method, headers=headers)
+            try:
+                with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
+                    raw = resp.read()
+            except urllib.error.HTTPError as exc:
+                if allow_404 and exc.code == 404:
+                    return None
+                if exc.code in RETRYABLE_HTTP_STATUSES and not last_try:
+                    retry_after = exc.headers.get("Retry-After") if exc.headers is not None else None
+                    continue
+                detail = exc.read()[:300].decode("utf-8", "replace")
+                raise AlpacaError(f"{method} {path} failed: HTTP {exc.code}: {detail}") from None
+            except urllib.error.URLError as exc:
+                if is_retryable_connection_error(exc) and not last_try:
+                    continue
+                raise AlpacaError(f"{method} {path} failed: {exc.reason}") from None
+            return json.loads(raw) if raw else None
+        raise AssertionError("unreachable")  # pragma: no cover
 
     def get_account(self) -> dict:
         return self._request("GET", "/v2/account")
