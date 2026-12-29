@@ -220,7 +220,8 @@ test("the budget action's role must be able to attach the freeze", () => {
 test("the operator's code must be the code in this commit", () => {
   const tpl = template();
   const manifest = JSON.parse(fs.readFileSync(ASSETS.get(tpl)!, "utf8"));
-  const staged = Object.values(manifest.files).map((f: any) => path.join(path.dirname(ASSETS.get(tpl)!), f.source.path));
+  const staged = Object.values(manifest.files).filter((f: any) => f.source.packaging === "zip")
+    .map((f: any) => path.join(path.dirname(ASSETS.get(tpl)!), f.source.path));
   assert.equal(staged.length, 1);
   fs.writeFileSync(path.join(staged[0], "handler.py"), "def handler(event, context):\n    return 'other code'\n");
   const r = guard(tpl);
