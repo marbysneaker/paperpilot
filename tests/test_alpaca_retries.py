@@ -313,6 +313,66 @@ def test_trading_and_market_data_clients_share_one_budget(monkeypatch, clock, sl
     assert clock.t - start <= 2.0 + (READ_RETRY_BUDGET - spent) + 1e-9
 
 
+class LambdaContext:
+    """Fake Lambda context whose remaining time follows the fake clock."""
+
+    def __init__(self, clock: Clock, total_seconds: float):
+        self.clock, self.end = clock, clock.t + total_seconds
+
+    def get_remaining_time_in_millis(self):
+        return int(max(self.end - self.clock.t, 0) * 1000)
+
+
+def test_no_retry_starts_near_the_end_of_the_invocation(monkeypatch, clock, sleeps):
+    # Dot's case: earlier first tries have already used 49 of the worker's 55 s.
+    from paperpilot.intraday.aws_worker import RETRY_RESERVE_SECONDS, remaining_seconds
+    ctx = LambdaContext(clock, 55.0)
+    clock.t += 49.0
+    budget = ReadRetryBudget(clock=clock, time_left=remaining_seconds(ctx), reserve=RETRY_RESERVE_SECONDS)
+    assert budget.left == 0
+    client = AlpacaPaperClient(CREDS, sleep=sleeps, retry_budget=budget)
+    script = use(monkeypatch, Script(http_error(503), {"ok": 1}, clock=clock, took=0.2))
+    with pytest.raises(AlpacaError, match="HTTP 503"):
+        client.get_account()
+    assert len(script.calls) == 1 and sleeps == []
+    assert ctx.get_remaining_time_in_millis() / 1000 == pytest.approx(5.8, abs=0.01)  # only the first try ran
+
+
+def test_a_retry_is_cut_to_the_invocation_time_left_minus_reserve(monkeypatch, clock, sleeps):
+    ctx = LambdaContext(clock, 55.0)
+    clock.t += 36.0                                            # 19 s left, 15 s reserve -> 4 s for retries
+    budget = ReadRetryBudget(clock=clock, time_left=lambda: ctx.get_remaining_time_in_millis() / 1000, reserve=15.0)
+    client = AlpacaPaperClient(CREDS, sleep=sleeps, retry_budget=budget)
+    script = use(monkeypatch, Script(http_error(503), {"ok": 1}, clock=clock, took=[0.5, 60.0]))
+    with pytest.raises(AlpacaError, match="timed out"):
+        client.get_account()
+    assert len(script.calls) == 2
+    assert script.timeouts[1] <= 4.0 - 0.5 - sleeps[0] + 1e-9
+    assert ctx.get_remaining_time_in_millis() / 1000 >= 15.0 - 1e-3                   # the reserve is kept
+
+
+def test_an_unreadable_time_left_means_no_retries(monkeypatch, clock, sleeps):
+    def broken():
+        raise RuntimeError("no context")
+    budget = ReadRetryBudget(clock=clock, time_left=broken, reserve=15.0)
+    client = AlpacaPaperClient(CREDS, sleep=sleeps, retry_budget=budget)
+    script = use(monkeypatch, Script(http_error(503), {"ok": 1}))
+    with pytest.raises(AlpacaError):
+        client.get_account()
+    assert len(script.calls) == 1
+
+
+def test_the_worker_ties_the_budget_to_the_lambda_context():
+    from paperpilot.intraday import aws_worker
+    clock = Clock()
+    ctx = LambdaContext(clock, 55.0)
+    assert aws_worker.remaining_seconds(None) is None
+    assert aws_worker.remaining_seconds(ctx)() == pytest.approx(55.0)
+    import inspect
+    assert "build_deps(env, aws, context=context)" in inspect.getsource(aws_worker.handler)
+    assert "time_left=remaining_seconds(context)" in inspect.getsource(aws_worker.build_deps)
+
+
 def test_the_worker_gives_both_clients_one_budget():
     import inspect
     from paperpilot.intraday import aws_worker
@@ -422,10 +482,21 @@ def test_read_retry_delay_is_bounded():
     assert read_retry_delay(1) < read_retry_delay(2)
     assert read_retry_delay(1, "0.25") == 0.25
     assert read_retry_delay(1, "2") == 2.0
-    assert read_retry_delay(1, "2.01") is None                # longer than we will wait: don't retry
-    assert read_retry_delay(1, "999") is None
-    assert 0 < read_retry_delay(1, "Wed, 21 Oct 2026 07:28:00 GMT") <= READ_RETRY_MAX_DELAY  # date form ignored
-    assert 0 < read_retry_delay(1, "-5") <= READ_RETRY_MAX_DELAY
+    assert read_retry_delay(1, "0") == 0.0
+
+
+@pytest.mark.parametrize("asked", ["2.01", "999", "-5", "nan", "inf", "", "soon",
+                                   "Wed, 21 Oct 2026 07:28:00 GMT"])
+def test_retry_after_we_cannot_honour_means_no_retry(asked):
+    # Longer than we wait, negative, unreadable or an HTTP date: fail closed, never retry early.
+    assert read_retry_delay(1, asked) is None
+
+
+def test_http_date_retry_after_is_not_retried(monkeypatch, client, sleeps):
+    script = use(monkeypatch, Script(http_error(503, "Wed, 21 Oct 2026 07:28:00 GMT"), {"ok": 1}))
+    with pytest.raises(AlpacaError, match="HTTP 503"):
+        client.get_account()
+    assert len(script.calls) == 1 and sleeps == []
 
 
 def test_budget_leaves_the_worker_its_reserve():

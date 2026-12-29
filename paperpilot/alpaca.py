@@ -15,9 +15,16 @@ Retries are bounded by time as well as count. Every retry spends from a
 ``ReadRetryBudget`` (``READ_RETRY_BUDGET`` seconds, shared by every client that
 is given the same budget, as the intraday worker does for one invocation). A
 retry is made only if its wait plus a minimum attempt fits in what is left, and
-its timeout is cut to what is left. So retries add at most that many seconds
-to a whole run, however many reads fail. Timeouts, TLS errors, 4xx replies and
-a Retry-After longer than ``READ_RETRY_MAX_DELAY`` are never retried.
+its timeout is cut to what is left. A budget can also be tied to the time a
+Lambda invocation has left (``time_left`` minus a ``reserve`` for state writes
+and alerts), so no retry starts that the invocation cannot afford. Timeouts,
+TLS errors, 4xx replies, and a Retry-After that is not a number of seconds up
+to ``READ_RETRY_MAX_DELAY`` are never retried.
+
+The limit is on retries, not on the first try of each read, which keeps its
+full ``TIMEOUT`` as before. Socket timeouts bound each blocking network step,
+not the wall-clock length of a reply, so a reply that trickles in slowly can
+overrun a retry's timeout; the budget is then charged what it really took.
 """
 
 from __future__ import annotations
@@ -60,18 +67,20 @@ class AlpacaError(RuntimeError):
 def read_retry_delay(retry_number: int, retry_after: str | None = None) -> float | None:
     """Seconds to wait before read retry ``retry_number`` (1, 2, ...), or None for "don't retry".
 
-    Alpaca's numeric Retry-After is honoured as asked; if it asks for longer
-    than ``READ_RETRY_MAX_DELAY`` the read is not retried at all (None), rather
-    than retried early. Otherwise exponential backoff with a little jitter,
-    capped at ``READ_RETRY_MAX_DELAY``.
+    When Alpaca sends Retry-After, it is honoured as asked if it is a number of
+    seconds from 0 to ``READ_RETRY_MAX_DELAY``. Anything else (longer, negative,
+    an HTTP date, unreadable) means the read is not retried at all (None), so we
+    never come back earlier than asked. Without Retry-After: exponential backoff
+    with a little jitter, capped at ``READ_RETRY_MAX_DELAY``.
     """
     if retry_after is not None:
         try:
-            wanted = float(retry_after.strip())
-        except (ValueError, AttributeError):
-            wanted = None
-        if wanted is not None and wanted >= 0:
-            return wanted if wanted <= READ_RETRY_MAX_DELAY else None
+            wanted = float(str(retry_after).strip())
+        except ValueError:
+            return None
+        if not 0 <= wanted <= READ_RETRY_MAX_DELAY:   # also rejects nan
+            return None
+        return wanted
     delay = READ_RETRY_BASE_DELAY * (2 ** (retry_number - 1))
     delay *= 1 + random.uniform(0, 0.25)
     return min(delay, READ_RETRY_MAX_DELAY)
@@ -83,16 +92,31 @@ def is_retryable_connection_error(exc: urllib.error.URLError) -> bool:
 
 
 class ReadRetryBudget:
-    """Wall-clock seconds that read retries may still add. Share one per run."""
+    """Wall-clock seconds that read retries may still add. Share one per run.
+
+    ``time_left`` (optional) returns the seconds the whole run has left, such as
+    a Lambda context's remaining time; retries then also never use the last
+    ``reserve`` seconds of it.
+    """
 
     def __init__(self, seconds: float = READ_RETRY_BUDGET, *,
-                 clock: Callable[[], float] = time.monotonic):
+                 clock: Callable[[], float] = time.monotonic,
+                 time_left: Callable[[], float] | None = None, reserve: float = 0.0):
         self._left = float(seconds)
         self._clock = clock
+        self._time_left = time_left
+        self._reserve = float(reserve)
 
     @property
     def left(self) -> float:
-        return max(self._left, 0.0)
+        left = self._left
+        if self._time_left is not None:
+            try:
+                run_left = float(self._time_left()) - self._reserve
+            except Exception:  # noqa: BLE001 - can't tell how long is left: retry nothing
+                run_left = 0.0
+            left = min(left, run_left)
+        return max(left, 0.0)
 
     def now(self) -> float:
         return self._clock()
