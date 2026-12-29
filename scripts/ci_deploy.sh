@@ -8,7 +8,9 @@
 # Only updates stacks that already exist in the account and region, except the
 # read-only dashboard (PaperPilotDashboard), which it may also create the first time.
 # It never deletes a stack, never runs `aws lambda invoke`, never writes the kill switch,
-# and never deploys PaperPilotIntradaySchedules (that one stays a reviewed, manual step).
+# PaperPilotIntradaySchedules is never in DEPLOY_STACKS: after the worker stack, the
+# schedules follow the worker's new version through scripts/ci_deploy_schedules.sh, which
+# keeps every schedule ENABLED or DISABLED as it is. Off unless SCHEDULES_FOLLOW_WORKER=on.
 #
 # Environment (set by the workflow from GitHub secrets and variables):
 #   DEPLOY_STACKS            space-separated; default "PaperPilot PaperPilotIntradayWorker",
@@ -20,6 +22,8 @@
 #   INTRADAY_BUDGET, INTRADAY_LOSS_LIMIT, INTRADAY_SKIP_RESERVED_CONCURRENCY  optional
 #   DASHBOARD_DAILY_TABLE, DASHBOARD_INTRADAY_TABLE, DASHBOARD_AUTH_PREFIX  required for PaperPilotDashboard
 #   DASHBOARD_SIGNED_IN_DAYS                                                 optional
+#   SCHEDULES_FOLLOW_WORKER  "on" moves the intraday schedules to each new worker version;
+#                            unset or anything else leaves them where they are
 set -euo pipefail
 
 MODE="${1:-}"
@@ -77,7 +81,7 @@ stack_args() {
       [[ -n "${DASHBOARD_SIGNED_IN_DAYS:-}" ]] && ARGS+=(-c "signedInDays=$DASHBOARD_SIGNED_IN_DAYS")
       ;;
     PaperPilotIntradaySchedules)
-      echo "PaperPilotIntradaySchedules is never deployed automatically: an update can switch enabled schedules off. Deploy it by hand." >&2
+      echo "Don't list PaperPilotIntradaySchedules in DEPLOY_STACKS: it follows the worker stack on its own (scripts/ci_deploy_schedules.sh), keeping each schedule's state." >&2
       return 1
       ;;
     *)
@@ -129,7 +133,15 @@ for stack in $STACKS; do
   python3 "$GUARD" "$stack" "$OUT_DIR/$stack.txt" --account "${AWS_ACCOUNT_ID:?AWS_ACCOUNT_ID is required}"
 done
 
+# The intraday schedules follow the worker: after the worker stack, never on their own.
+follow_worker() {
+  [[ " $STACKS " == *" PaperPilotIntradayWorker "* && "${SCHEDULES_FOLLOW_WORKER:-}" == "on" ]]
+}
+
 if [[ "$MODE" == "diff" ]]; then
+  if follow_worker; then
+    bash "$REPO_ROOT/scripts/ci_deploy_schedules.sh" diff
+  fi
   echo "Diff only (AUTO_DEPLOY=diff): nothing was deployed."
   exit 0
 fi
@@ -221,3 +233,9 @@ for i in "${!READY[@]}"; do
   fi
 done
 echo "Deployed the checked change sets: ${READY[*]:-none}"
+
+# Point the intraday schedules at the worker version just published, each keeping its
+# state. Runs even when the worker had no change, so schedules left behind catch up.
+if follow_worker; then
+  bash "$REPO_ROOT/scripts/ci_deploy_schedules.sh" deploy
+fi

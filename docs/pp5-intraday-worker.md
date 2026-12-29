@@ -76,7 +76,9 @@ supervised, reviewed deploy. Any other `fallbackPick` value refuses to synth. Be
 back to `off` (or deploy with `-c fallbackPick=off`) unless a later review decides otherwise.
 
 The PP-6 schedules invoke a pinned numeric worker version, so new worker code, and this setting, reach the scans
-only once `PaperWorkerVersion` points at a version built from this code.
+only once `PaperWorkerVersion` points at a version built from this code. Once `SCHEDULES_FOLLOW_WORKER` is `on`, after each merge the pipeline moves
+`PaperWorkerVersion` to the version the worker deploy published, keeping each schedule's on/off state
+(`docs/auto-deploy.md`).
 
 To repeat the comparison on the same held-out IEX sessions (same $500 and $25 planned loss, base and doubled costs):
 
