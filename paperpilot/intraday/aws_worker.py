@@ -12,7 +12,8 @@ Environment:
 - ``BUDGET`` (500), ``LOSS_LIMIT`` (25), ``WATCHLIST``, ``DATA_FEED`` (iex).
 - ``EXPECTED_ACCOUNT`` (required): the $500 Alpaca paper account number; every run checks it.
 - ``FALLBACK_PICK``: ``on`` takes the looser fallback pick on days the strict scan
-  finds nothing (tagged ``pick_type`` "fallback"); ``off`` (the default) is strict only.
+  finds nothing (tagged ``pick_type`` "fallback"); ``off`` is strict only. Unset means
+  ``PAPER_FALLBACK_DEFAULT`` (``on`` since Dec 29, 2026).
 
 DynamoDB items (partition ``INTRA#<session date>``):
 - ``STATE``: the day's state, JSON, written with an optimistic version check
@@ -35,6 +36,14 @@ from paperpilot.intraday import live
 from paperpilot.intraday.market_data import AlpacaDataClient
 
 METRIC_NAMESPACE = "PaperPilotIntraday"
+
+# The deployed paper worker takes the fallback pick unless FALLBACK_PICK says "off".
+# Turned on Dec 29, 2026 by marby (owner) after Grok Bot's matched IEX backtest, where
+# scanner+fallback beat strict-only in both periods at base and doubled costs. This is
+# a code setting, so turning it on or off is a reviewed code change that auto-deploys.
+# live.WorkerConfig itself stays strict-only by default. Paper only: build_deps refuses
+# any non-paper broker URL.
+PAPER_FALLBACK_DEFAULT = "on"
 
 
 def _conditional_failed(exc: Exception) -> bool:
@@ -109,7 +118,7 @@ def config_from_env(env: dict[str, str]) -> live.WorkerConfig:
     if env.get("WATCHLIST"):
         kw["watchlist"] = tuple(s.strip().upper() for s in env["WATCHLIST"].split(",") if s.strip())
     kw["expected_account"] = env.get("EXPECTED_ACCOUNT", "").strip()
-    fallback = env.get("FALLBACK_PICK", "off").strip().lower()
+    fallback = env.get("FALLBACK_PICK", PAPER_FALLBACK_DEFAULT).strip().lower()
     if fallback not in ("on", "off"):
         raise ConfigError("FALLBACK_PICK must be 'on' or 'off'")
     kw["fallback_pick"] = fallback == "on"
