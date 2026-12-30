@@ -83,6 +83,20 @@ def test_missing_setting_is_rejected():
         reg.check_spec(spec)
 
 
+def test_nonfinite_or_out_of_range_settings_are_rejected():
+    for path, bad in [(("config", "capital"), float("nan")), (("config", "loss_limit"), float("inf")),
+                      (("config", "rule", "range_minutes"), 0), (("config", "rule", "last_entry"), "25:00"),
+                      (("config", "rule", "last_entry"), "08:00"), (("config", "stress_factor"), 3),
+                      (("config", "fallback"), 1)]:
+        spec = make_spec()
+        node = spec
+        for k in path[:-1]:
+            node = node[k]
+        node[path[-1]] = bad
+        with pytest.raises(reg.SpecError):
+            reg.check_spec(spec)
+
+
 def test_window_needs_start_and_end_in_order():
     spec = make_spec()
     del spec["windows"]["development"]["end"]
@@ -164,90 +178,143 @@ def test_backfill_covers_every_variant_already_run():
                  ("intraday-orb", "strict+fallback", "sip"), ("intraday-orb", "200d-split", "sip"),
                  ("closing-momentum", "v1", "sip"), ("closing-momentum", "v2", "sip")]:
         assert want in variants, want
-    assert reg.trial_count(lines) >= 16
+    assert reg.trial_counts(lines)["experiments"] >= 16
 
 
 # --------------------------------------------------------------------------- runner
+
+CLEAN = lambda commit: ("abc", [])  # noqa: E731  a clean checkout at the declared commit
+
+
+def declared(tmp_path, spec=None, name="EXP-001-test.json"):
+    registry = tmp_path / "registry.jsonl"
+    p = write_spec(tmp_path, spec or make_spec(), name)
+    reg.declare(p, registry, commit="abc")
+    return p, registry
+
+
+def go(p, registry, window="development", **kw):
+    kw.setdefault("code_check", CLEAN)
+    return rx.run(p, window, registry_path=registry, draws=200, **kw)
+
 
 def test_run_refuses_an_undeclared_or_changed_spec(tmp_path, bars_dir):
     registry = tmp_path / "registry.jsonl"
     p = write_spec(tmp_path, make_spec())
     with pytest.raises(reg.SpecError, match="not declared"):
-        rx.run(p, "development", data_dir=bars_dir, registry_path=registry)
+        go(p, registry, data_dir=bars_dir)
     reg.declare(p, registry, commit="abc")
     spec = make_spec()
     spec["config"]["fallback"] = False
     write_spec(tmp_path, spec)
     with pytest.raises(reg.SpecError, match="no longer matches"):
-        rx.run(p, "development", data_dir=bars_dir, registry_path=registry)
+        go(p, registry, data_dir=bars_dir)
 
 
 def test_run_uses_the_window_dates_and_logs_a_line(tmp_path, bars_dir):
-    registry = tmp_path / "registry.jsonl"
-    p = write_spec(tmp_path, make_spec())
-    reg.declare(p, registry, commit="abc")
-    line = rx.run(p, "development", data_dir=bars_dir, registry_path=registry, commit="abc")
+    p, registry = declared(tmp_path)
+    line = go(p, registry, data_dir=bars_dir)
     assert line["window_start"] == "2026-10-01" and line["window_end"] == "2026-11-27"
     assert line["sessions"] == len(sessions_between(date(2026, 10, 1), date(2026, 11, 27)))
-    assert line["last_look"] is False and line["decision"] == "pending"
-    assert len(line["data_manifest_sha256"]) == 64
+    assert line["unknown_sessions"] == 0 and line["account"] == "combined"
+    assert line["last_look"] is False and line["exploratory"] is False and line["decision"] == "pending"
+    assert line["data_dir_overridden"] is True and len(line["data_manifest_sha256"]) == 64
+    assert set(line["metrics"]) == {"base", "2x"}
+    assert line["r_per_session"] == line["metrics"]["2x"]["r_per_session"]
     assert reg.read_registry(registry)[-1] == line
 
 
+def test_missing_bars_null_the_window_figures(tmp_path, bars_dir):
+    qqq = bars_dir / "QQQ.csv"
+    rows = qqq.read_text(encoding="utf-8").splitlines(keepends=True)
+    qqq.write_text("".join(r for r in rows if not r.startswith("2026-10-15")), encoding="utf-8")
+    p, registry = declared(tmp_path)
+    line = go(p, registry, data_dir=bars_dir)
+    assert line["unknown_sessions"] >= 1
+    assert line["r_per_session"] is None and line["return_stressed"] is None
+
+
+def test_freeze_problems_refuse_unless_logged_as_exploratory(tmp_path, bars_dir):
+    p, registry = declared(tmp_path)
+    dirty = lambda commit: ("def", ["code changed since the declaration: paperpilot/intraday/strategy.py"])  # noqa: E731
+    with pytest.raises(reg.SpecError, match="code changed"):
+        go(p, registry, data_dir=bars_dir, code_check=dirty)
+    line = go(p, registry, data_dir=bars_dir, code_check=dirty, exploratory_reason="checking a fix")
+    assert line["exploratory"] is True and "checking a fix" in line["exploratory_reason"]
+    assert "code changed" in line["exploratory_reason"] and line["commit"] == "def"
+
+
+def test_first_run_pins_the_data(tmp_path, bars_dir):
+    p, registry = declared(tmp_path)
+    go(p, registry, data_dir=bars_dir)
+    aapl = bars_dir / "AAPL.csv"
+    aapl.write_text(aapl.read_text(encoding="utf-8") + "\n", encoding="utf-8")
+    with pytest.raises(reg.SpecError, match="data differs"):
+        go(p, registry, data_dir=bars_dir)
+
+
 def test_second_last_look_needs_a_logged_override(tmp_path, bars_dir):
-    registry = tmp_path / "registry.jsonl"
-    p = write_spec(tmp_path, make_spec())
-    reg.declare(p, registry, commit="abc")
-    first = rx.run(p, "last_look", data_dir=bars_dir, registry_path=registry, commit="abc")
-    assert first["last_look"] is True and first["override_reason"] is None
+    p, registry = declared(tmp_path)
+    first = go(p, registry, "last_look", data_dir=bars_dir)
+    assert first["last_look"] is True and first["last_look_prior_uses"] == 0 and not first["exploratory"]
     with pytest.raises(reg.SpecError, match="already had its last look"):
-        rx.run(p, "last_look", data_dir=bars_dir, registry_path=registry)
-    again = rx.run(p, "last_look", data_dir=bars_dir, registry_path=registry, commit="abc",
-                   override_reason="data bug fixed in the downloader")
+        go(p, registry, "last_look", data_dir=bars_dir)
+    again = go(p, registry, "last_look", data_dir=bars_dir, override_reason="data bug fixed in the downloader")
     assert again["override_reason"] == "data bug fixed in the downloader"
+    assert again["exploratory"] is True and again["last_look_prior_uses"] == 1
     with pytest.raises(reg.SpecError, match="only applies"):
-        rx.run(p, "development", data_dir=bars_dir, registry_path=registry, override_reason="no")
+        go(p, registry, data_dir=bars_dir, override_reason="no")
+
+
+def test_other_experiments_last_looks_are_counted(tmp_path, bars_dir):
+    p, registry = declared(tmp_path)
+    go(p, registry, "last_look", data_dir=bars_dir)
+    p2 = write_spec(tmp_path, make_spec(id="EXP-002"), "EXP-002-test.json")
+    reg.declare(p2, registry, commit="abc")
+    assert go(p2, registry, "last_look", data_dir=bars_dir)["last_look_prior_uses"] == 1
+
+
+def test_early_exit_specs_are_refused_until_scored(tmp_path, bars_dir):
+    spec = make_spec()
+    spec["config"]["early_exit"] = True
+    p, registry = declared(tmp_path, spec)
+    with pytest.raises(reg.SpecError, match="early_exit"):
+        go(p, registry, data_dir=bars_dir)
 
 
 def test_window_must_be_covered_by_the_data(tmp_path, bars_dir):
-    registry = tmp_path / "registry.jsonl"
     spec = make_spec()
     spec["windows"] = {"development": {"start": "2026-08-10", "end": "2026-11-27"}}
-    p = write_spec(tmp_path, spec)
-    reg.declare(p, registry, commit="abc")
+    p, registry = declared(tmp_path, spec)
     with pytest.raises(reg.SpecError, match="scanner needs 20"):
-        rx.run(p, "development", data_dir=bars_dir, registry_path=registry)
+        go(p, registry, data_dir=bars_dir)
     spec2 = make_spec(id="EXP-002")
     spec2["windows"] = {"development": {"start": "2026-10-01", "end": "2026-12-31"}}
     p2 = write_spec(tmp_path, spec2, "EXP-002-test.json")
     reg.declare(p2, registry, commit="abc")
-    with pytest.raises(reg.SpecError, match="before its last session"):
-        rx.run(p2, "development", data_dir=bars_dir, registry_path=registry)
+    with pytest.raises(reg.SpecError, match="last session"):
+        go(p2, registry, data_dir=bars_dir)
 
 
 def test_synthetic_bars_are_refused(tmp_path):
     d = tmp_path / "synthetic"
     for sym, data in synthetic_universe(date(2026, 8, 3), date(2026, 12, 18), SYMBOLS).items():
         write_symbol_csv(d / f"{sym}.csv", data, "SYNTHETIC minute bars")
-    registry = tmp_path / "registry.jsonl"
-    p = write_spec(tmp_path, make_spec())
-    reg.declare(p, registry, commit="abc")
+    p, registry = declared(tmp_path)
     with pytest.raises(reg.SpecError, match="synthetic"):
-        rx.run(p, "development", data_dir=d, registry_path=registry)
+        go(p, registry, data_dir=d)
+
+
+def test_decision_lines_are_separate_and_checked(tmp_path):
+    registry = tmp_path / "registry.jsonl"
+    reg.append_line({"kind": "decision", "id": "EXP-009", "decided_at": "2026-12-30T00:00:00Z",
+                     "decision": "rejected", "by": "Dot", "evidence": "run line 3", "notes": ""}, registry)
+    assert any("never declared" in m for m in reg.check_all(registry, tmp_path / "none"))
+    with pytest.raises(reg.SpecError, match="expected one of"):
+        reg.check_line({"kind": "decision", "id": "EXP-009", "decided_at": "x", "decision": "pending",
+                        "by": "Dot", "evidence": "", "notes": ""})
 
 
 def test_cli_has_no_strategy_flags():
     with pytest.raises(SystemExit):
         rx.main(["spec.json", "--window", "development", "--min-rel-volume", "1.0"])
-
-
-def test_trade_r_and_week_block_interval():
-    class T:
-        def __init__(self, pnl, shares, entry, stop):
-            self.pnl, self.shares, self.entry_price, self.stop = pnl, shares, entry, stop
-    assert rx.trade_r(T(10.0, 10, 100.0, 99.0)) == pytest.approx(1.0)
-    assert rx.trade_r(T(-5.0, 10, 100.0, 100.0)) is None
-    days = tuple(date(2026, 11, d) for d in (2, 3, 9, 10, 16, 17))
-    lo, hi = rx.week_block_ci([1.0, 1.0, 0.0, 0.0, -1.0, -1.0], days, draws=2000)
-    assert -1.0 <= lo <= 0.0 <= hi <= 1.0
-    assert rx.week_block_ci([1.0], days[:1]) is None

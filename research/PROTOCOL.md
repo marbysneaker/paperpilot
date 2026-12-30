@@ -15,9 +15,9 @@ Dec 29 review notes on #27.
 |---|---|
 | `research/PROTOCOL.md` | This file. |
 | `research/experiments/EXP-<nnn>-<slug>.json` | One spec per experiment, written before the run. |
-| `research/registry.jsonl` | The trial registry. One JSON line per declaration, run or back-filled result. Append-only and committed. |
+| `research/registry.jsonl` | The trial registry. One JSON line per declaration, run, decision or back-filled result. Append-only and committed. |
 | `research/registry.py` | Validates specs and lines, hashes a spec, appends a declaration. |
-| `research/run_experiment.py` | Runs a declared spec and appends the run line. |
+| `research/run_experiment.py` | Runs a declared spec and appends the run line. Scoring is #44's `research/measurement.py`. |
 | `reports/` | Full JSON reports. Already git-ignored. |
 
 Standard library only, Python 3.10 or later, which is why specs are JSON.
@@ -31,18 +31,29 @@ Standard library only, Python 3.10 or later, which is why specs are JSON.
 2. **No drift.** `run_experiment` takes no strategy flags. Every setting comes
    from the spec, and a spec whose hash differs from its declaration is
    refused. A changed idea is a new experiment with a new id.
-3. **Every trial counts.** Failed, abandoned and back-filled variants all stay
-   in the registry. A result is only readable next to the number of things
-   tried (`python -m research.registry list` prints the count). Each run line
-   stores a Sharpe so a deflated or probabilistic Sharpe can be computed for any
-   finalist from the trial count.
-4. **One last look.** A run on the `last_look` window is logged with
+3. **Frozen code and data.** Before scoring, the runner checks that the
+   checkout is clean and that `paperpilot/` and the research scoring code are
+   unchanged since the declaration's commit. The first run of an experiment
+   pins the data's hash, later runs must match it, and the data is hashed again
+   after scoring. A run that fails a check is refused, unless it is given
+   `--exploratory REASON`, which logs it as exploratory: it can inform, never
+   decide.
+4. **Every trial counts.** Failed, abandoned and back-filled variants all stay
+   in the registry. A result is only readable next to what was tried, so
+   `python -m research.registry list` prints three counts: experiment ids,
+   the variant budget the specs declare, and scored runs. A deflated Sharpe
+   needs the number of independent trials, which is a judgement made from
+   these counts, not one of them. Each run line stores a Sharpe for it.
+5. **One last look.** A run on the `last_look` window is logged with
    `"last_look": true`. A second last-look run of the same experiment is
-   refused unless `--override-last-look REASON` is given, and the reason is
-   written into the registry.
-5. **Already seen is not a holdout.** Every period below has been inspected.
+   refused unless `--override-last-look REASON` is given, and that run is
+   logged as exploratory. Every run line also counts the earlier last looks,
+   by any experiment, on overlapping dates (`last_look_prior_uses`), because
+   each one wears the window down.
+6. **Already seen is not a holdout.** Every period below has been inspected.
    Use it to explore, never as proof.
-6. **The only clean holdout is forward paper** after a freeze (#46).
+7. **The final evaluation is forward paper only**, after a freeze (#46). A
+   historical last look is a secondary check, never the go-live evidence.
 
 ## Windows
 
@@ -69,29 +80,35 @@ history goes:
 | Data | Dates | Seen in |
 |---|---|---|
 | SPY daily (Yahoo) | 1993-01-29 to 2026-12-18, every year | BF-001, BF-002, Grok Bot's Dec 27 rerun from 2019 |
-| SIP minute, ten names | 2016 to 2020 | BF-011 to BF-014 |
+| SIP minute, ten names | 2016-02-02 to 2020-12-31 scored (warm-up from 2016-01-04) | BF-011 to BF-014 |
 | SIP minute, SPY | 2021 to 2023 | BF-016 (closing-hour momentum v2) |
 | SIP minute, ten names | 2024 to 2026 (Phase 5; exact dates not recorded) | Phase 5 scanner backtest |
 | IEX and SIP minute, ten names | 2026-07-30 to 2026-12-24 | BF-003 to BF-010 |
 
 ## Metrics in a run line
 
-All R figures are at the spec's stressed costs, because the decision rule
-judges doubled costs.
+Scoring is #44's measurement layer (`research/measurement.py`), so there is
+one definition of each metric. Its coverage policy is strict: a session where
+any watchlist name lacks full minute bars, on the day or in the scanner's
+lookback, is unknown, never a skip. Any unknown session nulls the whole-window
+figures, and the observed-only figures stay labelled as conditional. The
+headline fields are at the spec's stressed costs, because the decision rule
+judges doubled costs; `metrics` holds #44's full summary at base and 2x.
 
 | Field | Definition |
 |---|---|
-| `mean_r` | Mean of R per trade: `pnl / (shares x (entry_price - stop))`. |
-| `r_per_session` | R on a session with a trade, 0 without one. **Primary metric.** |
-| `ci_low`, `ci_high` | 95% bootstrap interval on `r_per_session`, resampling whole ISO weeks, 10,000 draws, seed 27. Null with fewer than two weeks. |
-| `trade_rate` | Trades divided by sessions. |
-| `sharpe` | Annualised Sharpe of the account's session returns. |
-| `net_return`, `net_return_stressed`, `max_drawdown` | As the backtest reports them. |
+| `r_per_session` | R on a session with a trade, 0 on a known session without one, null if any session is unknown. **Primary metric.** |
+| `trade_r_mean`, `trade_r_ci95` | R per trade, using #44's cost-aware planned loss (entry, modeled stop slippage and both fees), with a 95% week-block bootstrap interval, seed 27. |
+| `unknown_sessions` | Sessions without full coverage. |
+| `sharpe` | Annualised Sharpe of session returns, null if any session is unknown. |
+| `return_base`, `return_stressed`, `max_drawdown_stressed` | Whole-window figures, null if any session is unknown. |
 | `config_sha256` | Hash of the spec's frozen fields (family, data, windows, config, primary metric, decision rule). |
 | `data_manifest_sha256` | Hash of each minute file's name and content. Only computable where the data lives (marby's desktop): the data is never committed, so CI cannot check it. |
+| `exploratory`, `exploratory_reason` | Set when a freeze check failed or a second last look was allowed. |
 
-The richer metrics and baselines (random pick, watchlist average, paired
-differences) belong to #44 and will be added to run lines there.
+Baselines and paired differences (random pick, fixed symbol, same-minute SPY)
+are in #44's `research/measurement.py` report. Early-exit specs are refused
+for now, because #44 has no early-exit replay yet.
 
 ## Decision rule (`protocol-v1`)
 
@@ -108,7 +125,8 @@ Anything else is recorded and dropped. Turning a variant on in paper is still
 marby's decision.
 
 A run line is written with `"decision": "pending"`. The decision is recorded by
-appending a later line, never by editing one.
+appending a `decision` line (`id`, `decided_at`, `decision`, `by`, `evidence`,
+`notes`), never by editing one. protocol-v1 requires `stress_factor` 2.
 
 ## Registry and GitHub issues
 
@@ -119,7 +137,8 @@ the experiment id from the issue, and don't copy results into the issue.
 
 ## Back-filled results
 
-`BF-001` to `BF-016` record every variant run before the registry existed:
+`BF-001` to `BF-016` record every variant run before the registry existed, all
+of them exploratory evidence:
 daily and weekly 200-day, the strict scanner on IEX and on SIP, the IEX vs SIP
 feed check and volume-gate comparison, the fallback pick, early exit, range
 width, the loss cooldown (both periods), the 2016 to 2020 SIP runs, the 200-day

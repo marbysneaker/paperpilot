@@ -22,9 +22,10 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import re
 import sys
-from datetime import date, datetime, timezone
+from datetime import date, datetime, time, timezone
 from pathlib import Path
 from typing import Any
 
@@ -67,12 +68,15 @@ def _date(text: Any, where: str) -> date:
         raise SpecError(f"{where}: expected a YYYY-MM-DD date, got {text!r}") from None
 
 
-def _num(v: Any, where: str, *, minimum: float | None = None, integer: bool = False) -> None:
+def _num(v: Any, where: str, *, minimum: float | None = None, maximum: float | None = None,
+         integer: bool = False) -> None:
     ok = isinstance(v, int) if integer else isinstance(v, (int, float))
-    if isinstance(v, bool) or not ok:
-        raise SpecError(f"{where}: expected {'an integer' if integer else 'a number'}")
+    if isinstance(v, bool) or not ok or not math.isfinite(v):
+        raise SpecError(f"{where}: expected a finite {'integer' if integer else 'number'}")
     if minimum is not None and v < minimum:
         raise SpecError(f"{where}: must be at least {minimum}")
+    if maximum is not None and v > maximum:
+        raise SpecError(f"{where}: must be at most {maximum}")
 
 
 def _bool(v: Any, where: str) -> None:
@@ -83,6 +87,12 @@ def _bool(v: Any, where: str) -> None:
 def _hhmm(v: Any, where: str) -> None:
     if not isinstance(v, str) or not re.fullmatch(r"\d{2}:\d{2}", v):
         raise SpecError(f"{where}: expected HH:MM")
+    try:
+        t = time.fromisoformat(v)
+    except ValueError:
+        raise SpecError(f"{where}: {v!r} is not a time of day") from None
+    if not time(9, 31) <= t <= time(16, 0):
+        raise SpecError(f"{where}: must fall inside regular hours")
 
 
 def check_window(w: Any, where: str) -> tuple[date, date]:
@@ -125,9 +135,10 @@ def check_config(cfg: Any, where: str = "config") -> None:
     if not isinstance(wl, list) or not wl or not all(isinstance(s, str) and s.strip() for s in wl):
         raise SpecError(f"{where}.watchlist: expected a non-empty list of symbols")
     _keys(cfg["rule"], f"{where}.rule", RULE_FIELDS)
-    _num(cfg["rule"]["range_minutes"], f"{where}.rule.range_minutes", minimum=1, integer=True)
+    _num(cfg["rule"]["range_minutes"], f"{where}.rule.range_minutes", minimum=1, maximum=120, integer=True)
     _hhmm(cfg["rule"]["last_entry"], f"{where}.rule.last_entry")
-    _num(cfg["rule"]["exit_buffer_minutes"], f"{where}.rule.exit_buffer_minutes", minimum=1, integer=True)
+    _num(cfg["rule"]["exit_buffer_minutes"], f"{where}.rule.exit_buffer_minutes", minimum=1, maximum=60,
+         integer=True)
     _num(cfg["rule"]["target_r"], f"{where}.rule.target_r", minimum=0)
     _keys(cfg["scan"], f"{where}.scan", SCAN_FIELDS)
     for k in ("lookback", "min_history"):
@@ -176,6 +187,8 @@ def check_spec(spec: Any) -> dict:
     if spec["config"]["scan"]["min_history"] > spec["config"]["scan"]["lookback"]:
         raise SpecError("spec.config.scan.min_history: must not exceed lookback")
     _num(spec["variant_budget_used"], "spec.variant_budget_used", minimum=1, integer=True)
+    if spec["decision_rule"] == "protocol-v1" and spec["config"]["stress_factor"] != 2:
+        raise SpecError("spec.config.stress_factor: protocol-v1 judges doubled costs, so it must be 2")
     return spec
 
 
@@ -213,10 +226,12 @@ def data_manifest_sha256(directory: str | Path, symbols: list[str]) -> str:
 
 DECLARED_FIELDS = {"kind", "id", "declared_at", "commit", "config_sha256", "issue", "baseline",
                    "title", "variant_budget_used"}
-RUN_FIELDS = {"kind", "id", "run_at", "commit", "config_sha256", "data_manifest_sha256", "window",
-              "window_start", "window_end", "last_look", "override_reason", "sessions", "trades",
-              "trade_rate", "mean_r", "r_per_session", "ci_low", "ci_high", "sharpe", "net_return",
-              "net_return_stressed", "max_drawdown", "decision"}
+RUN_FIELDS = {"kind", "id", "run_at", "commit", "config_sha256", "data_manifest_sha256", "data_dir_overridden",
+              "window", "window_start", "window_end", "last_look", "last_look_prior_uses", "override_reason",
+              "exploratory", "exploratory_reason", "account", "sessions", "unknown_sessions", "trades",
+              "r_per_session", "trade_r_mean", "trade_r_ci95", "sharpe", "return_base", "return_stressed",
+              "max_drawdown_stressed", "metrics", "decision"}
+DECISION_FIELDS = {"kind", "id", "decided_at", "decision", "by", "evidence", "notes"}
 BACKFILL_FIELDS = {"kind", "id", "title", "family", "variant", "run_on", "feed", "universe",
                    "windows", "results", "trades", "sharpe", "decision", "source", "issues", "notes"}
 
@@ -238,10 +253,17 @@ def check_line(line: Any, where: str = "line") -> dict:
         if line["window"] not in WINDOW_NAMES:
             raise SpecError(f"{where}.window: expected one of {WINDOW_NAMES}")
         _bool(line["last_look"], f"{where}.last_look")
+        _bool(line["exploratory"], f"{where}.exploratory")
         if line["last_look"] != (line["window"] == "last_look"):
             raise SpecError(f"{where}: last_look must be true exactly for the last_look window")
-        if line["decision"] not in DECISIONS:
-            raise SpecError(f"{where}.decision: expected one of {sorted(DECISIONS)}")
+        if line["decision"] != "pending":
+            raise SpecError(f"{where}.decision: a run line is written as pending; decide in a later line")
+    elif kind == "decision":
+        _keys(line, where, DECISION_FIELDS)
+        if not (ID_RE.match(str(line["id"])) or BACKFILL_ID_RE.match(str(line["id"]))):
+            raise SpecError(f"{where}.id: expected EXP-nnn or BF-nnn")
+        if line["decision"] not in DECISIONS - {"pending"}:
+            raise SpecError(f"{where}.decision: expected one of {sorted(DECISIONS - {'pending'})}")
     elif kind == "backfill":
         _keys(line, where, BACKFILL_FIELDS)
         if not BACKFILL_ID_RE.match(str(line["id"])):
@@ -262,7 +284,7 @@ def check_line(line: Any, where: str = "line") -> dict:
         if not isinstance(line["source"], str) or not line["source"].strip():
             raise SpecError(f"{where}.source: say where the result was reported")
     else:
-        raise SpecError(f"{where}.kind: expected declared, run or backfill, got {kind!r}")
+        raise SpecError(f"{where}.kind: expected declared, run, decision or backfill, got {kind!r}")
     return line
 
 
@@ -297,9 +319,17 @@ def declaration(lines: list[dict], exp_id: str) -> dict | None:
     return next((ln for ln in lines if ln["kind"] == "declared" and ln["id"] == exp_id), None)
 
 
-def trial_count(lines: list[dict]) -> int:
-    """Distinct variants ever run or declared: back-filled ones count, failed ones count."""
-    return len({ln["id"] for ln in lines})
+def trial_counts(lines: list[dict]) -> dict:
+    """How much has been tried, counted three ways, because no single count is the trial total.
+
+    ``experiments`` counts ids (back-filled and declared). ``declared_variant_budget`` sums what
+    each spec says it used. ``runs`` counts scored runs. A deflated Sharpe needs the number of
+    independent trials, which is a judgement made from these, not one of them.
+    """
+    return {"experiments": len({ln["id"] for ln in lines if ln["kind"] in ("backfill", "declared")}),
+            "declared_variant_budget": sum(ln["variant_budget_used"] for ln in lines if ln["kind"] == "declared"),
+            "runs": sum(ln["kind"] == "run" for ln in lines),
+            "exploratory_runs": sum(ln["kind"] == "run" and ln["exploratory"] for ln in lines)}
 
 
 def utc_now() -> str:
@@ -370,6 +400,9 @@ def check_all(registry: str | Path = REGISTRY_PATH, experiments: str | Path = EX
                 problems.append(f"{ln['id']}: spec changed after it was declared")
         elif ln["kind"] == "run" and declaration(lines, ln["id"]) is None:
             problems.append(f"{ln['id']}: run line without a declaration")
+        elif ln["kind"] == "decision" and not any(
+                x["id"] == ln["id"] and x["kind"] in ("declared", "backfill") for x in lines):
+            problems.append(f"{ln['id']}: decision for an id that was never declared or back-filled")
     return problems
 
 
@@ -399,9 +432,12 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"{ln['id']}  {ln['decision']:<12} {ln['title']}")
             elif ln["kind"] == "declared":
                 print(f"{ln['id']}  declared     {ln['title']}")
+            elif ln["kind"] == "decision":
+                print(f"{ln['id']}  decided      {ln['decision']}")
             else:
-                print(f"{ln['id']}  run {ln['window']:<11} {ln['decision']:<12} r/session {ln['r_per_session']}")
-        print(f"trials: {trial_count(lines)}")
+                tag = " exploratory" if ln["exploratory"] else ""
+                print(f"{ln['id']}  run {ln['window']:<11} r/session {ln['r_per_session']}{tag}")
+        print("counts: " + ", ".join(f"{k} {v}" for k, v in trial_counts(lines).items()))
         return 0
     except SpecError as exc:
         print(f"error: {exc}", file=sys.stderr)

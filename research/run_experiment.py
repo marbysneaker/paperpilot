@@ -4,108 +4,61 @@
     python -m research.run_experiment SPEC --window last_look            # once per experiment
     python -m research.run_experiment SPEC --window development --data-dir D:/paperpilot/data/minute-iex
 
-Simulation only: no broker, no keys, no orders. It reuses the intraday backtest unchanged
-(``paperpilot.intraday.backtest.run_period``) and changes nothing under ``paperpilot/``.
+Simulation only: no broker, no keys, no orders, nothing under ``paperpilot/`` changes.
+Scoring is #44's measurement layer (``research/measurement.py``): its coverage mask, its
+cost-aware planned loss and R, and its week-block intervals. There is one metric definition,
+not two.
 
 There are no strategy flags on purpose. Every setting comes from the spec, which must already
 be declared (``python -m research.registry declare SPEC``) with the same config hash, so a run
-cannot drift from what was declared. ``paperpilot.intraday``'s own CLI gives every flag a
-default, so it cannot tell a flag that was passed from one left alone; this runner avoids
-that by having none. ``--data-dir`` only says where the files are: their content is hashed
-into the run line.
+cannot drift from what was declared. (``paperpilot.intraday``'s own CLI gives every flag a
+default, so it cannot tell a flag that was passed from one left alone; this runner has none.)
 
-The window is the spec's explicit start and end dates. The scanner's history comes from the
-sessions before the start, so the data must hold at least ``lookback`` sessions before it.
+Before scoring, the runner checks that the checkout is clean and that the code a result depends
+on is unchanged since the declaration, and it hashes the data. The first run of an experiment
+pins the data hash; a later run must match it. The data is hashed again after scoring. A run
+that can't meet these checks is refused, unless ``--exploratory REASON`` is given, which marks
+the line exploratory: it can inform, never decide.
 """
 
 from __future__ import annotations
 
 import argparse
-import math
-import random
-import statistics
+import subprocess  # nosec B404
 import sys
 from datetime import date, time
 from pathlib import Path
 
 from paperpilot.exchange_calendar import sessions_between
-from paperpilot.intraday.backtest import BENCHMARK, Costs, Period, run_period, trading_dates
+from paperpilot.intraday.backtest import BENCHMARK, Costs, trading_dates
 from paperpilot.intraday.bars import BarError, load_dir
 from paperpilot.intraday.strategy import RuleConfig, ScanConfig
 
+from research import measurement as ms
 from research import registry as reg
 
 ROOT = Path(__file__).resolve().parent.parent
-SCANNER_FALLBACK = "scanner+fallback"
-SCANNER = "scanner ORB"
+# A result depends on these; a change between declaration and run makes the run exploratory.
+CODE_PATHS = ("paperpilot", "research/measurement.py", "research/run_experiment.py", "research/registry.py")
 BOOTSTRAP_DRAWS = 10_000
 BOOTSTRAP_SEED = 27
 
 
-def window_period(dates: list[date], start: date, end: date, lookback: int, label: str,
-                  extra_closures=()) -> Period:
-    """The sessions in [start, end], after checking the data covers the whole window.
+def window_dates(dates: list[date], start: date, end: date, lookback: int, extra_closures=()) -> list[date]:
+    """The exchange sessions in [start, end], after checking the data reaches both ends.
 
-    The scanner needs ``lookback`` sessions before ``start``, and the data must reach the last
-    exchange session on or before ``end``. Sessions missing inside the window are left to the
-    backtest, which reports them as it always has.
+    Sessions missing inside the window are not dropped: #44's coverage mask marks them unknown,
+    and an unknown session nulls every whole-window figure.
     """
     expected = sessions_between(start, end, extra_closures)
     if not expected:
         raise reg.SpecError(f"no exchange sessions between {start} and {end}")
-    inside = [d for d in dates if start <= d <= end]
-    if not inside:
-        raise reg.SpecError(f"no sessions in the data between {start} and {end}")
     before = sum(d < start for d in dates)
     if before < lookback:
         raise reg.SpecError(f"the data has {before} sessions before {start}; the scanner needs {lookback}")
-    if inside[0] > expected[0]:
-        raise reg.SpecError(f"the data starts the window on {inside[0]}, after its first session {expected[0]}")
-    if inside[-1] < expected[-1]:
-        raise reg.SpecError(f"the data ends the window on {inside[-1]}, before its last session {expected[-1]}")
-    return Period(label, tuple(inside))
-
-
-def trade_r(t) -> float | None:
-    """Profit as a multiple of the planned loss: pnl / (shares x (entry - stop))."""
-    risk = t.shares * (t.entry_price - t.stop)
-    return t.pnl / risk if risk > 0 else None
-
-
-def session_r(result, dates: tuple[date, ...]) -> list[float]:
-    """R on a session with a trade, 0 on one without."""
-    by_day = {t.day: trade_r(t) for t in result.trades}
-    return [by_day.get(d) or 0.0 for d in dates]
-
-
-def week_block_ci(values: list[float], dates: tuple[date, ...], draws: int = BOOTSTRAP_DRAWS,
-                  seed: int = BOOTSTRAP_SEED) -> tuple[float, float] | None:
-    """95% bootstrap interval on the mean, resampling whole ISO weeks (strategy-plan section 2)."""
-    weeks: dict[tuple[int, int], list[float]] = {}
-    for v, d in zip(values, dates):
-        weeks.setdefault(d.isocalendar()[:2], []).append(v)
-    blocks = list(weeks.values())
-    if len(blocks) < 2:
-        return None
-    rng = random.Random(seed)
-    means = []
-    for _ in range(draws):
-        pick = [x for _ in blocks for x in rng.choice(blocks)]
-        means.append(sum(pick) / len(pick))
-    means.sort()
-    return means[int(0.025 * draws)], means[int(0.975 * draws) - 1]
-
-
-def daily_sharpe(result) -> float | None:
-    """Annualised Sharpe of the account's session returns (for a later deflated Sharpe)."""
-    prev, rets = result.capital, []
-    for _, v in result.equity:
-        rets.append(v / prev - 1.0 if prev else 0.0)
-        prev = v
-    if len(rets) < 2:
-        return None
-    sd = statistics.stdev(rets)
-    return statistics.mean(rets) / sd * math.sqrt(252) if sd > 0 else None
+    if not dates or dates[-1] < expected[-1]:
+        raise reg.SpecError(f"the data ends before the window's last session {expected[-1]}")
+    return expected
 
 
 def build(spec: dict) -> dict:
@@ -122,9 +75,43 @@ def build(spec: dict) -> dict:
     }
 
 
+def _git(*args: str) -> str | None:
+    try:
+        out = subprocess.run(["git", "-C", str(ROOT), *args], capture_output=True, text=True,  # nosec B603 B607
+                             timeout=30, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return out.stdout if out.returncode == 0 else None
+
+
+def code_problems(declared_commit: str | None) -> tuple[str | None, list[str]]:
+    """The checked-out commit, and why this checkout can't produce a confirmatory result."""
+    head = (_git("rev-parse", "HEAD") or "").strip() or None
+    if head is None:
+        return None, ["git is unavailable, so the code can't be tied to the declaration"]
+    problems = []
+    dirty = _git("status", "--porcelain", "--", *CODE_PATHS)
+    if dirty is None or dirty.strip():
+        problems.append("uncommitted changes in the code a result depends on")
+    if not declared_commit:
+        problems.append("the declaration has no commit")
+    elif declared_commit != head:
+        changed = _git("diff", "--name-only", declared_commit, head, "--", *CODE_PATHS)
+        if changed is None:
+            problems.append(f"declared commit {declared_commit[:12]} is not in this checkout")
+        elif changed.strip():
+            problems.append("code changed since the declaration: " + ", ".join(changed.split()))
+    return head, problems
+
+
+def overlaps(a_start: str, a_end: str, b_start: date, b_end: date) -> bool:
+    return date.fromisoformat(a_start) <= b_end and b_start <= date.fromisoformat(a_end)
+
+
 def run(spec_path: str | Path, window: str, *, data_dir: str | Path | None = None,
-        override_reason: str | None = None, registry_path: str | Path = reg.REGISTRY_PATH,
-        commit: str | None = None) -> dict:
+        override_reason: str | None = None, exploratory_reason: str | None = None,
+        registry_path: str | Path = reg.REGISTRY_PATH, draws: int = BOOTSTRAP_DRAWS,
+        code_check=code_problems) -> dict:
     spec = reg.load_spec(spec_path)
     lines = reg.read_registry(registry_path)
     decl = reg.declaration(lines, spec["id"])
@@ -134,56 +121,78 @@ def run(spec_path: str | Path, window: str, *, data_dir: str | Path | None = Non
     if decl["config_sha256"] != digest:
         raise reg.SpecError(f"{spec['id']}: spec no longer matches its declaration "
                             f"({digest[:12]} vs {decl['config_sha256'][:12]}); a changed spec needs a new id")
+    cfg = spec["config"]
+    if cfg["early_exit"]:
+        raise reg.SpecError("early_exit specs can't be scored yet: #44's measurement layer has no early-exit replay")
     windows = reg.check_windows(spec["windows"])
     if window not in windows:
         raise reg.SpecError(f"{spec['id']} declares no {window} window")
+    start, end = windows[window]
+    previous = [ln for ln in lines if ln["kind"] == "run" and ln["id"] == spec["id"]]
     last_look = window == "last_look"
     if last_look:
-        done = [ln for ln in lines if ln["kind"] == "run" and ln["id"] == spec["id"] and ln["last_look"]]
+        done = [ln for ln in previous if ln["last_look"]]
         if done and not override_reason:
             raise reg.SpecError(f"{spec['id']} already had its last look ({done[0]['run_at']}); "
                                 "a second one needs --override-last-look REASON, which is logged")
     elif override_reason:
         raise reg.SpecError("--override-last-look only applies to the last_look window")
 
-    cfg, built = spec["config"], build(spec)
+    commit, reasons = code_check(decl["commit"])
+    built = build(spec)
     watch = [x.strip().upper() for x in cfg["watchlist"]]
     if BENCHMARK not in watch:
         watch.insert(0, BENCHMARK)
     directory = Path(data_dir) if data_dir else ROOT / spec["data"]["dir"]
     try:
+        manifest = reg.data_manifest_sha256(directory, watch)
         universe = load_dir(directory, watch, built["extra"])
     except (OSError, BarError) as exc:
-        raise reg.SpecError(f"cannot load {directory}: {exc}") from None
+        raise reg.SpecError(f"cannot load the spec's data: {exc}") from None
     if any(v.synthetic for v in universe.values()):
         raise reg.SpecError("synthetic bars cannot be registered as an experiment result")
-    start, end = windows[window]
-    period = window_period(trading_dates(universe), start, end, cfg["scan"]["lookback"], window,
-                           built["extra"])
-    report = run_period(universe, period, rule=built["rule"], scan=built["scan"], capital=cfg["capital"],
-                        costs=built["costs"], stress_factor=cfg["stress_factor"], loss_limit=cfg["loss_limit"],
-                        whole_shares=cfg["whole_shares"], extra_closures=built["extra"],
-                        fallback=cfg["fallback"], early_exit=cfg["early_exit"])
-    account = SCANNER_FALLBACK if cfg["fallback"] else SCANNER
-    stress_label = next(k for k in report.results if k != "base")
-    # The decision rule judges doubled costs, so the headline R figures are the stressed run's.
-    stressed, base = report.results[stress_label][account], report.results["base"][account]
-    rs = session_r(stressed, period.dates)
-    rt = [x for x in (trade_r(t) for t in stressed.trades) if x is not None]
-    ci = week_block_ci(rs, period.dates)
+    pinned = next((ln["data_manifest_sha256"] for ln in previous), None)
+    if pinned is not None and pinned != manifest:
+        reasons.append("data differs from this experiment's first run")
+    if reasons and not exploratory_reason:
+        raise reg.SpecError("refused, because " + "; ".join(reasons) +
+                            ". Fix it, or rerun with --exploratory REASON to log an exploratory line")
+    if override_reason:
+        reasons.append("second last look: " + override_reason)
+
+    window_dates(trading_dates(universe), start, end, cfg["scan"]["lookback"], built["extra"])
+    try:
+        plans = ms.build_plans(universe, start, end, built["rule"], built["scan"], extra_closures=built["extra"])
+    except ValueError as exc:
+        raise reg.SpecError(str(exc)) from None
+    mode = "combined" if cfg["fallback"] else "strict"
+    metrics = {}
+    for label, costs in (("base", built["costs"]), ("2x", built["costs"].scaled(cfg["stress_factor"]))):
+        rows = ms.replay(universe, plans, mode=mode, rule=built["rule"], costs=costs, capital=cfg["capital"],
+                         loss_limit=cfg["loss_limit"], whole_shares=cfg["whole_shares"])
+        metrics[label] = ms.summary(rows) | {
+            "trade_r_week_ci": ms.trade_r_interval(rows, seed=BOOTSTRAP_SEED, draws=draws)}
+    if reg.data_manifest_sha256(directory, watch) != manifest:
+        raise reg.SpecError("the data files changed while the run was scoring; nothing was logged")
+
+    stressed = metrics["2x"]
     line = {
-        "kind": "run", "id": spec["id"], "run_at": reg.utc_now(),
-        "commit": commit if commit is not None else reg.git_commit(),
-        "config_sha256": digest, "data_manifest_sha256": reg.data_manifest_sha256(directory, list(universe)),
+        "kind": "run", "id": spec["id"], "run_at": reg.utc_now(), "commit": commit,
+        "config_sha256": digest, "data_manifest_sha256": manifest, "data_dir_overridden": data_dir is not None,
         "window": window, "window_start": str(start), "window_end": str(end), "last_look": last_look,
-        "override_reason": override_reason, "sessions": len(period.dates), "trades": len(stressed.trades),
-        "trade_rate": len(stressed.trades) / len(period.dates),
-        "mean_r": sum(rt) / len(rt) if rt else None,
-        "r_per_session": sum(rs) / len(rs),
-        "ci_low": ci[0] if ci else None, "ci_high": ci[1] if ci else None,
-        "sharpe": daily_sharpe(stressed),
-        "net_return": base.net_return, "net_return_stressed": stressed.net_return,
-        "max_drawdown": stressed.max_drawdown, "decision": "pending",
+        "last_look_prior_uses": sum(1 for ln in lines if ln["kind"] == "run" and ln["last_look"]
+                                    and overlaps(ln["window_start"], ln["window_end"], start, end)),
+        "override_reason": override_reason,
+        "exploratory": bool(reasons) or exploratory_reason is not None,
+        "exploratory_reason": "; ".join(([exploratory_reason] if exploratory_reason else []) + reasons) or None,
+        "account": mode, "sessions": stressed["sessions"], "unknown_sessions": stressed["unknown_sessions"],
+        "trades": stressed["trades"],
+        "r_per_session": stressed["r_per_session"], "trade_r_mean": stressed["trade_r_mean"],
+        "trade_r_ci95": stressed["trade_r_week_ci"]["ci95"],
+        "sharpe": stressed["annualized_sharpe_zero_rf"],
+        "return_base": metrics["base"]["return"], "return_stressed": stressed["return"],
+        "max_drawdown_stressed": stressed["max_drawdown"],
+        "metrics": metrics, "decision": "pending",
     }
     reg.append_line(line, registry_path)
     return line
@@ -196,17 +205,21 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--window", required=True, choices=reg.WINDOW_NAMES)
     p.add_argument("--data-dir", help="where the spec's minute files are, if not at its data.dir")
     p.add_argument("--override-last-look", metavar="REASON",
-                   help="allow a second last-look run; the reason is written into the registry")
+                   help="allow a second last-look run; logged, and the line is exploratory")
+    p.add_argument("--exploratory", metavar="REASON",
+                   help="log the run even if a freeze check fails; the line is marked exploratory")
     args = p.parse_args(argv)
     try:
-        line = run(args.spec, args.window, data_dir=args.data_dir, override_reason=args.override_last_look)
+        line = run(args.spec, args.window, data_dir=args.data_dir, override_reason=args.override_last_look,
+                   exploratory_reason=args.exploratory)
     except reg.SpecError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
-    ci = "no interval" if line["ci_low"] is None else f"95% CI {line['ci_low']:+.3f} to {line['ci_high']:+.3f}"
-    print(f"{line['id']} {line['window']} {line['window_start']}..{line['window_end']}: {line['sessions']} sessions, "
-          f"{line['trades']} trades, R/session {line['r_per_session']:+.3f} at stressed costs ({ci}); "
-          f"net {line['net_return']:+.2%} base, {line['net_return_stressed']:+.2%} stressed. Logged as pending.")
+    rps = line["r_per_session"]
+    shown = "unavailable (unknown sessions)" if rps is None else f"{rps:+.3f}"
+    print(f"{line['id']} {line['window']} {line['window_start']}..{line['window_end']}: {line['sessions']} sessions "
+          f"({line['unknown_sessions']} unknown), {line['trades']} trades, R/session at 2x costs {shown}. "
+          "Logged as pending" + (", exploratory." if line["exploratory"] else "."))
     return 0
 
 
