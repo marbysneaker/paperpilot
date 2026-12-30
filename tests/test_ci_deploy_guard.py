@@ -1412,7 +1412,8 @@ WORKER_ENV = {
 }
 
 
-def worker_env_template(account: str | None, version_id: str = NEW) -> dict:
+def worker_env_template(account: str | None, version_id: str = NEW,
+                        output_version: str | None = NEW) -> dict:
     tpl = worker_template(version_id=version_id)
     variables = dict(WORKER_ENV)
     if account is not None:
@@ -1422,6 +1423,8 @@ def worker_env_template(account: str | None, version_id: str = NEW) -> dict:
         "Timeout": 55,
         "Handler": "paperpilot.intraday.aws_worker.handler",
     }
+    if output_version is not None:
+        tpl["Outputs"] = {"PaperWorkerVersion": {"Value": {"Fn::GetAtt": [output_version, "Version"]}}}
     return tpl
 
 
@@ -1608,3 +1611,31 @@ def test_change_set_environment_compared_completely_after_removing_expected_acco
     cs = change_set(W, worker_env_release())
     found = guard.change_set_problems(W, cs, new, ACCT, old, _previous_stack(cs))
     assert found and any("Environment" in f or "EXPECTED_ACCOUNT" in f for f in found)
+
+
+def test_change_set_expected_account_removal_missing_version_output_is_blocked():
+    old = worker_env_template("PA000000000", version_id=OLD)
+    new = worker_env_template(None, version_id=NEW, output_version=None)
+    cs = change_set(W, worker_env_release())
+    found = guard.change_set_problems(W, cs, new, ACCT, old, _previous_stack(cs))
+    assert found and any("PaperWorkerVersion" in f for f in found)
+
+
+def test_change_set_expected_account_removal_stale_version_output_is_blocked():
+    old = worker_env_template("PA000000000", version_id=OLD)
+    new = worker_env_template(None, version_id=NEW, output_version=OLD)
+    cs = change_set(W, worker_env_release())
+    found = guard.change_set_problems(W, cs, new, ACCT, old, _previous_stack(cs))
+    assert found and any("PaperWorkerVersion" in f for f in found)
+
+
+def test_template_removal_without_environment_in_change_set_still_requires_version_output():
+    # Templates show the one-time removal, but the change-set summary omits Environment.
+    old = worker_env_template("PA000000000", version_id=OLD)
+    missing = worker_env_template(None, version_id=NEW, output_version=None)
+    stale = worker_env_template(None, version_id=NEW, output_version=OLD)
+    cs = change_set(W, worker_release())  # Code + version pair, no Environment detail
+    for new in (missing, stale):
+        found = guard.change_set_problems(W, cs, new, ACCT, old, _previous_stack(cs))
+        assert found and any("PaperWorkerVersion" in f or "new published worker version" in f
+                             or "EXPECTED_ACCOUNT" in f for f in found)

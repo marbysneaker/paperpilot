@@ -842,6 +842,10 @@ def template_problems(stack: str, rules: dict, template: object, pair: tuple[str
     if stack == WORKER_STACK and isinstance(new_vars, dict) and EXPECTED_ACCOUNT_ENV in new_vars:
         found.append(f"{stack}: the worker template still sets {EXPECTED_ACCOUNT_ENV}")
     old_vars = _worker_env_vars(previous_template) if stack == WORKER_STACK else None
+    template_migration = (
+        stack == WORKER_STACK and isinstance(old_vars, dict) and EXPECTED_ACCOUNT_ENV in old_vars
+        and isinstance(new_vars, dict) and EXPECTED_ACCOUNT_ENV not in new_vars
+    )
     if (stack == WORKER_STACK and isinstance(old_vars, dict) and EXPECTED_ACCOUNT_ENV in old_vars
             and not _one_time_expected_account_removal(previous_template, template)):
         found.append(f"{stack}: {EXPECTED_ACCOUNT_ENV} can only be removed once, with every other "
@@ -849,13 +853,18 @@ def template_problems(stack: str, rules: dict, template: object, pair: tuple[str
     if len(versions) != 1:
         return found + [f"{stack}: the template should hold exactly one worker version, not {len(versions)}"]
     current = versions[0]
-    if env_migration and pair is None:
+    migration = env_migration or template_migration
+    if migration and pair is None:
         found.append(f"{stack}: {EXPECTED_ACCOUNT_ENV} removal requires a new published worker version")
     if pair is not None and current != pair[1]:
         found.append(f"{stack}: the template's worker version isn't the one the change set adds")
-    if env_migration and pair is not None and current != pair[1]:
-        found.append(f"{stack}: {EXPECTED_ACCOUNT_ENV} removal requires the version output to follow "
-                     "the new worker version")
+    if migration:
+        outputs = template.get("Outputs") if isinstance(template, dict) else None
+        output = outputs.get(rules.get("version_output")) if isinstance(outputs, dict) else None
+        want = {"Fn::GetAtt": [pair[1], "Version"]} if pair is not None else None
+        if not isinstance(output, dict) or output.get("Value") != want:
+            found.append(f"{stack}: {EXPECTED_ACCOUNT_ENV} removal requires the PaperWorkerVersion "
+                         "output to be exactly the new worker version")
     if (resources[current].get("Properties") or {}).get("FunctionName") != {"Ref": worker}:
         found.append(f"{stack}: the new version isn't a version of the worker function")
     config = (resources.get(rules["config_id"]) or {}).get("Properties") or {}

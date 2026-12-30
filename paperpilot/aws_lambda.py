@@ -64,7 +64,7 @@ DONE_STATUSES = {"submitted", "no_order", "blocked"}
 PLACEHOLDER = "REPLACE_ME"
 KILL_OFF_VALUE = "off"
 # JSON key in paperpilot/alpaca-paper for the Alpaca paper account number (PA...).
-# The daily bot ignores this key; the intraday worker requires it.
+# The daily bot and the intraday worker both require it, from the same secret fetch as the keys.
 EXPECTED_ACCOUNT_VAR = "EXPECTED_ACCOUNT"
 PAPER_ACCOUNT_RE = re.compile(r"PA[A-Z0-9]+")
 # Done-record partition key per cadence.
