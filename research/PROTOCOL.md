@@ -137,15 +137,15 @@ the experiment id from the issue, and don't copy results into the issue.
 
 ## Back-filled results
 
-`BF-001` to `BF-016` record every variant run before the registry existed, all
-of them exploratory evidence:
-daily and weekly 200-day, the strict scanner on IEX and on SIP, the IEX vs SIP
-feed check and volume-gate comparison, the fallback pick, early exit, range
-width, the loss cooldown (both periods), the 2016 to 2020 SIP runs, the 200-day
-split, and closing-hour momentum v1 and v2. Each line says where the result
-was reported. Figures are copied as reported, not rerun. Two lines have no
-figures yet (`BF-006` volume gate, `BF-015` momentum v1): add them in a later
-line when found.
+`BF-001` to `BF-017` record every variant run before the registry existed, all
+of them exploratory evidence: daily and weekly 200-day, the strict scanner on
+IEX and on SIP, the IEX vs SIP feed check and volume-gate comparison, the
+fallback pick, early exit, range width, the loss cooldown (both periods), the
+2016 to 2020 SIP runs, the 200-day split, and closing-hour momentum v1 and v2.
+Each line says where the result was reported. Figures are copied as reported,
+not rerun. `BF-017` adds the volume-gate figures that `BF-006` lacked, as a
+later line rather than an edit. `BF-015` (momentum v1) has no figures, because
+nobody has a verified v1 result.
 
 ## Spec format
 
