@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import json
 
-from scripts import scanner_parity as sp
+from research import scanner_parity as sp
 
 
 def _run(name: str) -> dict:

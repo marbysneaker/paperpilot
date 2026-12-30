@@ -1,15 +1,16 @@
 # PP-45: Scanner feature parity and journal evidence
 
 Offline acceptance package for issues #15 and #28, and the parity gate before
-#14. This note records what the live 09:45 scan and the backtest scanner do
-with the same sanitized one-minute bars. It does not change worker aggregation,
-schedules, screening rules, deployed configuration, AWS, broker orders, or
-secrets.
+#14. This module sits beside `research/measurement.py` (#44), outside the
+packaged `paperpilot/` tree. It records what the live 09:45 scan and the
+backtest scanner do with the same sanitized one-minute bars. It does not
+change worker aggregation, schedules, screening rules, deployed configuration,
+AWS, broker orders, or secrets.
 
 Reproduce:
 
 ```bash
-python -m scripts.scanner_parity
+python -m research.scanner_parity
 python -m pytest -q tests/test_scanner_parity.py
 ```
 

@@ -6,8 +6,8 @@ one-minute bars. The live path is fed 15-minute history aggregated from those
 minutes, matching how ``do_scan`` reads Alpaca. Production scan, ranking,
 eligibility and backtest decisions are not changed.
 
-    python -m scripts.scanner_parity
-    python -m scripts.scanner_parity --json
+    python -m research.scanner_parity
+    python -m research.scanner_parity --json
 """
 
 from __future__ import annotations
