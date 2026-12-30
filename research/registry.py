@@ -1,0 +1,412 @@
+"""Experiment specs and the trial registry (issue #27, strategy-plan A-01).
+
+Research only. Nothing here places orders, reads keys or touches AWS, and this
+folder sits outside ``paperpilot/`` on purpose: both Lambdas bundle the whole
+``paperpilot/`` package (``infra/lib/paperpilot-stack.ts``), so a change here
+never ships a new copy of the bots.
+
+Standard library only (Python 3.10+), which is why specs are JSON.
+
+Commands::
+
+    python -m research.registry check                 # validate every spec and registry line
+    python -m research.registry declare SPEC.json     # freeze a spec: append its declaration
+    python -m research.registry list                  # one line per experiment, with the trial count
+
+``research/run_experiment.py`` runs a declared spec and appends the run line.
+See ``research/PROTOCOL.md`` for the rules.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import re
+import sys
+from datetime import date, datetime, timezone
+from pathlib import Path
+from typing import Any
+
+RESEARCH_DIR = Path(__file__).resolve().parent
+REGISTRY_PATH = RESEARCH_DIR / "registry.jsonl"
+EXPERIMENTS_DIR = RESEARCH_DIR / "experiments"
+
+ID_RE = re.compile(r"^EXP-\d{3}$")
+BACKFILL_ID_RE = re.compile(r"^BF-\d{3}$")
+FEEDS = {"iex", "sip", "yahoo"}
+WINDOW_NAMES = ("development", "last_look")
+FAMILIES = {"intraday-orb", "daily-200d", "closing-momentum"}
+DECISIONS = {"pending", "adopted", "rejected", "not-adopted", "on-hold", "exploratory",
+             "baseline", "superseded"}
+
+
+class SpecError(ValueError):
+    """A spec or registry line that breaks the protocol."""
+
+
+# --------------------------------------------------------------------------- small checks
+
+def _keys(obj: Any, where: str, required: set[str], optional: frozenset[str] = frozenset()) -> None:
+    if not isinstance(obj, dict):
+        raise SpecError(f"{where}: expected an object")
+    unknown = set(obj) - required - optional
+    if unknown:
+        raise SpecError(f"{where}: unknown field(s) {sorted(unknown)}")
+    missing = required - set(obj)
+    if missing:
+        raise SpecError(f"{where}: missing field(s) {sorted(missing)}")
+
+
+def _date(text: Any, where: str) -> date:
+    if not isinstance(text, str):
+        raise SpecError(f"{where}: expected a YYYY-MM-DD date")
+    try:
+        return date.fromisoformat(text)
+    except ValueError:
+        raise SpecError(f"{where}: expected a YYYY-MM-DD date, got {text!r}") from None
+
+
+def _num(v: Any, where: str, *, minimum: float | None = None, integer: bool = False) -> None:
+    ok = isinstance(v, int) if integer else isinstance(v, (int, float))
+    if isinstance(v, bool) or not ok:
+        raise SpecError(f"{where}: expected {'an integer' if integer else 'a number'}")
+    if minimum is not None and v < minimum:
+        raise SpecError(f"{where}: must be at least {minimum}")
+
+
+def _bool(v: Any, where: str) -> None:
+    if not isinstance(v, bool):
+        raise SpecError(f"{where}: expected true or false")
+
+
+def _hhmm(v: Any, where: str) -> None:
+    if not isinstance(v, str) or not re.fullmatch(r"\d{2}:\d{2}", v):
+        raise SpecError(f"{where}: expected HH:MM")
+
+
+def check_window(w: Any, where: str) -> tuple[date, date]:
+    """Every window has an explicit start and end date, and the start comes first."""
+    _keys(w, where, {"start", "end"})
+    start, end = _date(w["start"], f"{where}.start"), _date(w["end"], f"{where}.end")
+    if end < start:
+        raise SpecError(f"{where}: end {end} is before start {start}")
+    return start, end
+
+
+def check_windows(ws: Any, where: str = "windows") -> dict[str, tuple[date, date]]:
+    _keys(ws, where, {"development"}, frozenset({"last_look"}))
+    out = {name: check_window(ws[name], f"{where}.{name}") for name in WINDOW_NAMES if name in ws}
+    if "last_look" in out and out["last_look"][0] <= out["development"][1]:
+        raise SpecError(f"{where}: last_look must start after development ends")
+    return out
+
+
+# --------------------------------------------------------------------------- spec
+
+SPEC_FIELDS = {"id", "title", "hypothesis", "declared", "family", "baseline", "issue", "data",
+               "windows", "config", "primary_metric", "decision_rule", "variant_budget_used"}
+DATA_FIELDS = {"feed", "adjustment", "dir", "universe"}
+CONFIG_FIELDS = {"watchlist", "rule", "scan", "capital", "loss_limit", "costs", "stress_factor",
+                 "fallback", "early_exit", "whole_shares", "extra_closures"}
+RULE_FIELDS = {"range_minutes", "last_entry", "exit_buffer_minutes", "target_r"}
+SCAN_FIELDS = {"lookback", "min_history", "min_price", "min_dollar_volume", "min_rel_volume", "min_gap"}
+COST_FIELDS = {"bps", "slippage", "commission"}
+# Hashed together: everything that decides a result. Title, hypothesis and the data folder's
+# location are not; moving the files does not change the experiment, their content does
+# (that is data_manifest_sha256, computed where the data lives).
+FROZEN_FIELDS = ("family", "data", "windows", "config", "primary_metric", "decision_rule")
+
+
+def check_config(cfg: Any, where: str = "config") -> None:
+    """Every setting is spelled out: no defaults, so nothing can drift from what was declared."""
+    _keys(cfg, where, CONFIG_FIELDS)
+    wl = cfg["watchlist"]
+    if not isinstance(wl, list) or not wl or not all(isinstance(s, str) and s.strip() for s in wl):
+        raise SpecError(f"{where}.watchlist: expected a non-empty list of symbols")
+    _keys(cfg["rule"], f"{where}.rule", RULE_FIELDS)
+    _num(cfg["rule"]["range_minutes"], f"{where}.rule.range_minutes", minimum=1, integer=True)
+    _hhmm(cfg["rule"]["last_entry"], f"{where}.rule.last_entry")
+    _num(cfg["rule"]["exit_buffer_minutes"], f"{where}.rule.exit_buffer_minutes", minimum=1, integer=True)
+    _num(cfg["rule"]["target_r"], f"{where}.rule.target_r", minimum=0)
+    _keys(cfg["scan"], f"{where}.scan", SCAN_FIELDS)
+    for k in ("lookback", "min_history"):
+        _num(cfg["scan"][k], f"{where}.scan.{k}", minimum=1, integer=True)
+    for k in ("min_price", "min_dollar_volume", "min_rel_volume", "min_gap"):
+        _num(cfg["scan"][k], f"{where}.scan.{k}")
+    _num(cfg["capital"], f"{where}.capital", minimum=1)
+    _num(cfg["loss_limit"], f"{where}.loss_limit", minimum=0.01)
+    _keys(cfg["costs"], f"{where}.costs", COST_FIELDS)
+    for k in COST_FIELDS:
+        _num(cfg["costs"][k], f"{where}.costs.{k}", minimum=0)
+    _num(cfg["stress_factor"], f"{where}.stress_factor", minimum=1)
+    for k in ("fallback", "early_exit", "whole_shares"):
+        _bool(cfg[k], f"{where}.{k}")
+    ec = cfg["extra_closures"]
+    if not isinstance(ec, list):
+        raise SpecError(f"{where}.extra_closures: expected a list of dates")
+    for i, d in enumerate(ec):
+        _date(d, f"{where}.extra_closures[{i}]")
+
+
+def check_spec(spec: Any) -> dict:
+    """Validate a spec. Unknown fields are rejected, so a typo can't silently fall back to a default."""
+    _keys(spec, "spec", SPEC_FIELDS)
+    if not isinstance(spec["id"], str) or not ID_RE.match(spec["id"]):
+        raise SpecError("spec.id: expected EXP-nnn")
+    for k in ("title", "hypothesis", "primary_metric", "decision_rule"):
+        if not isinstance(spec[k], str) or not spec[k].strip():
+            raise SpecError(f"spec.{k}: expected text")
+    _date(spec["declared"], "spec.declared")
+    if spec["family"] != "intraday-orb":
+        raise SpecError("spec.family: only 'intraday-orb' specs can be run so far")
+    b = spec["baseline"]
+    if b is not None and (not isinstance(b, str) or not (ID_RE.match(b) or BACKFILL_ID_RE.match(b))):
+        raise SpecError("spec.baseline: expected null, EXP-nnn or BF-nnn")
+    if spec["issue"] is not None:
+        _num(spec["issue"], "spec.issue", minimum=1, integer=True)
+    _keys(spec["data"], "spec.data", DATA_FIELDS)
+    if spec["data"]["feed"] not in FEEDS - {"yahoo"}:
+        raise SpecError("spec.data.feed: expected 'iex' or 'sip'")
+    for k in ("adjustment", "dir", "universe"):
+        if not isinstance(spec["data"][k], str) or not spec["data"][k]:
+            raise SpecError(f"spec.data.{k}: expected text")
+    check_windows(spec["windows"], "spec.windows")
+    check_config(spec["config"], "spec.config")
+    if spec["config"]["scan"]["min_history"] > spec["config"]["scan"]["lookback"]:
+        raise SpecError("spec.config.scan.min_history: must not exceed lookback")
+    _num(spec["variant_budget_used"], "spec.variant_budget_used", minimum=1, integer=True)
+    return spec
+
+
+def load_spec(path: str | Path) -> dict:
+    try:
+        spec = json.loads(Path(path).read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise SpecError(f"{path}: not valid JSON ({exc})") from None
+    return check_spec(spec)
+
+
+def canonical(obj: Any) -> bytes:
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("ascii")
+
+
+def config_sha256(spec: dict) -> str:
+    """Hash of every frozen field of a spec (``FROZEN_FIELDS``)."""
+    return hashlib.sha256(canonical({k: spec[k] for k in FROZEN_FIELDS})).hexdigest()
+
+
+def data_manifest_sha256(directory: str | Path, symbols: list[str]) -> str:
+    """Hash of the minute files a run reads: each file's name and content hash, sorted.
+
+    Only computable where the data lives (marby's desktop): the data is never committed,
+    so CI cannot see it.
+    """
+    entries = []
+    for sym in sorted(set(symbols)):
+        p = Path(directory) / f"{sym}.csv"
+        entries.append([p.name, hashlib.sha256(p.read_bytes()).hexdigest()])
+    return hashlib.sha256(canonical(entries)).hexdigest()
+
+
+# --------------------------------------------------------------------------- registry lines
+
+DECLARED_FIELDS = {"kind", "id", "declared_at", "commit", "config_sha256", "issue", "baseline",
+                   "title", "variant_budget_used"}
+RUN_FIELDS = {"kind", "id", "run_at", "commit", "config_sha256", "data_manifest_sha256", "window",
+              "window_start", "window_end", "last_look", "override_reason", "sessions", "trades",
+              "trade_rate", "mean_r", "r_per_session", "ci_low", "ci_high", "sharpe", "net_return",
+              "net_return_stressed", "max_drawdown", "decision"}
+BACKFILL_FIELDS = {"kind", "id", "title", "family", "variant", "run_on", "feed", "universe",
+                   "windows", "results", "trades", "sharpe", "decision", "source", "issues", "notes"}
+
+
+def check_line(line: Any, where: str = "line") -> dict:
+    if not isinstance(line, dict) or "kind" not in line:
+        raise SpecError(f"{where}: expected an object with a kind")
+    kind = line["kind"]
+    if kind == "declared":
+        _keys(line, where, DECLARED_FIELDS)
+        if not ID_RE.match(str(line["id"])):
+            raise SpecError(f"{where}.id: expected EXP-nnn")
+        if not re.fullmatch(r"[0-9a-f]{64}", str(line["config_sha256"])):
+            raise SpecError(f"{where}.config_sha256: expected a sha256 hex digest")
+    elif kind == "run":
+        _keys(line, where, RUN_FIELDS)
+        if not ID_RE.match(str(line["id"])):
+            raise SpecError(f"{where}.id: expected EXP-nnn")
+        if line["window"] not in WINDOW_NAMES:
+            raise SpecError(f"{where}.window: expected one of {WINDOW_NAMES}")
+        _bool(line["last_look"], f"{where}.last_look")
+        if line["last_look"] != (line["window"] == "last_look"):
+            raise SpecError(f"{where}: last_look must be true exactly for the last_look window")
+        if line["decision"] not in DECISIONS:
+            raise SpecError(f"{where}.decision: expected one of {sorted(DECISIONS)}")
+    elif kind == "backfill":
+        _keys(line, where, BACKFILL_FIELDS)
+        if not BACKFILL_ID_RE.match(str(line["id"])):
+            raise SpecError(f"{where}.id: expected BF-nnn")
+        if line["family"] not in FAMILIES:
+            raise SpecError(f"{where}.family: expected one of {sorted(FAMILIES)}")
+        if line["feed"] not in FEEDS:
+            raise SpecError(f"{where}.feed: expected one of {sorted(FEEDS)}")
+        if line["decision"] not in DECISIONS:
+            raise SpecError(f"{where}.decision: expected one of {sorted(DECISIONS)}")
+        if not isinstance(line["windows"], list):
+            raise SpecError(f"{where}.windows: expected a list")
+        if line["results"] is not None and not line["windows"]:
+            raise SpecError(f"{where}.windows: a line with results needs the windows they cover")
+        for i, w in enumerate(line["windows"]):
+            _keys(w, f"{where}.windows[{i}]", {"label", "start", "end"})
+            check_window({"start": w["start"], "end": w["end"]}, f"{where}.windows[{i}]")
+        if not isinstance(line["source"], str) or not line["source"].strip():
+            raise SpecError(f"{where}.source: say where the result was reported")
+    else:
+        raise SpecError(f"{where}.kind: expected declared, run or backfill, got {kind!r}")
+    return line
+
+
+def read_registry(path: str | Path = REGISTRY_PATH) -> list[dict]:
+    p = Path(path)
+    if not p.exists():
+        return []
+    lines = []
+    for n, raw in enumerate(p.read_text(encoding="utf-8").splitlines(), 1):
+        if not raw.strip():
+            continue
+        try:
+            obj = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise SpecError(f"{p.name} line {n}: not valid JSON ({exc})") from None
+        lines.append(check_line(obj, f"{p.name} line {n}"))
+    ids = [ln["id"] for ln in lines if ln["kind"] in ("backfill", "declared")]
+    dupes = sorted({i for i in ids if ids.count(i) > 1})
+    if dupes:
+        raise SpecError(f"{p.name}: declared or back-filled more than once: {dupes}")
+    return lines
+
+
+def append_line(line: dict, path: str | Path = REGISTRY_PATH) -> None:
+    """Append-only: a line is never rewritten. A later line can supersede it."""
+    check_line(line)
+    with Path(path).open("a", encoding="utf-8", newline="\n") as fh:
+        fh.write(json.dumps(line, sort_keys=False, ensure_ascii=False) + "\n")
+
+
+def declaration(lines: list[dict], exp_id: str) -> dict | None:
+    return next((ln for ln in lines if ln["kind"] == "declared" and ln["id"] == exp_id), None)
+
+
+def trial_count(lines: list[dict]) -> int:
+    """Distinct variants ever run or declared: back-filled ones count, failed ones count."""
+    return len({ln["id"] for ln in lines})
+
+
+def utc_now() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def git_commit(root: Path = RESEARCH_DIR.parent) -> str | None:
+    """The checked-out commit, read from .git without running git; None if unknown."""
+    head = root / ".git" / "HEAD"
+    try:
+        ref = head.read_text(encoding="ascii").strip()
+        if ref.startswith("ref: "):
+            target = root / ".git" / ref[5:]
+            if target.exists():
+                return target.read_text(encoding="ascii").strip()
+            packed = root / ".git" / "packed-refs"
+            for row in packed.read_text(encoding="ascii").splitlines():
+                if row.endswith(" " + ref[5:]):
+                    return row.split()[0]
+            return None
+        return ref
+    except OSError:
+        return None
+
+
+def declare(spec_path: str | Path, path: str | Path = REGISTRY_PATH, commit: str | None = None) -> dict:
+    """Freeze a spec. Declaring the same spec again is a no-op; a changed spec needs a new id."""
+    spec = load_spec(spec_path)
+    digest = config_sha256(spec)
+    lines = read_registry(path)
+    prior = declaration(lines, spec["id"])
+    if prior is not None:
+        if prior["config_sha256"] != digest:
+            raise SpecError(f"{spec['id']} is already declared with a different config "
+                            f"({prior['config_sha256'][:12]} vs {digest[:12]}); give the changed spec a new id")
+        return prior
+    line = {"kind": "declared", "id": spec["id"], "declared_at": utc_now(),
+            "commit": commit if commit is not None else git_commit(), "config_sha256": digest,
+            "issue": spec["issue"], "baseline": spec["baseline"], "title": spec["title"],
+            "variant_budget_used": spec["variant_budget_used"]}
+    append_line(line, path)
+    return line
+
+
+def check_all(registry: str | Path = REGISTRY_PATH, experiments: str | Path = EXPERIMENTS_DIR) -> list[str]:
+    """Problems with the committed registry and specs; empty when everything is consistent."""
+    problems: list[str] = []
+    try:
+        lines = read_registry(registry)
+    except SpecError as exc:
+        return [str(exc)]
+    specs = {}
+    for p in sorted(Path(experiments).glob("EXP-*.json")):
+        try:
+            spec = load_spec(p)
+        except SpecError as exc:
+            problems.append(f"{p.name}: {exc}")
+            continue
+        if not p.name.startswith(spec["id"] + "-"):
+            problems.append(f"{p.name}: file name must start with its id {spec['id']}")
+        specs[spec["id"]] = spec
+    for ln in lines:
+        if ln["kind"] == "declared":
+            spec = specs.get(ln["id"])
+            if spec is None:
+                problems.append(f"{ln['id']}: declared in the registry but no spec in experiments/")
+            elif config_sha256(spec) != ln["config_sha256"]:
+                problems.append(f"{ln['id']}: spec changed after it was declared")
+        elif ln["kind"] == "run" and declaration(lines, ln["id"]) is None:
+            problems.append(f"{ln['id']}: run line without a declaration")
+    return problems
+
+
+def main(argv: list[str] | None = None) -> int:
+    p = argparse.ArgumentParser(prog="python -m research.registry", description=__doc__.split("\n\n")[0])
+    sub = p.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("check", help="validate the registry and every spec")
+    d = sub.add_parser("declare", help="freeze a spec by appending its declaration")
+    d.add_argument("spec")
+    sub.add_parser("list", help="one line per experiment, with the trial count")
+    args = p.parse_args(argv)
+    try:
+        if args.cmd == "check":
+            problems = check_all()
+            for msg in problems:
+                print(f"problem: {msg}", file=sys.stderr)
+            if not problems:
+                print("registry and specs OK")
+            return 1 if problems else 0
+        if args.cmd == "declare":
+            line = declare(args.spec)
+            print(f"{line['id']} declared, config {line['config_sha256'][:12]}")
+            return 0
+        lines = read_registry()
+        for ln in lines:
+            if ln["kind"] == "backfill":
+                print(f"{ln['id']}  {ln['decision']:<12} {ln['title']}")
+            elif ln["kind"] == "declared":
+                print(f"{ln['id']}  declared     {ln['title']}")
+            else:
+                print(f"{ln['id']}  run {ln['window']:<11} {ln['decision']:<12} r/session {ln['r_per_session']}")
+        print(f"trials: {trial_count(lines)}")
+        return 0
+    except SpecError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
