@@ -270,12 +270,12 @@ results are seen restarts the window.
 
 | # | Criterion | Threshold |
 |---|---|---|
-| L1 | **Sample** | At least **60 sessions and 100 reconciled trades**, whichever comes later, within a deadline of about **9 months (190 sessions)** after the freeze. Short of the sample at the deadline is a no-go. Fallback trades count, tagged, and strict-only results are reported beside them. |
-| L2 | **Profit** | Net dollars per session **above zero at 2x costs**, with the week-block bootstrap 95% lower bound above zero. R per trade is judged only once #30 freezes the sizing rule. |
-| L3 | **Controls** | R per session above the **95th percentile of the random-pick baseline** and above the **SPY-only ORB** account (#44). Same-minute SPY is reported as an exposure control, not a tradable baseline. |
+| L1 | **Sample** | At least **60 sessions and 100 reconciled trades**, whichever comes later, within a deadline of **190 market sessions** after the freeze (about 9 months), with the end date written into the freeze. Short of the sample at the deadline is a no-go. Fallback trades count, tagged, and strict-only results are reported beside them. |
+| L2 | **Profit** | Net dollars per session **above zero at 2x costs**, with the week-block bootstrap 95% lower bound above zero. R per trade is judged only once #30 freezes the sizing rule. A mean of about +0.24R over 100 trades illustrates the bar; it is not a gate. |
+| L3 | **Controls** | R per session above the **95th percentile of the random-pick baseline** and above the **SPY-only ORB** account (#44). Same-minute SPY is reported as an exposure control, not a tradable baseline, and SPY's dividend-inclusive total return over the window as context, not a gate. |
 | L4 | **Execution** | Every session reconciled with the simulation, unknowns counted, never skipped. At least **90%** of sessions match its decision, entry fill rate at least **80%** of signals, median entry slippage within the modeled 1 bp + $0.01, and the slippage tail reported (#28). |
 | L5 | **Risk** | Maximum drawdown at most **10%** of the account. A trade that loses more than **1.5x its planned risk** triggers a halt and review; that is a trigger, not a promised loss ceiling. |
-| L6 | **Operations** | No unresolved overnight position. Every alert type and both kill switches shown working, a logged test counting. A test that blocks or exits a trade is logged and does not restart the window. |
+| L6 | **Operations** | No unresolved overnight position. Every alert type and both kill switches shown working, a logged test counting. A test that blocks or exits a trade is logged and does not restart the window; that trade is tagged as test-interrupted and reconciled, never counted as a normal strategy outcome or dropped. |
 | L7 | **Diagnostics** | The walk-forward interval and a deflated Sharpe from the registry's trial counts are reported. They inform the review and are not grounds to reject a better-than-expected result. |
 
 The 9-month and two-year (strict only) figures are planning estimates from the
@@ -285,7 +285,7 @@ The 9-month and two-year (strict only) figures are planning estimates from the
 
 - Separate live cash account of **$2,000** (G1).
 - Planned risk of **$50 a trade** (2.5% of the account).
-- Live trading halts at a **$200 loss** (10% of the account).
+- Live trading halts at a **$200 loss** (10% of the account). How the loss is measured (for example, cumulative net loss from starting equity, costs and open positions included) is fixed in the live change (G4), before any activation. At $50 a trade, $200 is four full stop-outs, and a stop can gap.
 - Review after the first **20 live sessions**.
 
 If it is a no-go, the bot stays on paper or the strategy is dropped.
