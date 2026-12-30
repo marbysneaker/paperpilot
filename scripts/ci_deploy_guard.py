@@ -53,6 +53,14 @@ template must keep the reader read-only: no IAM role trusted by anything but Lam
 write, secret, invoke or schedule permission, the sign-in admin-only with MFA on, and
 only GET routes behind a JWT authorizer. Deleting or replacing its user pool is blocked.
 
+`PaperPilotAgentAccess` (the local agent's fenced access) can be created by the pipeline
+too: see `agent_template_problems`. Only adds and in-place changes run automatically, never a
+removal or replacement. Its template may hold only its own kinds of resources (never an access
+key or login), exactly three roles each trusted by its one principal, an agent role whose allows
+stay on infra/agent-access-actions.json and whose required denies stay, an operator limited to
+the twelve bot schedules and two scheduler roles that the deploy variables name, and an armed
+freeze: a deny-everything policy that the budget action attaches automatically.
+
 Blocked, among everything else: any kill switch parameter, the Alpaca keys secret,
 any schedule, any IAM change, versions on the daily stack, an unpaired or deleted
 version, any other added, removed or replaced resource, an empty section, and an
@@ -143,6 +151,8 @@ HEARTBEAT_ALARM = {
 ALARM_SHAPES = {"ScheduleHeartbeatAlarm8852FF3C": HEARTBEAT_ALARM}
 DASHBOARD = "PaperPilotDashboard"
 STACKS[DASHBOARD] = {"dashboard": True}
+AGENT_STACK = "PaperPilotAgentAccess"
+STACKS[AGENT_STACK] = {"agent": True}
 CODE_PROPERTIES = {"Code", "Metadata"}
 # One-time migration: the worker stops taking the paper account from Lambda env.
 WORKER_STACK = "PaperPilotIntradayWorker"
@@ -422,7 +432,7 @@ def problems(stack: str, diff: str, account: str | None = None) -> list[str]:
     lines = _clean(diff)
     if not any(line.strip() for line in lines):
         return [f"{stack}: the diff is empty, so it can't be checked"]
-    if not rules.get("dashboard") and any(
+    if not (rules.get("dashboard") or rules.get("agent")) and any(
             re.search(r"does not exist|doesn't exist|no stack named", line, re.IGNORECASE) for line in lines):
         return [f"{stack}: the stack isn't deployed here yet; deploy it by hand the first time"]
     headers = [i for i, line in enumerate(lines) if line.startswith("Stack ")]
@@ -459,6 +469,8 @@ def problems(stack: str, diff: str, account: str | None = None) -> list[str]:
         found.append(f"{stack}: the diff shows neither changes nor 'There were no differences'")
     if rules.get("dashboard"):
         return found + _dashboard_diff_problems(stack, sections)
+    if rules.get("agent"):
+        return found + _agent_diff_problems(stack, sections)
     for name in sorted(sections):
         if name in REVIEW_SECTIONS:
             found.append(f"{stack}: the diff has {name}, which need a reviewed deploy")
@@ -684,7 +696,8 @@ def _safe_change_details(change_set: object) -> None:
 def change_set_problems(stack: str, change_set: object, template: object = None,
                         account: str | None = None, previous_template: object = None,
                         previous_stack: object = None,
-                        dashboard_tables: tuple[str, str] | None = None) -> list[str]:
+                        dashboard_tables: tuple[str, str] | None = None,
+                        agent_expected: dict | None = None) -> list[str]:
     """Check `aws cloudformation describe-change-set` output: the change set that will run.
 
     With `template` (the change set's own template) and `account`, also check that the
@@ -725,6 +738,8 @@ def change_set_problems(stack: str, change_set: object, template: object = None,
         return [f"{stack}: the change set lists no changes"]
     if rules.get("dashboard"):
         return _dashboard_change_set_problems(stack, changes, template, account, dashboard_tables)
+    if rules.get("agent"):
+        return _agent_change_set_problems(stack, changes, template, account, agent_expected)
 
     found: list[str] = []
     added: list[dict] = []
@@ -1413,6 +1428,545 @@ def _dashboard_template_problems(stack: str, template: object, account: str | No
     return found
 
 
+# ---------------------------------------------------------------- local agent access stack
+
+AGENT_ACTIONS = json.loads((Path(__file__).resolve().parent.parent / "infra" / "agent-access-actions.json")
+                           .read_text(encoding="utf-8"))
+AGENT_ALLOWED = set(AGENT_ACTIONS["agent_allowed"])
+OPERATOR_ALLOWED = set(AGENT_ACTIONS["operator_allowed"])
+# The operator's pinned schedule definitions; the deploy variables fill in names, roles and targets.
+AGENT_PINNED = json.loads((Path(__file__).resolve().parent.parent / "infra" / "agent-operator-schedules.json")
+                          .read_text(encoding="utf-8"))
+# The only agent actions that may be allowed on "*": listing and metric reads that take no resource.
+AGENT_ANY_RESOURCE = {
+    "cloudformation:ListStacks", "lambda:ListFunctions", "scheduler:ListSchedules", "scheduler:ListScheduleGroups",
+    "cloudwatch:DescribeAlarms", "cloudwatch:DescribeAlarmHistory", "cloudwatch:GetMetricData",
+    "cloudwatch:GetMetricStatistics", "cloudwatch:ListMetrics", "logs:DescribeLogGroups", "logs:GetQueryResults",
+    "logs:StopQuery",
+}
+# Every kind of resource the agent access stack may hold. An access key, login profile,
+# group, bot resource or anything else is never on this list.
+AGENT_TYPES = {
+    "AWS::IAM::User", "AWS::IAM::Role", "AWS::IAM::Policy", "AWS::IAM::ManagedPolicy",
+    "AWS::Lambda::Function", "AWS::Lambda::EventInvokeConfig", "AWS::Logs::LogGroup",
+    "AWS::Budgets::Budget", "AWS::Budgets::BudgetsAction", "AWS::CDK::Metadata",
+}
+AGENT_OUTPUTS = {"AgentUserName", "AgentRoleArn", "FreezePolicyArn", "BudgetName", "OperatorFunctionName"}
+AGENT_USER_NAME = "paperpilot-local-agent"
+AGENT_ROLE_NAME = "PaperPilotLocalAgent"
+FREEZE_POLICY_NAME = "PaperPilotLocalAgentFreeze"
+OPERATOR_FUNCTION_NAME = "paperpilot-agent-operator"
+INTRADAY_FUNCTION_NAME = "paperpilot-intraday-paper"
+AGENT_BUDGET_NAME = "PaperPilotMonthly"
+AGENT_DEFAULT_MONTHLY_LIMIT = 50
+INTRADAY_SCHEDULE_GROUP = "paperpilot-intraday-paper"
+INTRADAY_SCHEDULE_NAMES = (
+    "scan", "monitor-open", "monitor-midday", "monitor-late", "early-exit", "regular-exit",
+    "early-flat-check", "regular-flat-check", "missed-scan-check")
+# Denies the agent role must carry on every resource, whatever else changes.
+AGENT_REQUIRED_DENIES = {
+    "iam:Attach*", "iam:Detach*", "iam:Create*", "iam:Put*", "iam:Update*", "iam:Delete*", "iam:PassRole",
+    "sts:*", "secretsmanager:*", "budgets:*", "organizations:*", "lambda:UpdateFunctionCode",
+    "lambda:UpdateFunctionConfiguration", "lambda:CreateFunction", "lambda:AddPermission",
+    "scheduler:UpdateSchedule", "scheduler:CreateSchedule", "scheduler:DeleteSchedule",
+    "cloudformation:Create*", "cloudformation:Update*", "cloudformation:Delete*", "cloudformation:Execute*",
+    "dynamodb:DeleteTable", "dynamodb:PutItem", "cloudtrail:StopLogging",
+}
+AGENT_PROPERTIES = {
+    "AWS::IAM::User": {"UserName", "Tags"},
+    "AWS::IAM::Role": {"AssumeRolePolicyDocument", "Description", "Policies", "RoleName", "MaxSessionDuration", "Tags"},
+    "AWS::IAM::Policy": {"PolicyDocument", "PolicyName", "Roles", "Users"},
+    "AWS::IAM::ManagedPolicy": {"PolicyDocument", "ManagedPolicyName", "Description", "Path"},
+    "AWS::Lambda::Function": {"Architectures", "Code", "Description", "Environment", "FunctionName", "Handler",
+                              "LoggingConfig", "MemorySize", "ReservedConcurrentExecutions", "Role", "Runtime",
+                              "Timeout", "Tags"},
+    "AWS::Lambda::EventInvokeConfig": {"FunctionName", "Qualifier", "MaximumRetryAttempts"},
+    "AWS::Logs::LogGroup": {"RetentionInDays", "Tags"},
+    "AWS::Budgets::Budget": {"Budget", "NotificationsWithSubscribers"},
+    "AWS::Budgets::BudgetsAction": {"ActionThreshold", "ActionType", "ApprovalModel", "BudgetName", "Definition",
+                                    "ExecutionRoleArn", "NotificationType", "Subscribers"},
+    "AWS::CDK::Metadata": {"Analytics"},
+}
+
+
+def agent_expected_from_env(env: dict) -> dict | None:
+    """The names the agent stack was deployed for, from the deploy variables, or None if any is missing."""
+    keys = ("AGENT_DAILY_FUNCTION", "AGENT_DAILY_SCHEDULES", "AGENT_DAILY_SCHEDULER_ROLE",
+            "AGENT_INTRADAY_SCHEDULER_ROLE", "DASHBOARD_DAILY_TABLE", "DASHBOARD_INTRADAY_TABLE")
+    if not all(env.get(k) for k in keys):
+        return None
+    daily = [n.strip() for n in env["AGENT_DAILY_SCHEDULES"].split(",") if n.strip()]
+    limit: object = env.get("AGENT_MONTHLY_LIMIT") or AGENT_DEFAULT_MONTHLY_LIMIT
+    try:
+        limit = float(limit)
+    except ValueError:
+        pass  # left as text, so it matches no budget amount and the deploy stops
+    return {"daily_function": env["AGENT_DAILY_FUNCTION"], "daily_schedules": daily, "monthly_limit": limit,
+            "daily_role": env["AGENT_DAILY_SCHEDULER_ROLE"], "intraday_role": env["AGENT_INTRADAY_SCHEDULER_ROLE"],
+            "tables": (env["DASHBOARD_DAILY_TABLE"], env["DASHBOARD_INTRADAY_TABLE"])}
+
+
+OPERATOR_SOURCE = Path(__file__).resolve().parent.parent / "paperpilot" / "agent_operator"
+CDK_ASSET_BUCKET_SUB = "cdk-hnb659fds-assets-${AWS::AccountId}-${AWS::Region}"
+
+
+def cdk_asset_bucket_ok(value: object, account: str | None, *, in_template: bool) -> bool:
+    """True only for the CDK asset bucket of this account and region, in either of the two
+    forms the default synthesizer writes: the pseudo-parameter form when the stack has no
+    environment ({"Fn::Sub": ...} in a template, the bare placeholder string in an assets
+    manifest), or the exact concrete name when the stack is bound to an account and region,
+    as bin/paperpilot-agent-access.ts is in CI. Any other bucket, account or region is refused."""
+    if value == ({"Fn::Sub": CDK_ASSET_BUCKET_SUB} if in_template else CDK_ASSET_BUCKET_SUB):
+        return True
+    return isinstance(account, str) and re.fullmatch(r"\d{12}", account) is not None \
+        and value == f"cdk-hnb659fds-assets-{account}-{REGION}"
+
+
+def agent_assets_from_manifest(path: str, account: str | None = None) -> dict:
+    """The zip assets this run's own synth staged, from cdk.out's <stack>.assets.json:
+    object key in the CDK asset bucket -> the staged directory it was zipped from.
+    Destinations count only in this account's and region's CDK asset bucket."""
+    manifest = json.loads(Path(path).read_text(encoding="utf-8"))
+    if not isinstance(manifest, dict) or manifest.get("dockerImages"):
+        raise ValueError("unexpected assets manifest")
+    out = {}
+    for asset in (manifest.get("files") or {}).values():
+        source = asset.get("source") or {}
+        if source.get("packaging") != "zip" or not isinstance(source.get("path"), str):
+            continue
+        staged = (Path(path).parent / source["path"]).resolve()
+        for dest in (asset.get("destinations") or {}).values():
+            if cdk_asset_bucket_ok(dest.get("bucketName"), account, in_template=False) \
+                    and isinstance(dest.get("objectKey"), str):
+                out[dest["objectKey"]] = staged
+    return out
+
+
+def _source_files(root: Path) -> dict | None:
+    """Relative path -> bytes for every file under `root`, without Python caches."""
+    if not root.is_dir():
+        return None
+    return {str(f.relative_to(root)): f.read_bytes() for f in sorted(root.rglob("*"))
+            if f.is_file() and "__pycache__" not in f.parts and f.suffix != ".pyc"}
+
+
+def _agent_diff_problems(stack: str, sections: dict[str, list[str]]) -> list[str]:
+    """First pass on the diff text: only the agent stack's own kinds of resources, nothing removed or replaced.
+
+    The change set and its whole template are checked before anything runs.
+    """
+    found: list[str] = []
+    allowed = {"Resources", "Outputs", "Parameters", "Conditions", "IAM Statement Changes", "IAM Policy Changes"}
+    for name in sorted(sections):
+        if name not in allowed:
+            found.append(f"{stack}: the diff has {name}, which the agent stack never has")
+        elif not sections[name]:
+            found.append(f"{stack}: the {name} section is empty, so the diff looks cut off")
+    for line in sections.get("Parameters", []):
+        if not DEEPER.match(line) and not re.match(r"^\[[+~-]\] Parameter BootstrapVersion ", line):
+            found.append(f"{stack}: changes a parameter other than CDK's BootstrapVersion: {line}")
+    for line in sections.get("Outputs", []):
+        m = OUTPUT_LINE.match(line)
+        if m is None:
+            if not DEEPER.match(line):
+                found.append(f"{stack}: unrecognised line in Outputs: {line}")
+        elif m["name"] not in AGENT_OUTPUTS:
+            found.append(f"{stack}: changes an output the agent stack doesn't have: {line}")
+    for r in _resources(sections.get("Resources", [])):
+        if r["type"] is None:
+            found.append(f"{stack}: unrecognised line in Resources: {r['line']}")
+            continue
+        rtype, line = r["type"], r["line"]
+        if rtype in PROTECTED_TYPES:
+            found.append(f"{stack}: changes {PROTECTED_TYPES[rtype]}: {line}")
+        elif rtype not in AGENT_TYPES:
+            found.append(f"{stack}: has a kind of resource the agent stack never has: {line}")
+        elif r["op"] == "-" or REPLACE_FLAG.search(r["flag"]) or any(REPLACE_FLAG.search(rest) for _, _, rest in r["props"]):
+            found.append(f"{stack}: removes or replaces a resource (the freeze or the fence could be lost): {line}")
+    return found
+
+
+def _agent_change_set_problems(stack: str, changes: list, template: object, account: str | None,
+                               expected: dict | None) -> list[str]:
+    found: list[str] = []
+    for item in changes:
+        rc = item.get("ResourceChange") if isinstance(item, dict) else None
+        if not isinstance(item, dict) or item.get("Type") != "Resource" or not isinstance(rc, dict):
+            found.append(f"{stack}: unrecognised change set entry")
+            continue
+        if rc.get("ChangeSetId") or item.get("ChangeSetId"):
+            found.append(f"{stack}: nested child change-set links are not allowed")
+            continue
+        action, rtype, logical = rc.get("Action"), rc.get("ResourceType"), rc.get("LogicalResourceId")
+        label = f"{action} {rtype} {logical}"
+        if action not in ("Add", "Modify"):
+            found.append(f"{stack}: only adds and changes are automatic; {label} needs a reviewed deploy")
+        elif rtype in PROTECTED_TYPES:
+            found.append(f"{stack}: changes {PROTECTED_TYPES[rtype]}: {label}")
+        elif rtype not in AGENT_TYPES:
+            found.append(f"{stack}: has a kind of resource the agent stack never has: {label}")
+        elif action == "Modify" and rc.get("Replacement") in ("True", "Conditional"):
+            found.append(f"{stack}: may replace a resource (the freeze or the fence could be lost): {label}")
+    actions = [(item.get("ResourceChange") or {}).get("Action") for item in changes if isinstance(item, dict)]
+    if changes and all(a == "Add" for a in actions) and isinstance(template, dict) \
+            and isinstance(template.get("Resources"), dict):
+        # A create must make every resource in the template: none may be left out of it.
+        added = {(item.get("ResourceChange") or {}).get("LogicalResourceId") for item in changes}
+        missing = sorted(set(template["Resources"]) - added)
+        if missing:
+            found.append(f"{stack}: creating the stack leaves out {', '.join(missing)}")
+    found.extend(agent_template_problems(stack, template, account, expected))
+    return found
+
+
+def _statements(doc: object) -> list | None:
+    if not isinstance(doc, dict):
+        return None
+    st = doc.get("Statement")
+    st = st if isinstance(st, list) else [st]
+    return st if all(isinstance(s, dict) for s in st) else None
+
+
+def _trust(role: dict) -> list:
+    """The principals a role's trust policy allows, as (kind, value) pairs."""
+    out = []
+    for s in _statements(role.get("AssumeRolePolicyDocument")) or [None]:
+        if not isinstance(s, dict) or s.get("Effect") != "Allow" or s.get("Action") != "sts:AssumeRole" \
+                or set(s) - {"Effect", "Action", "Principal", "Condition"} or not isinstance(s.get("Principal"), dict):
+            out.append(("unreadable", None))
+            continue
+        for kind, value in s["Principal"].items():
+            for v in _as_list(value):
+                out.append((kind, json.dumps(v, sort_keys=True), s.get("Condition")))
+    return out
+
+
+def agent_template_problems(stack: str, template: object, account: str | None, expected: dict | None) -> list[str]:
+    """The agent stack's template must keep the agent fenced in and the freeze armed.
+
+    References are checked by exact shape ({"Ref": id}, {"Fn::GetAtt": [id, "Arn"]}, or a
+    Fn::Join spelled out to an exact string), never by searching the text.
+    """
+    if not isinstance(template, dict) or not isinstance(template.get("Resources"), dict):
+        return [f"{stack}: the change set's template can't be read"]
+    resources = template["Resources"]
+    if template.get("Transform") or any(not isinstance(r, dict) or not isinstance(r.get("Type"), str)
+                                        for r in resources.values()):
+        return [f"{stack}: the change set template contains a transform or unreadable resource"]
+    if not account or not re.fullmatch(r"\d{12}", account):
+        return [f"{stack}: the account to deploy to isn't known, so the template can't be checked"]
+    if expected is None:
+        return [f"{stack}: the deploy didn't say which bot function, tables, schedules and roles the agent is for"]
+    found: list[str] = []
+    if "Conditions" in template:
+        found.append(f"{stack}: the template has conditions, so a resource such as the freeze could be left out")
+    of: dict[str, list[str]] = {}
+    for logical, r in resources.items():
+        rtype = r["Type"]
+        if "Condition" in r:
+            found.append(f"{stack}: {logical} is created only on a condition; every agent resource is unconditional")
+        of.setdefault(rtype, []).append(logical)
+        if rtype not in AGENT_TYPES:
+            found.append(f"{stack}: has a kind of resource the agent stack never has: {rtype} {logical}")
+            continue
+        props = r.get("Properties") or {}
+        extra = set(props) - AGENT_PROPERTIES[rtype]
+        if not isinstance(props, dict) or extra:
+            found.append(f"{stack}: {rtype} {logical} sets properties the agent stack never sets: {sorted(extra)}")
+        if r.get("DeletionPolicy") not in (None, "Delete", "Retain") or "UpdateReplacePolicy" in r and \
+                r["UpdateReplacePolicy"] not in ("Delete", "Retain"):
+            found.append(f"{stack}: {logical} has an unexpected deletion policy")
+    if found:
+        return found
+
+    def one(rtype: str) -> str | None:
+        ids = of.get(rtype, [])
+        if len(ids) != 1:
+            found.append(f"{stack}: expected exactly one {rtype}, found {len(ids)}")
+            return None
+        return ids[0]
+
+    P = lambda logical: resources[logical].get("Properties") or {}  # noqa: E731
+    user, fn, budget, action, freeze = (one("AWS::IAM::User"), one("AWS::Lambda::Function"),
+                                        one("AWS::Budgets::Budget"), one("AWS::Budgets::BudgetsAction"),
+                                        one("AWS::IAM::ManagedPolicy"))
+    roles = of.get("AWS::IAM::Role", [])
+    if found:
+        return found
+    if P(user).get("UserName") != AGENT_USER_NAME:
+        found.append(f"{stack}: the agent user isn't {AGENT_USER_NAME}")
+    agent_roles = [r for r in roles if P(r).get("RoleName") == AGENT_ROLE_NAME]
+    operator_role = _arn_of(P(fn).get("Role"), set(roles))
+    budget_role = _arn_of(P(action).get("ExecutionRoleArn"), set(roles))
+    if len(agent_roles) != 1 or operator_role is None or budget_role is None \
+            or len({agent_roles[0], operator_role, budget_role}) != 3 or len(roles) != 3:
+        return found + [f"{stack}: expected exactly three roles: the agent's, the operator's and the budget action's"]
+    agent_role = agent_roles[0]
+
+    names = {("Ref", agent_role): AGENT_ROLE_NAME, ("GetAtt", agent_role, "Arn"): f"arn:aws:iam::{account}:role/{AGENT_ROLE_NAME}",
+             ("Ref", user): AGENT_USER_NAME, ("GetAtt", user, "Arn"): f"arn:aws:iam::{account}:user/{AGENT_USER_NAME}",
+             ("Ref", freeze): "<freeze policy>", ("Ref", fn): OPERATOR_FUNCTION_NAME,
+             ("GetAtt", fn, "Arn"): f"arn:aws:lambda:{REGION}:{account}:function:{OPERATOR_FUNCTION_NAME}"}
+    for lg in of.get("AWS::Logs::LogGroup", []):
+        names[("GetAtt", lg, "Arn")] = f"<log group {lg}>"
+        names[("Ref", lg)] = f"<log group {lg}>"
+
+    # Trust: each role trusts exactly what it should.
+    for role, want in ((agent_role, [("AWS", json.dumps({"Fn::GetAtt": [user, "Arn"]}, sort_keys=True), None)]),
+                       (operator_role, [("Service", json.dumps("lambda.amazonaws.com"), None)])):
+        if _trust(resources[role]["Properties"]) != want:
+            found.append(f"{stack}: role {role} is trusted by something other than its one principal")
+    bt = _trust(resources[budget_role]["Properties"])
+    cond = bt[0][2] if len(bt) == 1 else None
+    if len(bt) != 1 or bt[0][:2] != ("Service", json.dumps("budgets.amazonaws.com")) \
+            or not isinstance(cond, dict) or list(cond) != ["StringEquals"] \
+            or not isinstance(cond["StringEquals"], dict) or list(cond["StringEquals"]) != ["aws:SourceAccount"] \
+            or _render(cond["StringEquals"]["aws:SourceAccount"], account) != account:
+        found.append(f"{stack}: the budget action's role is trusted by something other than AWS Budgets in this account")
+    if not isinstance(P(agent_role).get("MaxSessionDuration", 3600), int) or P(agent_role).get("MaxSessionDuration", 3600) > 3600:
+        found.append(f"{stack}: the agent's sessions may last longer than an hour")
+
+    # Every policy: whose it is, and its statements.
+    docs: dict[str, list] = {agent_role: [], operator_role: [], budget_role: [], user: []}
+    for role in (agent_role, operator_role, budget_role):
+        for p in P(role).get("Policies") or []:
+            st = _statements(p.get("PolicyDocument") if isinstance(p, dict) else None)
+            if st is None:
+                found.append(f"{stack}: an inline policy on {role} can't be read")
+            else:
+                docs[role].extend(st)
+    for logical in of.get("AWS::IAM::Policy", []):
+        p = P(logical)
+        owners = [_ref(x) for x in _as_list(p.get("Roles") or [])] + [_ref(x) for x in _as_list(p.get("Users") or [])]
+        st = _statements(p.get("PolicyDocument"))
+        if len(owners) != 1 or owners[0] not in docs or st is None:
+            found.append(f"{stack}: policy {logical} isn't attached to exactly one of the stack's own principals")
+        else:
+            docs[owners[0]].extend(st)
+
+    def allows(statements: list, allowed: set, who: str) -> list[dict]:
+        out = []
+        for s in statements:
+            if s.get("Effect") == "Deny":
+                continue  # a deny only takes rights away; the required denies are checked separately
+            acts = _actions(s)
+            if acts is None:
+                found.append(f"{stack}: {who} has an allow with NotAction, NotResource or an unreadable action")
+                continue
+            if s.get("Effect") == "Allow":
+                bad = [a for a in acts if a not in allowed or "*" in a]
+                if bad:
+                    found.append(f"{stack}: {who} may not allow {', '.join(sorted(bad))}")
+                out.append(s)
+            elif s.get("Effect") != "Deny":
+                found.append(f"{stack}: {who} has a statement that's neither Allow nor Deny")
+        return out
+
+    def spelled(values) -> list:
+        return [_render(v, account, names) for v in _as_list(values)]
+
+    # The agent: its one write is invoking the operator, and the required denies stay.
+    operator_arn = names[("GetAtt", fn, "Arn")]
+    pre = f"arn:aws:{{}}:{REGION}:{account}:"
+    fns = [f"{pre.format('lambda')}function:{n}" for n in
+           (expected["daily_function"], INTRADAY_FUNCTION_NAME, OPERATOR_FUNCTION_NAME)]
+    readable = {
+        "cloudformation": {f"{pre.format('cloudformation')}stack/PaperPilot*/*"},
+        "lambda": set(fns) | {f"{f}:*" for f in fns},
+        "scheduler": {f"{pre.format('scheduler')}{x}" for x in (
+            "schedule/default/*", f"schedule/{INTRADAY_SCHEDULE_GROUP}/*",
+            "schedule-group/default", f"schedule-group/{INTRADAY_SCHEDULE_GROUP}")},
+        "dynamodb": {f"{pre.format('dynamodb')}table/{t}{x}" for t in expected["tables"] for x in ("", "/index/*")},
+        "ssm": {f"arn:aws:ssm:{REGION}:{account}{x}" for x in KILL_SWITCH_SUFFIXES},
+        "logs": {f"{pre.format('logs')}log-group:PaperPilot*", f"{pre.format('logs')}log-group:PaperPilot*:*"},
+    }
+    for s in allows(docs[agent_role], AGENT_ALLOWED, "the agent role"):
+        acts, res = _actions(s), spelled(s.get("Resource"))
+        if "lambda:InvokeFunction" in acts:
+            if acts != ["lambda:InvokeFunction"] or res != [operator_arn]:
+                found.append(f"{stack}: the agent may invoke something other than the operator")
+        elif not res or any(r is None for r in res):
+            found.append(f"{stack}: an agent allow statement names resources that can't be spelled out")
+        else:
+            for a in acts:
+                ok = {"*"} if a in AGENT_ANY_RESOURCE else readable.get(a.split(":")[0], set())
+                wide = sorted(r for r in res if r not in ok)
+                if wide:
+                    found.append(f"{stack}: the agent role may use {a} on {', '.join(wide)}, "
+                                 f"beyond the bots' own resources")
+        if s.get("Condition") or set(s) - {"Sid", "Effect", "Action", "Resource"}:
+            found.append(f"{stack}: an agent allow statement has conditions or other keys, which it never needs")
+    deny_all = [s for s in docs[agent_role] if s.get("Effect") == "Deny" and s.get("Resource") == "*"
+                and _actions(s) is not None and not s.get("Condition")]
+    denied = {a for s in deny_all for a in _actions(s)}
+    missing = AGENT_REQUIRED_DENIES - denied
+    if missing:
+        found.append(f"{stack}: the agent role no longer denies {', '.join(sorted(missing))}")
+    if not any(s.get("Effect") == "Deny" and s.get("Action") == "lambda:InvokeFunction"
+               and set(s) <= {"Sid", "Effect", "Action", "NotResource"}
+               and spelled(s.get("NotResource")) == [operator_arn] for s in docs[agent_role]):
+        found.append(f"{stack}: the agent role no longer denies invoking anything but the operator")
+    kill_switches = sorted(f"arn:aws:ssm:{REGION}:{account}{x}" for x in KILL_SWITCH_SUFFIXES)
+    if not any(s.get("Effect") == "Deny" and _actions(s) is not None and not s.get("Condition")
+               and {"ssm:PutParameter", "ssm:DeleteParameter", "ssm:LabelParameterVersion"} <= set(_actions(s))
+               and sorted(r or "" for r in spelled(s.get("Resource"))) == kill_switches for s in docs[agent_role]):
+        found.append(f"{stack}: the agent role no longer denies writes to both kill switches")
+    if docs[user] and [(_actions(s), spelled(s.get("Resource")), s.get("Effect")) for s in docs[user]] != [
+            (["sts:AssumeRole"], [names[("GetAtt", agent_role, "Arn")]], "Allow")]:
+        found.append(f"{stack}: the agent user may do more than start an agent-role session")
+    if not docs[user]:
+        found.append(f"{stack}: the agent user's assume-role policy is missing")
+
+    # The operator: only the bots' exact schedules, the two exact scheduler roles, its own logs.
+    want_schedules = sorted(
+        [f"arn:aws:scheduler:{REGION}:{account}:schedule/default/{n}" for n in expected["daily_schedules"]]
+        + [f"arn:aws:scheduler:{REGION}:{account}:schedule/{INTRADAY_SCHEDULE_GROUP}/paperpilot-intraday-{n}"
+           for n in INTRADAY_SCHEDULE_NAMES])
+    want_roles = sorted(f"arn:aws:iam::{account}:role/{n}" for n in (expected["daily_role"], expected["intraday_role"]))
+    log_arns = {f"<log group {lg}>" for lg in of.get("AWS::Logs::LogGroup", [])}
+    for s in allows(docs[operator_role], OPERATOR_ALLOWED, "the operator role"):
+        acts, res = set(_actions(s)), spelled(s.get("Resource"))
+        if acts <= {"scheduler:GetSchedule", "scheduler:UpdateSchedule"}:
+            if sorted(r or "" for r in res) != want_schedules:
+                found.append(f"{stack}: the operator may change schedules other than the bots' twelve")
+        elif acts == {"iam:PassRole"}:
+            if sorted(r or "" for r in res) != want_roles or s.get("Condition") != {
+                    "StringEquals": {"iam:PassedToService": "scheduler.amazonaws.com"}}:
+                found.append(f"{stack}: the operator may pass roles other than the two scheduler roles to Scheduler")
+        elif acts <= {"logs:CreateLogStream", "logs:PutLogEvents"}:
+            if not res or not all(r is not None and any(r == a or r == f"{a}:*" for a in log_arns) for r in res):
+                found.append(f"{stack}: the operator may write logs outside its own log group")
+        else:
+            found.append(f"{stack}: the operator has an unexpected permission: {sorted(acts)}")
+    op_denied = {a for s in docs[operator_role] if s.get("Effect") == "Deny" and s.get("Resource") == "*"
+                 and _actions(s) is not None and not s.get("Condition") for a in _actions(s)}
+    for a in ("lambda:InvokeFunction", "lambda:UpdateFunctionCode", "iam:Attach*", "secretsmanager:*",
+              "scheduler:DeleteSchedule", "scheduler:CreateSchedule"):
+        if a not in op_denied:
+            found.append(f"{stack}: the operator role no longer denies {a}")
+    fp = P(fn)
+    if fp.get("FunctionName") != OPERATOR_FUNCTION_NAME:
+        found.append(f"{stack}: the operator function isn't {OPERATOR_FUNCTION_NAME}")
+    if fp.get("ReservedConcurrentExecutions") not in (None, 1):
+        found.append(f"{stack}: the operator may run more than one request at a time")
+    if fp.get("Handler") != "handler.handler" or fp.get("Runtime") != "python3.13" \
+            or not isinstance(fp.get("Timeout"), int) or not 0 < fp["Timeout"] <= 60:
+        found.append(f"{stack}: the operator's handler, runtime or timeout isn't the reviewed one")
+    code = fp.get("Code") or {}
+    if set(code) != {"S3Bucket", "S3Key"} or not cdk_asset_bucket_ok(code.get("S3Bucket"), account, in_template=True) \
+            or not isinstance(code.get("S3Key"), str) or not code["S3Key"].endswith(".zip"):
+        found.append(f"{stack}: the operator's code doesn't come from this repository's CDK asset bucket")
+    else:
+        staged = (expected.get("operator_assets") or {}).get(code["S3Key"])
+        if staged is None:
+            found.append(f"{stack}: the operator's code isn't an asset this run built, so it can't be "
+                         f"confirmed as the reviewed code")
+        elif _source_files(staged) != _source_files(OPERATOR_SOURCE):
+            found.append(f"{stack}: the operator's code differs from paperpilot/agent_operator in this commit")
+    logs = (fp.get("LoggingConfig") or {})
+    if set(logs) != {"LogGroup"} or _ref(logs.get("LogGroup")) not in of.get("AWS::Logs::LogGroup", []):
+        found.append(f"{stack}: the operator doesn't log to its own log group")
+    env_vars = ((fp.get("Environment") or {}).get("Variables") or {})
+    if set(env_vars) != {"SCHEDULES", "MIN_INTERVAL_SECONDS", "SERIALIZED"}:
+        found.append(f"{stack}: the operator has unexpected or missing settings")
+    if env_vars.get("MIN_INTERVAL_SECONDS") != str(AGENT_PINNED["min_interval_seconds"]):
+        found.append(f"{stack}: the operator's wait between changes isn't "
+                     f"{AGENT_PINNED['min_interval_seconds']} seconds")
+    want_groups = json.loads(json.dumps(AGENT_PINNED["groups"]))
+    daily_group, intraday_group = want_groups
+    daily_group.update(role_arn=f"arn:aws:iam::{account}:role/{expected['daily_role']}",
+                       target_arn=f"{pre.format('lambda')}function:{expected['daily_function']}")
+    if len(expected["daily_schedules"]) == len(daily_group["schedules"]):
+        daily_group["schedules"] = [[n, m, e] for n, (_, m, e) in zip(expected["daily_schedules"], daily_group["schedules"])]
+    intraday_group.update(role_arn=f"arn:aws:iam::{account}:role/{expected['intraday_role']}",
+                          target_function_arn=f"{pre.format('lambda')}function:{INTRADAY_FUNCTION_NAME}")
+    pinned = _render(env_vars.get("SCHEDULES"), account, names)
+    try:
+        pinned_groups = json.loads(pinned) if isinstance(pinned, str) else None
+    except json.JSONDecodeError:
+        pinned_groups = None
+    if pinned_groups != want_groups:
+        found.append(f"{stack}: the operator's schedule definitions (times, targets, roles, retries) "
+                     f"aren't the reviewed ones in infra/agent-operator-schedules.json")
+    serialized = env_vars.get("SERIALIZED")
+    if serialized not in ("true", "false") or (serialized == "true") != (fp.get("ReservedConcurrentExecutions") == 1):
+        found.append(f"{stack}: the operator says it runs one request at a time but isn't set up to")
+    invoke_configs = of.get("AWS::Lambda::EventInvokeConfig", [])
+    if len(invoke_configs) != 1:
+        found.append(f"{stack}: expected exactly one operator no-retry setting, found {len(invoke_configs)}")
+    for logical in invoke_configs:
+        c = P(logical)
+        if _ref(c.get("FunctionName")) != fn or c.get("MaximumRetryAttempts") != 0 or c.get("Qualifier") != "$LATEST":
+            found.append(f"{stack}: an invoke setting isn't the operator's no-retry setting")
+
+    # The budget budgets real money and the freeze stays armed.
+    b = P(budget).get("Budget") or {}
+    limit = (b.get("BudgetLimit") or {})
+    if b.get("BudgetType") != "COST" or b.get("TimeUnit") != "MONTHLY" or limit.get("Unit") != "USD" \
+            or not isinstance(limit.get("Amount"), (int, float)) or not 0 < limit["Amount"] <= 1000:
+        found.append(f"{stack}: the budget isn't a monthly cost budget in US dollars of at most $1,000")
+    elif limit["Amount"] != expected["monthly_limit"]:
+        want = expected["monthly_limit"]
+        want = f"{want:g}" if isinstance(want, float) else repr(want)
+        found.append(f"{stack}: the budget is ${limit['Amount']:g}, not the ${want} "
+                     f"the deploy asked for (AGENT_MONTHLY_LIMIT, $50 when unset)")
+    if set(b) != {"BudgetLimit", "BudgetName", "BudgetType", "TimeUnit"} or set(limit) != {"Amount", "Unit"} \
+            or b.get("BudgetName") != AGENT_BUDGET_NAME:
+        found.append(f"{stack}: the budget has filters or settings that could leave spending out of it")
+    notes = P(budget).get("NotificationsWithSubscribers") or []
+    if not any(isinstance(n, dict) and (n.get("Notification") or {}) == {
+            "ComparisonOperator": "GREATER_THAN", "NotificationType": "ACTUAL", "Threshold": 100,
+            "ThresholdType": "PERCENTAGE"} for n in notes) or not all(
+            isinstance(n, dict) and n.get("Subscribers") and all(
+                isinstance(x, dict) and x.get("SubscriptionType") == "EMAIL" and x.get("Address") for x in n["Subscribers"])
+            for n in notes):
+        found.append(f"{stack}: the budget no longer emails when spending passes the limit")
+    a = P(action)
+    d = ((a.get("Definition") or {}).get("IamActionDefinition") or {})
+    th = a.get("ActionThreshold") or {}
+    if (a.get("ActionType") != "APPLY_IAM_POLICY" or a.get("ApprovalModel") != "AUTOMATIC"
+            or a.get("NotificationType") != "ACTUAL" or th.get("Type") != "PERCENTAGE"
+            or th.get("Value") != 100 or set(th) != {"Type", "Value"}
+            or a.get("BudgetName") != b.get("BudgetName") or _ref(d.get("PolicyArn")) != freeze
+            or [_ref(x) for x in _as_list(d.get("Roles") or [])] != [agent_role]
+            or [_ref(x) for x in _as_list(d.get("Users") or [])] != [user] or set(d) - {"PolicyArn", "Roles", "Users"}
+            or set(a.get("Definition") or {}) != {"IamActionDefinition"}
+            or not a.get("Subscribers") or not all(isinstance(x, dict) and x.get("Type") == "EMAIL" and x.get("Address")
+                                                    for x in a["Subscribers"])):
+        found.append(f"{stack}: the budget action no longer freezes the agent role and user automatically")
+    fpd = P(freeze)
+    if fpd.get("ManagedPolicyName") != FREEZE_POLICY_NAME or fpd.get("Path", "/") != "/" or [
+            (_actions(s), s.get("Effect"), s.get("Resource"), set(s) - {"Sid"})
+            for s in _statements(fpd.get("PolicyDocument")) or []] != [(["*"], "Deny", "*", {"Effect", "Action", "Resource"})]:
+        found.append(f"{stack}: the freeze policy isn't a single deny-everything statement")
+    # The budget action's role must hold exactly its two attach statements and nothing else, no
+    # deny included: anything less, or a deny, leaves the freeze configured but unable to attach.
+    def canon(s: dict):
+        cond = s.get("Condition") or {}
+        return (s.get("Effect"), tuple(sorted(_actions(s) or [])), tuple(spelled(s.get("Resource"))),
+                tuple(sorted(cond)), _ref((cond.get("ArnEquals") or {}).get("iam:PolicyARN")),
+                tuple(sorted((cond.get("ArnEquals") or {}))), tuple(sorted(set(s) - {"Sid"})))
+    keys = ("Action", "Condition", "Effect", "Resource")
+    want_budget = sorted([
+        ("Allow", ("iam:AttachRolePolicy", "iam:DetachRolePolicy"), (names[("GetAtt", agent_role, "Arn")],),
+         ("ArnEquals",), freeze, ("iam:PolicyARN",), keys),
+        ("Allow", ("iam:AttachUserPolicy", "iam:DetachUserPolicy"), (names[("GetAtt", user, "Arn")],),
+         ("ArnEquals",), freeze, ("iam:PolicyARN",), keys)], key=repr)
+    if sorted((canon(s) for s in docs[budget_role]), key=repr) != want_budget:
+        found.append(f"{stack}: the budget action's role isn't exactly allowed to attach the freeze to the agent "
+                     f"role and user (missing, extra or denied permissions)")
+    for s in allows(docs[budget_role], {"iam:AttachRolePolicy", "iam:DetachRolePolicy", "iam:AttachUserPolicy",
+                                        "iam:DetachUserPolicy"}, "the budget action's role"):
+        target = {"iam:AttachRolePolicy": ("GetAtt", agent_role, "Arn"), "iam:DetachRolePolicy": ("GetAtt", agent_role, "Arn"),
+                  "iam:AttachUserPolicy": ("GetAtt", user, "Arn"), "iam:DetachUserPolicy": ("GetAtt", user, "Arn")}
+        want = {names[target[x]] for x in _actions(s)}
+        cond = s.get("Condition") or {}
+        if len(want) != 1 or spelled(s.get("Resource")) != list(want) \
+                or _ref((cond.get("ArnEquals") or {}).get("iam:PolicyARN")) != freeze or set(cond) != {"ArnEquals"}:
+            found.append(f"{stack}: the budget action's role may attach more than the freeze policy to the agent")
+    return found
+
+
 def main(argv: list[str]) -> int:
     args = argv[1:]
     if args and args[0] == "--change-set":
@@ -1424,6 +1978,13 @@ def main(argv: list[str]) -> int:
                 return 2
             previous_template_path, previous_stack_path = rest[i + 1:i + 3]
             rest = rest[:i] + rest[i + 3:]
+        agent_assets = None
+        if "--assets" in rest:
+            i = rest.index("--assets")
+            if i + 1 >= len(rest):
+                return 2
+            agent_assets = rest[i + 1]
+            rest = rest[:i] + rest[i + 2:]
         account = None
         if "--account" in rest:
             i = rest.index("--account")
@@ -1431,7 +1992,7 @@ def main(argv: list[str]) -> int:
             rest = rest[:i] + rest[i + 2:]
         if len(rest) != 3 or not account or not re.fullmatch(r"\d{12}", account):
             print("usage: ci_deploy_guard.py --change-set STACK CHANGE_SET_JSON TEMPLATE_JSON "
-                  "--account ACCOUNT_ID", file=sys.stderr)
+                  "--account ACCOUNT_ID [--assets ASSETS_MANIFEST]", file=sys.stderr)
             return 2
         stack, cs_path, tpl_path = rest
         try:
@@ -1451,8 +2012,15 @@ def main(argv: list[str]) -> int:
             print(f"Automatic deploy stopped: can't read the change set or its template ({exc}).")
             return 1
         tables = (os.environ.get("DASHBOARD_DAILY_TABLE", ""), os.environ.get("DASHBOARD_INTRADAY_TABLE", ""))
+        expected = agent_expected_from_env(os.environ)
+        if expected is not None and agent_assets is not None:
+            try:
+                expected["operator_assets"] = agent_assets_from_manifest(agent_assets, account)
+            except (OSError, ValueError, AttributeError, json.JSONDecodeError) as exc:
+                print(f"Automatic deploy stopped: can't read the assets manifest ({exc}).")
+                return 1
         found = change_set_problems(stack, change_set, template, account, previous_template, previous_stack,
-                                    tables if all(tables) else None)
+                                    tables if all(tables) else None, expected)
         if found:
             _safe_change_details(change_set)
         what = "change set"

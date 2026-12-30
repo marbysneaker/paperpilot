@@ -15,9 +15,35 @@ schedules on or off. Bot code changes go through a reviewed PR, and CI deploys t
 including calls to the operator. It does not undo changes already made, and it does not stop
 the bots or anything else in the account from spending.
 
-CI never deploys this stack: `scripts/ci_deploy.sh` doesn't list it, so it refuses the stack
-name. (CI can create IAM in general: the dashboard stack it may create has a role.) This stack
-is deployed by hand, once, by marby.
+**Auto-deploy.** CI deploys this stack once the repository variables below are set; until
+then it skips it. Its change set must pass its own full template check in
+`scripts/ci_deploy_guard.py` (only adds and in-place changes, no conditional resources, every
+agent read limited to the bots' own resources, the freeze unconditional and the budget exactly
+`AGENT_MONTHLY_LIMIT` over all spending, the operator limited to the names in the variables
+with the schedule definitions and cooldown pinned in `infra/agent-operator-schedules.json`, the budget action's role exactly able to attach the freeze, and the operator's code checked file by file against `paperpilot/agent_operator` in the same commit), and
+it never makes an access key. A change to a bot schedule's time or settings has to be made in
+that file too, or the guard stops the deploy. The
+freeze test and the agent's key stay marby's, by hand. First add
+`arn:aws:cloudformation:us-west-2:ACCOUNT_ID:stack/PaperPilotAgentAccess/*` to the
+`PaperPilotGitHubDeploy` role's stack-reading statement (as in `infra/iam/github-deploy-policy.json`),
+or the deploy run stops with AccessDenied. Then set these repository variables:
+
+| Variable | Value |
+|---|---|
+| `AGENT_DAILY_FUNCTION` | `PaperPilot` stack output `FunctionName` |
+| `AGENT_DAILY_SCHEDULES` | the daily stack's three schedule names, comma-separated, in order AfterClose, PreOpenRetry, PreOpenCheck |
+| `AGENT_DAILY_SCHEDULER_ROLE` | the `PaperPilot` stack's scheduler role name |
+| `AGENT_INTRADAY_SCHEDULER_ROLE` | the `PaperPilotIntradaySchedules` stack's scheduler role name |
+| `DASHBOARD_DAILY_TABLE`, `DASHBOARD_INTRADAY_TABLE` | already set for the dashboard |
+| `AGENT_MONTHLY_LIMIT` | optional, default 50 |
+| `AGENT_SKIP_OPERATOR_CONCURRENCY` | optional, `true` only for accounts that refuse any Lambda reservation |
+
+The commands under "Deploy by hand" below find the names. Two things to check after the first
+automatic create: that the CDK execution role was allowed to create the IAM user and roles (if
+it was narrowed to code-only, the create fails and nothing is left behind), and that
+termination protection is on (`aws cloudformation update-termination-protection
+--enable-termination-protection --stack-name PaperPilotAgentAccess`), because a stack created
+from a change set may not get it.
 
 ## What it creates
 
@@ -133,7 +159,7 @@ build if either role allows an action that isn't on its list, or takes a managed
 - **Not included:** flipping the kill switches when the budget trips, and a CloudTrail trail.
   Both are possible follow-ups.
 
-## Deploy (marby, by hand, admin credentials, same account and region as the bots)
+## Deploy by hand (marby, admin credentials, same account and region as the bots)
 
 ```bash
 cd infra

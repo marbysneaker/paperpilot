@@ -1,0 +1,99 @@
+{
+  "_comment": "The operator's pinned schedule definitions (SCHEDULES), checked by scripts/ci_deploy_guard.py before the auto-deploy may create or update PaperPilotAgentAccess. The guard fills in each group's role and target, and the daily schedule names (null here) from the AGENT_* deploy variables, in order. infra/test/agent-access-guard.test.ts fails if the stack's definitions drift from this file, so a schedule change has to be made here too and reviewed.",
+  "min_interval_seconds": 600,
+  "groups": [
+    {
+      "group": "default",
+      "timezone": "America/New_York",
+      "event": {},
+      "flexible": {
+        "Mode": "OFF"
+      },
+      "retry": {
+        "MaximumRetryAttempts": 2,
+        "MaximumEventAgeInSeconds": 3600
+      },
+      "dead_letter": false,
+      "schedules": [
+        [
+          null,
+          "trade",
+          "cron(15 17 ? * MON-FRI *)"
+        ],
+        [
+          null,
+          "trade",
+          "cron(15 7 ? * * *)"
+        ],
+        [
+          null,
+          "check",
+          "cron(0 8 ? * MON-FRI *)"
+        ]
+      ]
+    },
+    {
+      "group": "paperpilot-intraday-paper",
+      "timezone": "America/New_York",
+      "event": {
+        "workflow": "paperpilot-intraday-paper-v1",
+        "scheduled_at": "<aws.scheduler.scheduled-time>"
+      },
+      "flexible": {
+        "Mode": "OFF"
+      },
+      "retry": {
+        "MaximumRetryAttempts": 0,
+        "MaximumEventAgeInSeconds": 60
+      },
+      "dead_letter": true,
+      "schedules": [
+        [
+          "paperpilot-intraday-scan",
+          "scan",
+          "cron(45 9 ? * MON-FRI *)"
+        ],
+        [
+          "paperpilot-intraday-monitor-open",
+          "monitor",
+          "cron(46-59 9 ? * MON-FRI *)"
+        ],
+        [
+          "paperpilot-intraday-monitor-midday",
+          "monitor",
+          "cron(* 10-14 ? * MON-FRI *)"
+        ],
+        [
+          "paperpilot-intraday-monitor-late",
+          "monitor",
+          "cron(0-54 15 ? * MON-FRI *)"
+        ],
+        [
+          "paperpilot-intraday-early-exit",
+          "exit",
+          "cron(55 12 ? * MON-FRI *)"
+        ],
+        [
+          "paperpilot-intraday-regular-exit",
+          "exit",
+          "cron(55 15 ? * MON-FRI *)"
+        ],
+        [
+          "paperpilot-intraday-early-flat-check",
+          "flat_check",
+          "cron(10 13 ? * MON-FRI *)"
+        ],
+        [
+          "paperpilot-intraday-regular-flat-check",
+          "flat_check",
+          "cron(10 16 ? * MON-FRI *)"
+        ],
+        [
+          "paperpilot-intraday-missed-scan-check",
+          "missed_scan",
+          "cron(0 10 ? * MON-FRI *)"
+        ]
+      ]
+    }
+  ]
+}
