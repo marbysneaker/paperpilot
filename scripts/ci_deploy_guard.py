@@ -799,6 +799,9 @@ def change_set_problems(stack: str, change_set: object, template: object = None,
             found.append(f"{stack}: moves the worker's retry settings without a new worker version: {label}")
         elif not any(c.split(".")[0] == pair[1] for c in causes):
             found.append(f"{stack}: the worker's retry settings don't move to the new version: {label}")
+    # Templates can show the one-time removal even if the change-set summary omits Environment.
+    if _one_time_expected_account_removal(previous_template, template):
+        env_migration = True
     if env_migration:
         if pair is None:
             found.append(f"{stack}: {EXPECTED_ACCOUNT_ENV} removal requires a new published worker version")
@@ -842,10 +845,7 @@ def template_problems(stack: str, rules: dict, template: object, pair: tuple[str
     if stack == WORKER_STACK and isinstance(new_vars, dict) and EXPECTED_ACCOUNT_ENV in new_vars:
         found.append(f"{stack}: the worker template still sets {EXPECTED_ACCOUNT_ENV}")
     old_vars = _worker_env_vars(previous_template) if stack == WORKER_STACK else None
-    template_migration = (
-        stack == WORKER_STACK and isinstance(old_vars, dict) and EXPECTED_ACCOUNT_ENV in old_vars
-        and isinstance(new_vars, dict) and EXPECTED_ACCOUNT_ENV not in new_vars
-    )
+    template_migration = _one_time_expected_account_removal(previous_template, template)
     if (stack == WORKER_STACK and isinstance(old_vars, dict) and EXPECTED_ACCOUNT_ENV in old_vars
             and not _one_time_expected_account_removal(previous_template, template)):
         found.append(f"{stack}: {EXPECTED_ACCOUNT_ENV} can only be removed once, with every other "

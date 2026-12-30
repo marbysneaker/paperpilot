@@ -1637,5 +1637,13 @@ def test_template_removal_without_environment_in_change_set_still_requires_versi
     cs = change_set(W, worker_release())  # Code + version pair, no Environment detail
     for new in (missing, stale):
         found = guard.change_set_problems(W, cs, new, ACCT, old, _previous_stack(cs))
-        assert found and any("PaperWorkerVersion" in f or "new published worker version" in f
-                             or "EXPECTED_ACCOUNT" in f for f in found)
+        assert found and any("PaperWorkerVersion" in f for f in found)
+
+
+def test_template_removal_without_environment_or_qualifier_in_change_set_is_blocked():
+    old = worker_env_template("PA000000000", version_id=OLD)
+    new = worker_env_template(None, version_id=NEW)
+    cs = change_set(W, [code_change("Worker11F36D0F"), version("Add", NEW),
+                        version("Remove", OLD, "Retain")])
+    found = guard.change_set_problems(W, cs, new, ACCT, old, _previous_stack(cs))
+    assert found and any("retry qualifier" in f or "PaperWorkerVersion" in f for f in found)
