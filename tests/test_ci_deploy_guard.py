@@ -43,6 +43,11 @@ def test_real_worker_new_version_is_safe():
     assert guard.problems("PaperPilotIntradayWorker", fixture("worker_new_version.txt")) == []
 
 
+def test_worker_expected_account_removal_diff_is_safe():
+    # One-time migration: cdk diff shows EXPECTED_ACCOUNT removed, plus the usual code/version pair.
+    assert guard.problems("PaperPilotIntradayWorker", fixture("worker_expected_account_removal.txt")) == []
+
+
 # --- live CDK environment-qualified headers (regression for run #13) -------------
 
 LIVE_ACCOUNT = "123456789012"
@@ -1393,3 +1398,152 @@ def test_heartbeat_alarm_without_path_metadata_still_passes():
 def test_change_set_adding_an_alarm_the_template_lacks_is_blocked():
     found = check(W, worker_release() + [alarm_add()], worker_template())
     assert any("template doesn't hold it" in f for f in found)
+
+
+# --- one-time EXPECTED_ACCOUNT removal (worker reads the account from Secrets Manager) ---
+
+WORKER_ENV = {
+    "APCA_API_BASE_URL": "https://paper-api.alpaca.markets",
+    "SECRET_ID": "paperpilot/alpaca-paper",
+    "KILL_SWITCH_PARAM": "/paperpilot/intraday/kill-switch",
+    "BUDGET": "500",
+    "LOSS_LIMIT": "25",
+    "DATA_FEED": "iex",
+}
+
+
+def worker_env_template(account: str | None, version_id: str = NEW) -> dict:
+    tpl = worker_template(version_id=version_id)
+    variables = dict(WORKER_ENV)
+    if account is not None:
+        variables["EXPECTED_ACCOUNT"] = account
+    tpl["Resources"]["Worker11F36D0F"]["Properties"] = {
+        "Environment": {"Variables": variables},
+        "Timeout": 55,
+        "Handler": "paperpilot.intraday.aws_worker.handler",
+    }
+    return tpl
+
+
+def env_code_change(logical: str = "Worker11F36D0F") -> dict:
+    return code_change(logical, ["Environment"])
+
+
+def worker_env_release() -> list:
+    return worker_release(code=env_code_change())
+
+
+def removal_diff(block: str) -> str:
+    return fixture("worker_new_version.txt").replace(
+        " └─ [~] Metadata\n",
+        " ├─ [~] Environment\n" + block + " └─ [~] Metadata\n",
+        1,
+    )
+
+
+def test_diff_expected_account_value_change_is_blocked():
+    diff = removal_diff(
+        " │   └─ [~] .Variables:\n"
+        " │       └─ [~] .EXPECTED_ACCOUNT:\n"
+        " │           ├─ [-] PA000000000\n"
+        " │           └─ [+] PA999999999\n"
+    )
+    found = guard.problems("PaperPilotIntradayWorker", diff)
+    assert found and any("Environment" in f for f in found)
+
+
+def test_diff_other_env_key_removal_is_blocked():
+    diff = removal_diff(
+        " │   └─ [~] .Variables:\n"
+        " │       └─ [-] Removed: .BUDGET\n"
+    )
+    found = guard.problems("PaperPilotIntradayWorker", diff)
+    assert found and any("Environment" in f for f in found)
+
+
+def test_diff_expected_account_removal_on_daily_stack_is_blocked():
+    diff = (
+        "Stack PaperPilot\nResources\n"
+        "[~] AWS::Lambda::Function PaperPilot/WeeklyPaperTrade WeeklyPaperTrade22736586\n"
+        " └─ [~] Environment\n"
+        "     └─ [~] .Variables:\n"
+        "         └─ [-] Removed: .EXPECTED_ACCOUNT\n"
+    )
+    found = guard.problems("PaperPilot", diff)
+    assert found and any("Environment" in f for f in found)
+
+
+def test_diff_expected_account_removal_with_other_setting_is_blocked():
+    diff = fixture("worker_expected_account_removal.txt").replace(
+        " ├─ [~] Environment\n",
+        " ├─ [~] Timeout\n │   ├─ [-] 55\n │   └─ [+] 60\n ├─ [~] Environment\n",
+        1,
+    )
+    found = guard.problems("PaperPilotIntradayWorker", diff)
+    assert found and any("Timeout" in f or "Environment" in f for f in found)
+
+
+def _previous_stack(cs: dict) -> dict:
+    return {"StackId": cs["StackId"], "Parameters": []}
+
+
+def test_change_set_expected_account_removal_is_safe():
+    old = worker_env_template("PA000000000", version_id=OLD)
+    new = worker_env_template(None, version_id=NEW)
+    cs = change_set(W, worker_env_release())
+    assert guard.change_set_problems(W, cs, new, ACCT, old, _previous_stack(cs)) == []
+
+
+def test_change_set_expected_account_value_change_is_blocked():
+    old = worker_env_template("PA000000000", version_id=OLD)
+    new = worker_env_template("PA999999999", version_id=NEW)
+    cs = change_set(W, worker_env_release())
+    found = guard.change_set_problems(W, cs, new, ACCT, old, _previous_stack(cs))
+    assert found and any("Environment" in f or "EXPECTED_ACCOUNT" in f for f in found)
+
+
+def test_change_set_other_env_key_change_with_removal_is_blocked():
+    old = worker_env_template("PA000000000", version_id=OLD)
+    new = worker_env_template(None, version_id=NEW)
+    new["Resources"]["Worker11F36D0F"]["Properties"]["Environment"]["Variables"]["BUDGET"] = "5000"
+    cs = change_set(W, worker_env_release())
+    found = guard.change_set_problems(W, cs, new, ACCT, old, _previous_stack(cs))
+    assert found and any("Environment" in f or "EXPECTED_ACCOUNT" in f for f in found)
+
+
+def test_change_set_expected_account_removal_on_daily_stack_is_blocked():
+    cs = change_set("PaperPilot", [code_change("WeeklyPaperTrade22736586", ["Environment"])])
+    found = guard.change_set_problems("PaperPilot", cs, DAILY_TEMPLATE, ACCT)
+    assert found and any("Environment" in f for f in found)
+
+
+def test_change_set_expected_account_removal_without_previous_is_blocked():
+    new = worker_env_template(None, version_id=NEW)
+    found = check(W, worker_env_release(), new)
+    assert found and any("Environment" in f for f in found)
+
+
+def test_change_set_expected_account_removal_after_migration_is_blocked():
+    # Once EXPECTED_ACCOUNT is gone, the one-time path cannot be reused.
+    old = worker_env_template(None, version_id=OLD)
+    new = worker_env_template(None, version_id=NEW)
+    cs = change_set(W, worker_env_release())
+    found = guard.change_set_problems(W, cs, new, ACCT, old, _previous_stack(cs))
+    assert found and any("Environment" in f for f in found)
+
+
+def test_change_set_expected_account_removal_with_iam_ridealong_is_blocked():
+    old = worker_env_template("PA000000000", version_id=OLD)
+    new = worker_env_template(None, version_id=NEW)
+    extra = {"Action": "Modify", "LogicalResourceId": "WorkerServiceRoleDefaultPolicyXXXX",
+             "ResourceType": "AWS::IAM::Policy", "Replacement": "False", "Scope": ["Properties"],
+             "Details": []}
+    cs = change_set(W, worker_env_release() + [extra])
+    found = guard.change_set_problems(W, cs, new, ACCT, old, _previous_stack(cs))
+    assert found and any("IAM" in f or "allowlist" in f for f in found)
+
+
+def test_template_still_setting_expected_account_is_blocked():
+    new = worker_env_template("PA000000000", version_id=NEW)
+    found = check(W, worker_release(), new)
+    assert found and any("EXPECTED_ACCOUNT" in f for f in found)

@@ -19,7 +19,6 @@ new IntradayWorkerStack(app, "PaperPilotIntradayWorker", {
   notifyEmail: ctx("notifyEmail"),
   budget: num("budget"),
   lossLimit: num("lossLimit"),
-  expectedAccount: ctx("expectedAccount"),
   skipReservedConcurrency: ctx("skipReservedConcurrency") === true || ctx("skipReservedConcurrency") === "true",
   // Unset: no variable, the worker's code default applies (fallback on since Dec 29, 2026).
   // -c fallbackPick=off forces strict only; -c fallbackPick=on forces the fallback on.

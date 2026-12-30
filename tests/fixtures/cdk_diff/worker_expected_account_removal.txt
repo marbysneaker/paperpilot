@@ -1,0 +1,39 @@
+Stack PaperPilotIntradayWorker
+Resources
+[-] AWS::Lambda::Version PaperPilotIntradayWorker/Worker/CurrentVersion WorkerCurrentVersion8AEC97ECdd1fd341a157f30332e82d7ef93abb46 orphan
+[+] AWS::Lambda::Version PaperPilotIntradayWorker/Worker/CurrentVersion WorkerCurrentVersion8AEC97EC3012e9d2f9771954b4f90918eda0bc0d
+[~] AWS::Lambda::Function PaperPilotIntradayWorker/Worker Worker11F36D0F
+ ├─ [~] Code
+ │   └─ [~] .S3Key:
+ │       ├─ [-] c652f4d752357aab6cc9effb22229326c1353a8f45f7e9fc60e1f0608f5ab883.zip
+ │       └─ [+] 13dd4ecf7ec95f0aa6c52f9aa439451c93869d047cce163f02162684f2e0c3aa.zip
+ ├─ [~] Environment
+ │   └─ [~] .Variables:
+ │       └─ [-] Removed: .EXPECTED_ACCOUNT
+ └─ [~] Metadata
+     ├─ [~] .aws:asset:path:
+     │   ├─ [-] asset.c652f4d752357aab6cc9effb22229326c1353a8f45f7e9fc60e1f0608f5ab883
+     │   └─ [+] asset.13dd4ecf7ec95f0aa6c52f9aa439451c93869d047cce163f02162684f2e0c3aa
+     └─ [~] .checkov:
+         └─ [~] .skip:
+             └─ @@ -1,6 +1,6 @@
+                [ ] [
+                [ ]   {
+                [ ]     "id": "CKV_AWS_45",
+                [-]     "comment": "Environment holds no keys; keys are read from Secrets Manager at runtime"
+                [+]     "comment": "Environment holds no keys; keys and the expected paper account are read from Secrets Manager at runtime"
+                [ ]   }
+                [ ] ]
+[~] AWS::Lambda::EventInvokeConfig PaperPilotIntradayWorker/Worker/CurrentVersion/EventInvokeConfig WorkerCurrentVersionEventInvokeConfig213850B8 replace
+ └─ [~] Qualifier (requires replacement)
+     └─ [~] .Fn::GetAtt:
+         └─ @@ -1,4 +1,4 @@
+            [ ] [
+            [-]   "WorkerCurrentVersion8AEC97ECdd1fd341a157f30332e82d7ef93abb46",
+            [+]   "WorkerCurrentVersion8AEC97EC3012e9d2f9771954b4f90918eda0bc0d",
+            [ ]   "Version"
+            [ ] ]
+
+Outputs
+[~] Output PaperWorkerVersion PaperWorkerVersion: {"Value":{"Fn::GetAtt":["WorkerCurrentVersion8AEC97ECdd1fd341a157f30332e82d7ef93abb46","Version"]}} to {"Value":{"Fn::GetAtt":["WorkerCurrentVersion8AEC97EC3012e9d2f9771954b4f90918eda0bc0d","Version"]}}
+

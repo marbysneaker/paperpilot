@@ -17,7 +17,6 @@
 #                            plus PaperPilotDashboard when DASHBOARD_AUTH_PREFIX is set
 #   NOTIFY_EMAIL             alert email the stacks were deployed with (required)
 #   AWS_ACCOUNT_ID           the only AWS account a deploy may run in (required to deploy)
-#   INTRADAY_EXPECTED_ACCOUNT  Alpaca paper account (PA...), required for PaperPilotIntradayWorker
 #   DAILY_BUDGET, DAILY_CADENCE, DAILY_SKIP_RESERVED_CONCURRENCY          optional
 #   INTRADAY_BUDGET, INTRADAY_LOSS_LIMIT, INTRADAY_SKIP_RESERVED_CONCURRENCY  optional
 #   DASHBOARD_DAILY_TABLE, DASHBOARD_INTRADAY_TABLE, DASHBOARD_AUTH_PREFIX  required for PaperPilotDashboard
@@ -56,12 +55,8 @@ stack_args() {
       [[ "${DAILY_SKIP_RESERVED_CONCURRENCY:-}" == "true" ]] && ARGS+=(-c "skipReservedConcurrency=true")
       ;;
     PaperPilotIntradayWorker)
-      if [[ -z "${INTRADAY_EXPECTED_ACCOUNT:-}" ]]; then
-        echo "INTRADAY_EXPECTED_ACCOUNT secret is missing (needed for PaperPilotIntradayWorker)." >&2
-        return 1
-      fi
       ARGS+=(--app "npx ts-node --prefer-ts-exts bin/paperpilot-intraday-worker.ts")
-      ARGS+=(-c "expectedAccount=$INTRADAY_EXPECTED_ACCOUNT" -c "notifyEmail=$NOTIFY_EMAIL")
+      ARGS+=(-c "notifyEmail=$NOTIFY_EMAIL")
       [[ -n "${INTRADAY_BUDGET:-}" ]] && ARGS+=(-c "budget=$INTRADAY_BUDGET")
       [[ -n "${INTRADAY_LOSS_LIMIT:-}" ]] && ARGS+=(-c "lossLimit=$INTRADAY_LOSS_LIMIT")
       [[ "${INTRADAY_SKIP_RESERVED_CONCURRENCY:-}" == "true" ]] && ARGS+=(-c "skipReservedConcurrency=true")

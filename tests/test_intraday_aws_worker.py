@@ -67,16 +67,20 @@ class FakeCW:
 
 
 class FakeSecrets:
-    def __init__(self, key="PKTEST", secret="SECRETTEST"):
-        self.raw = json.dumps({"APCA_API_KEY_ID": key, "APCA_API_SECRET_KEY": secret})
+    def __init__(self, key="PKTEST", secret="SECRETTEST", account="PA1234", raw=None):
+        payload = {"APCA_API_KEY_ID": key, "APCA_API_SECRET_KEY": secret}
+        if account is not None:
+            payload["EXPECTED_ACCOUNT"] = account
+        self.raw = raw if raw is not None else json.dumps(payload)
+        self.reads = 0
 
     def get_secret_value(self, SecretId):
+        self.reads += 1
         return {"SecretString": self.raw}
 
 
 ENV = {"APCA_API_BASE_URL": "https://paper-api.alpaca.markets", "SECRET_ID": "s", "KILL_SWITCH_PARAM": "/k",
-       "TABLE_NAME": "t", "TOPIC_ARN": "arn:topic", "BUDGET": "500", "LOSS_LIMIT": "25",
-       "EXPECTED_ACCOUNT": "PA1234"}
+       "TABLE_NAME": "t", "TOPIC_ARN": "arn:topic", "BUDGET": "500", "LOSS_LIMIT": "25"}
 
 
 def test_store_state_versions_and_lock():
@@ -116,29 +120,60 @@ def test_full_day_through_dynamo_store_and_audit():
 
 
 def test_build_deps_is_paper_only_and_reads_config():
-    aws = {"ssm": None, "secrets": FakeSecrets(), "table": FakeTable(), "sns": FakeSNS(), "cloudwatch": FakeCW()}
+    secrets = FakeSecrets()
+    aws = {"ssm": None, "secrets": secrets, "table": FakeTable(), "sns": FakeSNS(), "cloudwatch": FakeCW()}
     deps = aws_worker.build_deps(ENV, aws)
+    assert secrets.reads == 1  # keys and expected account come from one fetch
     assert deps.broker.base_url == "https://paper-api.alpaca.markets"
-    assert (deps.config.budget, deps.config.loss_limit) == (500.0, 25.0)
+    assert (deps.config.budget, deps.config.loss_limit, deps.config.expected_account) == (500.0, 25.0, "PA1234")
     with pytest.raises(PaperOnlyError):
         aws_worker.build_deps(ENV | {"APCA_API_BASE_URL": "https://api.alpaca.markets"}, aws)
     with pytest.raises(ConfigError):
         aws_worker.build_deps(ENV, aws | {"secrets": FakeSecrets("REPLACE_ME", "REPLACE_ME")})
     with pytest.raises(ConfigError):
         aws_worker.build_deps(ENV | {"LOSS_LIMIT": "600"}, aws)
-    with pytest.raises(ConfigError):  # the $500 paper account number is required
-        aws_worker.build_deps({k: v for k, v in ENV.items() if k != "EXPECTED_ACCOUNT"}, aws)
+    with pytest.raises(ConfigError):  # the $500 paper account number is required in the secret
+        aws_worker.build_deps(ENV, aws | {"secrets": FakeSecrets(account=None)})
+    # A leftover Lambda EXPECTED_ACCOUNT setting is ignored; the secret is the source of truth.
+    deps = aws_worker.build_deps(ENV | {"EXPECTED_ACCOUNT": "PA9999"}, aws | {"secrets": FakeSecrets()})
+    assert deps.config.expected_account == "PA1234"
     assert "SECRETTEST" not in repr(deps.broker.__dict__.get("_creds", ""))
+
+
+@pytest.mark.parametrize("account", [None, "", "   ", "123456", "pa1234", "PA 1234", 1234])
+def test_expected_account_missing_or_invalid_fails_closed(account):
+    secrets = FakeSecrets(account=account) if account is None or isinstance(account, str) else FakeSecrets(
+        raw=json.dumps({"APCA_API_KEY_ID": "PKTEST", "APCA_API_SECRET_KEY": "SECRETTEST",
+                        "EXPECTED_ACCOUNT": account}))
+    aws = {"ssm": None, "secrets": secrets, "table": FakeTable(), "sns": FakeSNS(), "cloudwatch": FakeCW()}
+    with pytest.raises(ConfigError) as caught:
+        aws_worker.build_deps(ENV, aws)
+    message = str(caught.value)
+    assert "SECRETTEST" not in message and "PKTEST" not in message
+    if isinstance(account, str) and account:
+        assert account not in message
+
+
+def test_secret_account_mismatch_is_refused_before_orders():
+    secrets = FakeSecrets(account="PA9999")
+    aws = {"ssm": None, "secrets": secrets, "table": FakeTable(), "sns": FakeSNS(), "cloudwatch": FakeCW()}
+    deps = aws_worker.build_deps(ENV, aws)
+    assert deps.config.expected_account == "PA9999"
+    deps_live, clock, broker, *_ = make()
+    broker.account["account_number"] = "PA1234"
+    deps_live.config = deps.config
+    assert run(deps_live, clock, "scan", DAY, 9, 45)["status"] == "error"
+    assert broker.submitted == []
 
 
 def test_fallback_pick_env_switch():
     # The paper worker defaults to the fallback pick (marby, Dec 29); "off" still turns it off.
     assert aws_worker.PAPER_FALLBACK_DEFAULT == "on"
-    assert aws_worker.config_from_env(ENV).fallback_pick is True
-    assert aws_worker.config_from_env(ENV | {"FALLBACK_PICK": "on"}).fallback_pick is True
-    assert aws_worker.config_from_env(ENV | {"FALLBACK_PICK": " OFF "}).fallback_pick is False
+    assert aws_worker.config_from_env(ENV, "PA1234").fallback_pick is True
+    assert aws_worker.config_from_env(ENV | {"FALLBACK_PICK": "on"}, "PA1234").fallback_pick is True
+    assert aws_worker.config_from_env(ENV | {"FALLBACK_PICK": " OFF "}, "PA1234").fallback_pick is False
     with pytest.raises(ConfigError):
-        aws_worker.config_from_env(ENV | {"FALLBACK_PICK": "yes"})
+        aws_worker.config_from_env(ENV | {"FALLBACK_PICK": "yes"}, "PA1234")
 
 
 def test_fallback_pick_type_reaches_dynamo_state_and_order_records():

@@ -304,7 +304,10 @@ without the flag once the limit is raised.
    ```
 
    Or paste them in the AWS console: Secrets Manager → `paperpilot/alpaca-paper`
-   → Retrieve secret value → Edit. Keep the two key names.
+   → Retrieve secret value → Edit. Keep the two key names. The intraday worker
+   also needs a third JSON key, `EXPECTED_ACCOUNT`, whose value is the Alpaca
+   paper account number (`PA...`). Add that key in the same secret version as
+   the keys for that account.
 3. **Check the keys without using up a signal:** the Lambda has **no dry-run
    mode**. Check your paper keys locally instead:
    `python -m paperpilot.paper --refresh --dry-run` (with the same keys in

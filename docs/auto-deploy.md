@@ -41,9 +41,18 @@ Nothing touches AWS until you set the repository variable `AUTO_DEPLOY`:
     once, exactly as reviewed: the change-set check compares it field by field with
     `HEARTBEAT_ALARM` in `scripts/ci_deploy_guard.py` (its one action is the stack's own
     notifications topic). Changing or removing it, or any other alarm, still stops the deploy.
+  - on the worker stack only, one time: removing the Lambda environment key
+    `EXPECTED_ACCOUNT` from `PaperPilotIntradayWorker/Worker`. The worker now reads that
+    paper account number from Secrets Manager. The `cdk diff` check allows only that
+    exact removal (`[-] Removed: .EXPECTED_ACCOUNT`) on that one function. The change-set
+    and template checks allow it only while the **deployed** template still has
+    `EXPECTED_ACCOUNT`, and only when every other worker environment key is unchanged.
+    After that removal the deployed template no longer has the key, so the exception
+    cannot fire again. A value change, any other environment key, any other stack, or
+    any other resource change riding along still stops the deploy.
   Any other change stops the deploy and fails the run, and needs a reviewed deploy by
   hand. That includes any other Lambda setting, such as an environment variable (kill
-  switch parameter, secret name, broker address, budget, loss limit, account) or
+  switch parameter, secret name, broker address, budget, loss limit) or
   reserved concurrency; any kill switch, secret or schedule; any IAM change; a version
   on the daily stack, an unpaired or deleted version, or a qualifier change without a
   new version; any other added, removed or replaced resource; and an empty section or
@@ -313,7 +322,6 @@ Settings → Secrets and variables → Actions.
 | `AWS_DEPLOY_ROLE_ARN` | secret | the deploy-only role's ARN. Required. |
 | `AWS_ACCOUNT_ID` | secret | your 12-digit AWS account ID. Required: sign-in fails in any other account. |
 | `NOTIFY_EMAIL` | secret | the alert email you deployed with (`-c notifyEmail=...`). Required: without it a deploy would remove the email alerts. |
-| `INTRADAY_EXPECTED_ACCOUNT` | secret | the $500 Alpaca paper account number (`PA...`), as in `-c expectedAccount=...`. Required for the worker. |
 | `AUTO_DEPLOY` | variable | `off`, `diff` or `deploy` (see above) |
 | `DAILY_SKIP_RESERVED_CONCURRENCY` | variable | `true` only if the daily stack was deployed with `-c skipReservedConcurrency=true` |
 | `INTRADAY_SKIP_RESERVED_CONCURRENCY` | variable | `true` if the worker was deployed with `-c skipReservedConcurrency=true` (the PP-5 deploy steps used it) |
@@ -323,6 +331,10 @@ Settings → Secrets and variables → Actions.
 
 These must match the flags you used when you deployed by hand, or the first
 deploy would change those settings. The `diff` step below catches a mismatch.
+
+The GitHub secret `INTRADAY_EXPECTED_ACCOUNT` is no longer read. The worker takes the
+paper account number from Secrets Manager (`EXPECTED_ACCOUNT` in `paperpilot/alpaca-paper`).
+Leaving the GitHub secret or `-c expectedAccount=...` set has no effect.
 
 ### First run: diff only
 

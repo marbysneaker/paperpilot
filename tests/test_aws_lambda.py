@@ -237,6 +237,14 @@ def test_placeholder_or_bad_secret_refused(tmp_path, secrets):
     assert lam.handler({}, None, deps)["status"] == "config" and alpaca.creds is None
 
 
+def test_daily_bot_accepts_secret_with_expected_account_key(tmp_path):
+    secrets = FakeSecrets(raw=json.dumps({
+        "APCA_API_KEY_ID": FAKE_KEY, "APCA_API_SECRET_KEY": FAKE_SECRET, "EXPECTED_ACCOUNT": "PA1234"}))
+    deps, alpaca = make(tmp_path, FRI, secrets=secrets)
+    out = lam.handler({}, None, deps)
+    assert out["status"] == "submitted" and alpaca.creds is not None
+
+
 @pytest.mark.parametrize("budget", ["inf", "nan", "0", "-1", "abc"])
 def test_bad_budget_env_refused(tmp_path, budget):
     deps, alpaca = make(tmp_path, FRI, env=dict(ENV, BUDGET=budget))
