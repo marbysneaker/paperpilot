@@ -194,6 +194,8 @@ class Fixture:
     late_last_bar_after: timedelta | None = None
     never_last_bar: bool = False
     live_hide_today: bool = False
+    backtest_hide_today: bool = False
+    backtest_hide_history: bool = False
     backtest_denied: bool = False
     alter_feed_after_scan: bool = False
 
@@ -407,6 +409,12 @@ def fixture_live_no_data() -> Fixture:
                    notes="Live receives no opening-range bars; the backtest still has the fixture minutes.")
 
 
+def fixture_backtest_no_data() -> Fixture:
+    fx = fixture_complete_flat()
+    return replace(fx, name="backtest_no_data", backtest_hide_today=True, data_status=UNAVAILABLE,
+                   notes="Backtest fixture minutes for today are withheld; live still receives the opening range.")
+
+
 def fixture_feed_changes_after_scan() -> Fixture:
     fx = fixture_complete_flat()
     return replace(fx, name="feed_changes_after_scan", alter_feed_after_scan=True,
@@ -440,6 +448,20 @@ def fixture_tie_break() -> Fixture:
                               today_gap={"AAA": 0.01, "BBB": 0.01})
     return Fixture("rank_tie_break", FIXTURE_DAY, days, assets=_default_assets(WATCHLIST),
                    notes="AAA and BBB share the same relative volume; rank ties break by symbol.")
+
+
+def fixture_strict_with_fallback() -> Fixture:
+    fx = fixture_complete_flat()
+    return replace(fx, name="strict_with_fallback", fallback=True,
+                   notes="Fallback is enabled, but a strict pick exists, so the worker never runs the fallback pass.")
+
+
+def fixture_eligibility_then_fallback() -> Fixture:
+    fx = fixture_complete_flat()
+    assets = _default_assets(WATCHLIST)
+    assets["AAA"] = {"tradable": False, "fractionable": True}
+    return replace(fx, name="eligibility_then_fallback", fallback=True, assets=assets,
+                   notes="AAA is the strict rank leader but untradable, so live runs fallback. The backtest has no eligibility check and keeps the strict pick.")
 
 
 def fixture_fallback_quiet() -> Fixture:
@@ -530,10 +552,13 @@ FIXTURES: dict[str, Callable[[], Fixture]] = {
     "denied_live_only": fixture_denied_live_only,
     "scan_error": fixture_scan_error,
     "live_no_data": fixture_live_no_data,
+    "backtest_no_data": fixture_backtest_no_data,
     "feed_changes_after_scan": fixture_feed_changes_after_scan,
     "unavailable_history": fixture_unavailable_history,
     "half_day": fixture_half_day,
     "rank_tie_break": fixture_tie_break,
+    "strict_with_fallback": fixture_strict_with_fallback,
+    "eligibility_then_fallback": fixture_eligibility_then_fallback,
     "fallback_quiet": fixture_fallback_quiet,
     "fallback_order_split": fixture_fallback_order_split,
     "no_pick_strict": fixture_no_pick_strict,
@@ -689,12 +714,39 @@ def _pass_name(scan: ScanConfig) -> str:
     return PASS_STRICT
 
 
+def _history_present(fixture: Fixture, *, backtest: bool) -> bool:
+    if backtest and fixture.backtest_hide_history:
+        return False
+    for sym in fixture.watchlist:
+        if any(d < fixture.day and bars for d, bars in fixture.days.get(sym, {}).items()):
+            return True
+    return False
+
+
+def _today_present(fixture: Fixture, *, backtest: bool) -> bool:
+    if backtest and fixture.backtest_hide_today:
+        return False
+    if not backtest and fixture.live_hide_today:
+        return False
+    return any(fixture.days.get(sym, {}).get(fixture.day) for sym in fixture.watchlist)
+
+
+def _side_unavailable(fixture: Fixture, *, backtest: bool) -> bool:
+    if backtest and fixture.backtest_denied:
+        return False
+    if not backtest and (fixture.denied or fixture.feed_error):
+        return False
+    return not _today_present(fixture, backtest=backtest) or not _history_present(fixture, backtest=backtest)
+
+
 def _live_decision_class(fixture: Fixture, result: dict, state: dict) -> str:
     status = result.get("status")
     if fixture.denied or (status == "error" and "403" in str(result.get("error", ""))):
         return DENIED
     if fixture.feed_error or status == "error":
         return ERROR
+    if _side_unavailable(fixture, backtest=False):
+        return UNAVAILABLE
     if status == "picked":
         return state.get("pick_type") or UNKNOWN
     if status == "no_pick":
@@ -705,6 +757,8 @@ def _live_decision_class(fixture: Fixture, result: dict, state: dict) -> str:
 def _backtest_decision_class(fixture: Fixture, pick, kind) -> str:
     if fixture.backtest_denied:
         return DENIED
+    if _side_unavailable(fixture, backtest=True):
+        return UNAVAILABLE
     if pick is not None and kind == PICK_STRICT:
         return PICK_STRICT
     if pick is not None and kind == PICK_FALLBACK:
@@ -718,6 +772,10 @@ def observe_backtest(fixture: Fixture) -> dict[str, Any]:
     universe = {}
     for sym in fixture.watchlist:
         days = {d: bars for d, bars in fixture.days.get(sym, {}).items() if bars}
+        if fixture.backtest_hide_today:
+            days.pop(fixture.day, None)
+        if fixture.backtest_hide_history:
+            days = {d: bars for d, bars in days.items() if d == fixture.day}
         if days:
             universe[sym] = to_symbol_data(sym, days)
     symbols = {}
@@ -725,6 +783,8 @@ def observe_backtest(fixture: Fixture) -> dict[str, Any]:
     for sym in fixture.watchlist:
         data = universe.get(sym)
         bars = (data.days.get(fixture.day) if data else None) or []
+        if fixture.backtest_hide_today:
+            bars = []
         visible = [b for b in bars if b.ts < end]
         rng = opening_range(visible, fixture.day, fixture.rule) if visible else None
         if fixture.backtest_denied:
@@ -744,6 +804,8 @@ def observe_backtest(fixture: Fixture) -> dict[str, Any]:
                             "fallback_reason": reason, "fallback_features": _unknown_features(),
                             "fallback_rank": None, "evaluated": False}
             continue
+        if fixture.backtest_hide_history and data is not None:
+            data = SymbolData(data.symbol, {fixture.day: data.days.get(fixture.day, [])}, data.synthetic)
         or_vols, dollar_vols, prev_close = _history(data, fixture.day, fixture.scan.lookback, fixture.rule)
         reason, feats = _filter_reason(visible[-1].close, or_vols, dollar_vols, prev_close,
                                        rng.volume, rng.first_open, fixture.scan)
@@ -767,21 +829,31 @@ def observe_backtest(fixture: Fixture) -> dict[str, Any]:
         symbols[c.symbol]["rank"] = i
         symbols[c.symbol]["candidate"] = {"rel_volume": c.rel_volume, "gap": c.gap,
                                           "price": c.price, "dollar_volume": c.dollar_volume}
+    # Match pick_with_fallback: the fallback pass runs only when the strict pick is empty.
+    fallback_ran = bool(fixture.fallback and not fixture.backtest_denied and not ranked)
     fallback_ranked = []
-    if fixture.fallback and not fixture.backtest_denied:
+    if fallback_ran:
         fallback_ranked = candidates(universe, fixture.day, fixture.rule, fallback_scan(fixture.scan))
         for i, c in enumerate(fallback_ranked, start=1):
             if c.symbol in symbols:
                 symbols[c.symbol]["fallback_rank"] = i
+    elif fixture.fallback:
+        for info in symbols.values():
+            info["fallback_reason"] = None
+            info["fallback_features"] = _unknown_features()
+            info["fallback_rank"] = None
+            info["evaluated_fallback"] = False
     decision = _backtest_decision_class(fixture, pick, kind)
     return {
         "path": "backtest",
         "symbols": symbols,
         "ranked": [c.symbol for c in ranked],
         "fallback_ranked": [c.symbol for c in fallback_ranked],
+        "fallback_ran": fallback_ran,
         "pick": pick.symbol if pick else None,
         "pick_type": kind,
         "decision_class": decision,
+        "scan_outcome": kind or (NO_PICK if pick is None else UNKNOWN),
         "eligibility": "historical files have no tradable/fractionable flag; membership is the watchlist as given",
     }
 
@@ -817,6 +889,8 @@ def observe_live(fixture: Fixture) -> dict[str, Any]:
     state = store.states.get(fixture.day) or {}
     skipped = dict(state.get("skipped") or {})
     decision = _live_decision_class(fixture, result, state)
+    fallback_ran = bool(fixture.fallback and result.get("status") in ("picked", "no_pick")
+                        and state.get("pick_type") != PICK_STRICT)
     symbols: dict[str, Any] = {}
     for sym in fixture.watchlist:
         strict = captured.get((sym, PASS_STRICT))
@@ -825,7 +899,7 @@ def observe_live(fixture: Fixture) -> dict[str, Any]:
             "reason": UNKNOWN,
             "features": _unknown_features(),
             "rank": None,
-            "fallback_reason": UNKNOWN if fixture.fallback else None,
+            "fallback_reason": None,
             "fallback_features": _unknown_features(),
             "fallback_rank": None,
             "live_skipped": skipped.get(sym),
@@ -889,9 +963,11 @@ def observe_live(fixture: Fixture) -> dict[str, Any]:
         "symbols": symbols,
         "ranked": ranked_syms,
         "fallback_ranked": fallback_ranked,
+        "fallback_ran": fallback_ran,
         "pick": pick,
         "pick_type": pick_type,
         "decision_class": decision,
+        "scan_outcome": result.get("status"),
         "skipped": skipped,
         "captured_evaluate_calls": len(captured),
         "captured_keys": sorted(f"{sym}:{pas}" for sym, pas in captured),
@@ -932,15 +1008,6 @@ def compare_paths(live_obs: dict, bt_obs: dict, fixture: Fixture) -> dict[str, A
         if lv.get("rank") != bt.get("rank"):
             disagreements.append({"kind": "rank", "pass": PASS_STRICT, "symbol": sym,
                                   "live": lv.get("rank"), "backtest": bt.get("rank")})
-        if fixture.fallback:
-            if lv.get("fallback_reason") != bt.get("fallback_reason"):
-                disagreements.append({"kind": "reason", "pass": PASS_FALLBACK, "symbol": sym,
-                                      "live": lv.get("fallback_reason"),
-                                      "backtest": bt.get("fallback_reason")})
-            if lv.get("fallback_rank") != bt.get("fallback_rank"):
-                disagreements.append({"kind": "rank", "pass": PASS_FALLBACK, "symbol": sym,
-                                      "live": lv.get("fallback_rank"),
-                                      "backtest": bt.get("fallback_rank")})
         lf, bf = lv.get("features") or {}, bt.get("features") or {}
         for key in FEATURE_KEYS:
             if lf.get(key) is None and bf.get(key) is None:
@@ -952,6 +1019,34 @@ def compare_paths(live_obs: dict, bt_obs: dict, fixture: Fixture) -> dict[str, A
             if not delta.get("match"):
                 disagreements.append({"kind": "feature", "pass": PASS_STRICT, "symbol": sym,
                                       "feature": key, **delta})
+    fallback_both = bool(live_obs.get("fallback_ran") and bt_obs.get("fallback_ran"))
+    if fixture.fallback and live_obs.get("fallback_ran") != bt_obs.get("fallback_ran"):
+        disagreements.append({"kind": "fallback_stage",
+                              "live_ran": live_obs.get("fallback_ran"),
+                              "backtest_ran": bt_obs.get("fallback_ran")})
+    if fallback_both:
+        for sym in symbols:
+            lv = live_obs["symbols"].get(sym) or {}
+            bt = bt_obs["symbols"].get(sym) or {}
+            if lv.get("fallback_reason") != bt.get("fallback_reason"):
+                disagreements.append({"kind": "reason", "pass": PASS_FALLBACK, "symbol": sym,
+                                      "live": lv.get("fallback_reason"),
+                                      "backtest": bt.get("fallback_reason")})
+            if lv.get("fallback_rank") != bt.get("fallback_rank"):
+                disagreements.append({"kind": "rank", "pass": PASS_FALLBACK, "symbol": sym,
+                                      "live": lv.get("fallback_rank"),
+                                      "backtest": bt.get("fallback_rank")})
+            lf, bf = lv.get("fallback_features") or {}, bt.get("fallback_features") or {}
+            for key in FEATURE_KEYS:
+                if lf.get(key) is None and bf.get(key) is None:
+                    continue
+                delta = _num_delta(lf.get(key), bf.get(key))
+                if delta is None:
+                    continue
+                feature_rows.append({"symbol": sym, "feature": key, "pass": PASS_FALLBACK, **delta})
+                if not delta.get("match"):
+                    disagreements.append({"kind": "feature", "pass": PASS_FALLBACK, "symbol": sym,
+                                          "feature": key, **delta})
     live_class = live_obs.get("decision_class") or UNKNOWN
     bt_class = bt_obs.get("decision_class") or UNKNOWN
     comparable = live_class in COMPARABLE_DECISIONS and bt_class in COMPARABLE_DECISIONS
@@ -965,12 +1060,16 @@ def compare_paths(live_obs: dict, bt_obs: dict, fixture: Fixture) -> dict[str, A
     if live_obs.get("ranked") != bt_obs.get("ranked"):
         disagreements.append({"kind": "ranked_list", "pass": PASS_STRICT,
                               "live": live_obs.get("ranked"), "backtest": bt_obs.get("ranked")})
-    if fixture.fallback and live_obs.get("fallback_ranked") != bt_obs.get("fallback_ranked"):
+    if fallback_both and live_obs.get("fallback_ranked") != bt_obs.get("fallback_ranked"):
         disagreements.append({"kind": "ranked_list", "pass": PASS_FALLBACK,
                               "live": live_obs.get("fallback_ranked"),
                               "backtest": bt_obs.get("fallback_ranked")})
     rank_match = live_obs.get("ranked") == bt_obs.get("ranked") and (
-        not fixture.fallback or live_obs.get("fallback_ranked") == bt_obs.get("fallback_ranked"))
+        not fallback_both or live_obs.get("fallback_ranked") == bt_obs.get("fallback_ranked"))
+    if fixture.fallback and live_obs.get("fallback_ran") != bt_obs.get("fallback_ran"):
+        rank_match = False
+    n_feature_mismatch = sum(1 for r in feature_rows if not r.get("match"))
+    n_reason_mismatch = sum(1 for d in disagreements if d["kind"] == "reason")
     return {
         "feature_rows": feature_rows,
         "disagreements": disagreements,
@@ -978,9 +1077,12 @@ def compare_paths(live_obs: dict, bt_obs: dict, fixture: Fixture) -> dict[str, A
         "decision_match": decision_match,
         "rank_match": rank_match,
         "parity_match": comparable and decision_match and rank_match,
+        "parity_match_means": "decision and ranking parity; feature and reason mismatches are counted separately",
+        "fallback_compared": fallback_both,
         "live_class": live_class,
         "backtest_class": bt_class,
-        "n_feature_mismatch": sum(1 for r in feature_rows if not r.get("match")),
+        "n_feature_mismatch": n_feature_mismatch,
+        "n_reason_mismatch": n_reason_mismatch,
         "n_disagreements": len(disagreements),
     }
 
@@ -1007,7 +1109,10 @@ def journal_record(fixture: Fixture, live_obs: dict, bt_obs: dict, comparison: d
             "rank_observed": lv.get("rank"),
             "fallback_rank_expected": bt.get("fallback_rank"),
             "fallback_rank_observed": lv.get("fallback_rank"),
+            "fallback_expected": {k: (bt.get("fallback_features") or {}).get(k) for k in FEATURE_KEYS},
+            "fallback_observed": {k: (lv.get("fallback_features") or {}).get(k) for k in FEATURE_KEYS},
             "evaluated_observed": lv.get("evaluated"),
+            "evaluated_fallback_observed": lv.get("evaluated_fallback"),
         })
     skipped_reason = None
     live_class = live_obs.get("decision_class")
@@ -1036,6 +1141,10 @@ def journal_record(fixture: Fixture, live_obs: dict, bt_obs: dict, comparison: d
         "ranked_observed": live_obs.get("ranked"),
         "fallback_ranked_expected": bt_obs.get("fallback_ranked"),
         "fallback_ranked_observed": live_obs.get("fallback_ranked"),
+        "fallback_ran_expected": bt_obs.get("fallback_ran"),
+        "fallback_ran_observed": live_obs.get("fallback_ran"),
+        "scan_outcome_expected": bt_obs.get("scan_outcome"),
+        "scan_outcome_observed": live_obs.get("scan_outcome"),
         "skipped_reason": skipped_reason,
         "symbols": symbols,
         "parity": {
@@ -1043,8 +1152,11 @@ def journal_record(fixture: Fixture, live_obs: dict, bt_obs: dict, comparison: d
             "decision_match": comparison["decision_match"],
             "rank_match": comparison["rank_match"],
             "parity_match": comparison["parity_match"],
+            "parity_match_means": comparison["parity_match_means"],
+            "fallback_compared": comparison["fallback_compared"],
             "n_disagreements": comparison["n_disagreements"],
             "n_feature_mismatch": comparison["n_feature_mismatch"],
+            "n_reason_mismatch": comparison["n_reason_mismatch"],
         },
         "eligibility_limitation": {
             "live": live_obs.get("eligibility"),
@@ -1103,11 +1215,11 @@ def run_fixture(fixture: Fixture, head: str | None = None) -> dict[str, Any]:
         "fixture": fixture.name,
         "notes": fixture.notes,
         "day": fixture.day.isoformat(),
-        "live": {k: live_obs[k] for k in ("pick", "pick_type", "ranked", "fallback_ranked", "skipped",
-                                          "result", "eligibility", "state_outcome", "decision_class",
-                                          "captured_evaluate_calls") if k in live_obs},
-        "backtest": {k: bt_obs[k] for k in ("pick", "pick_type", "ranked", "fallback_ranked",
-                                            "eligibility", "decision_class")},
+        "live": {k: live_obs[k] for k in ("pick", "pick_type", "ranked", "fallback_ranked", "fallback_ran",
+                                          "skipped", "result", "eligibility", "state_outcome", "decision_class",
+                                          "scan_outcome", "captured_evaluate_calls") if k in live_obs},
+        "backtest": {k: bt_obs[k] for k in ("pick", "pick_type", "ranked", "fallback_ranked", "fallback_ran",
+                                            "eligibility", "decision_class", "scan_outcome")},
         "comparison": comparison,
         "journal": record,
         "live_symbols": live_obs["symbols"],
@@ -1186,7 +1298,8 @@ def render(report: dict[str, Any]) -> str:
         lines.append(f"{row['fixture']}: {flag} live={row['live'].get('decision_class')}/"
                      f"{row['live'].get('pick')} backtest={row['backtest'].get('decision_class')}/"
                      f"{row['backtest'].get('pick')} "
-                     f"feature_mismatches={c['n_feature_mismatch']} disagreements={c['n_disagreements']}")
+                     f"feature_mismatches={c['n_feature_mismatch']} reason_mismatches={c['n_reason_mismatch']} "
+        f"disagreements={c['n_disagreements']}")
         for d in c["disagreements"]:
             if d["kind"] == "feature" and d.get("feature") in ("dollar_volume", "rel_volume", "gap",
                                                                 "or_history_n", "prev_close"):

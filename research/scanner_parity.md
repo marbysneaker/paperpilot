@@ -54,10 +54,14 @@ On complete, constant-price minutes (`complete_flat`):
 - Rank tie: both pick `AAA` over `BBB`.
 - Quiet tape: both no-pick with fallback off; both fallback-pick `AAA` with
   fallback on.
-- Missing history that both paths can still evaluate: both no-pick. That is a
-  comparable `no_pick`, not a denied scan.
-- Denied feed, a live-only denial, and a live scan error are **unavailable**.
-  They are not counted as decision matches, even when both picks are empty.
+- Quiet tape with full bars and history: both no-pick. That is a comparable
+  `no_pick`.
+- Denied feed, live-only denial, live scan error, missing history, live-only
+  missing opening bars, and backtest-only missing opening bars are
+  **unavailable**. A worker `no_pick` on missing data is recorded as the scan
+  outcome, but it is not a comparable decision match.
+- Partial-bar cases (missing 09:30, sparse opening range, missing 09:44) stay
+  comparable coverage cases.
 - A prior day with **no** 09:30–09:44 bars: both drop that day from opening-range
   volume history and both keep it in dollar-volume history (`or_history_n=19`,
   `dollar_history_n=20`). That live quirk is shared with the backtest.
@@ -172,19 +176,24 @@ Parity disagreement measurement:
 - Decision class is `strict`, `fallback`, `no_pick`, `denied_data`, `error`,
   or `unknown`. Only the first three are comparable.
 - `decision_match`: both sides comparable, same class, same pick
-- `rank_match`: same strict ranked list, and same fallback ranked list when
-  fallback is on
-- `parity_match`: comparable, decision match, and rank match
-- `n_feature_mismatch`: count of feature values that differ by more than `1e-9`
-- Unavailable sessions (denied/error) are counted separately and do not enter
-  the match denominator
+- Fallback ranks, reasons, and features are compared only when **both** paths
+  actually ran the fallback pass. A strict pick with fallback enabled does not
+  run fallback. Live runs fallback after a strict eligibility failure; the
+  backtest does not, because it has no eligibility check.
+- `rank_match`: same strict ranked list, and same fallback ranked list only
+  when both fallback passes ran
+- `parity_match`: decision and ranking parity only. It is not full
+  feature/reason parity.
+- `n_feature_mismatch` and `n_reason_mismatch` are counted separately
+- Unavailable sessions do not enter the match denominator
 
-Fixture run on the frozen baseline: 27 sessions, 24 comparable, 19 decision
+Fixture run on the frozen baseline: 30 sessions, 24 comparable, 19 decision
 matches, 5 decision mismatches (`dollar_volume_edge`, `missing_history_session`,
-`untradable_top`, `nonfractionable_top`, `live_no_data`), 18 parity matches
-(the extra parity miss is `fallback_order_split`: same fallback pick `AAA`,
-different fallback order), 3 unavailable (`denied_data`, `denied_live_only`,
-`scan_error`), deterministic repeat of the journal record.
+`untradable_top`, `nonfractionable_top`, `eligibility_then_fallback`), 18
+parity matches (the extra parity miss is `fallback_order_split`), 6 unavailable
+(`denied_data`, `denied_live_only`, `scan_error`, `unavailable_history`,
+`live_no_data`, `backtest_no_data`), deterministic repeat of the journal
+record.
 
 ## Out of scope
 

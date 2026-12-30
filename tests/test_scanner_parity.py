@@ -152,11 +152,16 @@ def test_denied_error_and_no_data_on_one_side_are_not_no_pick_matches():
     assert err["backtest"]["decision_class"] == sp.PICK_STRICT
     assert err["comparison"]["comparable"] is False
     missing = _run("live_no_data")
-    assert missing["live"]["decision_class"] == sp.NO_PICK
+    assert missing["live"]["scan_outcome"] == "no_pick"
+    assert missing["live"]["decision_class"] == sp.UNAVAILABLE
     assert missing["backtest"]["decision_class"] == sp.PICK_STRICT
     assert missing["live_symbols"]["AAA"]["reason"] == sp.UNAVAILABLE
-    assert missing["comparison"]["comparable"] is True
+    assert missing["comparison"]["comparable"] is False
     assert missing["comparison"]["decision_match"] is False
+    bt_missing = _run("backtest_no_data")
+    assert bt_missing["live"]["decision_class"] == sp.PICK_STRICT
+    assert bt_missing["backtest"]["decision_class"] == sp.UNAVAILABLE
+    assert bt_missing["comparison"]["comparable"] is False
     quiet = _run("no_pick_strict")
     assert quiet["live"]["decision_class"] == quiet["backtest"]["decision_class"] == sp.NO_PICK
     assert quiet["comparison"]["comparable"] is True
@@ -166,9 +171,17 @@ def test_denied_error_and_no_data_on_one_side_are_not_no_pick_matches():
 def test_unavailable_history_is_insufficient_history_not_a_rel_volume_fail():
     row = _run("unavailable_history")
     assert row["live"]["pick"] is None and row["backtest"]["pick"] is None
+    assert row["live"]["scan_outcome"] == "no_pick"
     assert row["live_symbols"]["AAA"]["reason"] == sp.INSUFFICIENT_HISTORY
     assert row["backtest_symbols"]["AAA"]["reason"] == sp.INSUFFICIENT_HISTORY
+    assert row["live"]["decision_class"] == row["backtest"]["decision_class"] == sp.UNAVAILABLE
+    assert row["comparison"]["comparable"] is False
+    assert row["comparison"]["decision_match"] is False
     assert row["journal"]["data_status"] == sp.UNAVAILABLE
+    report = sp.run_all(["unavailable_history", "live_no_data", "backtest_no_data", "no_pick_strict"])
+    assert report["summary"]["unavailable_sessions"] == 3
+    assert report["summary"]["comparable_sessions"] == 1
+    assert report["summary"]["decision_matches"] == 1
 
 
 def test_missing_opening_bar_and_sparse_today_are_incomplete_range_on_both_paths():
@@ -248,6 +261,31 @@ def test_strict_and_fallback_picks_match_on_a_quiet_tape():
     assert fb["journal"]["fallback_ranked_observed"] == fb["live"]["fallback_ranked"]
 
 
+def test_strict_pick_with_fallback_enabled_does_not_run_or_compare_fallback():
+    row = _run("strict_with_fallback")
+    assert row["live"]["pick"] == row["backtest"]["pick"] == "AAA"
+    assert row["live"]["pick_type"] == "strict"
+    assert row["live"]["fallback_ran"] is False
+    assert row["backtest"]["fallback_ran"] is False
+    assert row["live"]["fallback_ranked"] == []
+    assert row["backtest"]["fallback_ranked"] == []
+    assert row["comparison"]["fallback_compared"] is False
+    assert row["comparison"]["parity_match"] is True
+    assert row["journal"]["fallback_ran_observed"] is False
+    assert row["live_symbols"]["AAA"]["fallback_reason"] is None
+
+
+def test_strict_eligibility_failure_runs_fallback_only_on_live():
+    row = _run("eligibility_then_fallback")
+    assert row["backtest"]["pick"] == "AAA" and row["backtest"]["pick_type"] == "strict"
+    assert row["backtest"]["fallback_ran"] is False
+    assert row["live"]["fallback_ran"] is True
+    assert row["live"]["pick_type"] == "fallback"
+    assert row["comparison"]["decision_match"] is False
+    assert row["comparison"]["fallback_compared"] is False
+    assert any(d["kind"] == "fallback_stage" for d in row["comparison"]["disagreements"])
+
+
 def test_same_fallback_pick_with_different_fallback_order_is_a_mismatch():
     row = _run("fallback_order_split")
     assert row["live"]["pick"] == row["backtest"]["pick"] == "AAA"
@@ -256,7 +294,10 @@ def test_same_fallback_pick_with_different_fallback_order_is_a_mismatch():
     assert row["live"]["fallback_ranked"] != row["backtest"]["fallback_ranked"]
     assert row["comparison"]["rank_match"] is False
     assert row["comparison"]["parity_match"] is False
+    assert row["comparison"]["fallback_compared"] is True
+    assert "decision and ranking parity" in row["comparison"]["parity_match_means"]
     assert any(d["kind"] == "ranked_list" and d["pass"] == "fallback" for d in row["comparison"]["disagreements"])
+    assert row["journal"]["symbols"][0]["fallback_observed"] is not None
 
 
 def test_stale_signal_is_not_a_failed_scan_filter():
