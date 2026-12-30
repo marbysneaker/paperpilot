@@ -32,20 +32,32 @@ The harness calls `live.handle` / `live.do_scan` and `strategy.candidates` /
 `pick_with_fallback` unchanged. Live history is 15-minute bars aggregated from
 the same minutes the backtest reads.
 
+Observed live feature values come from the arguments of the
+`evaluate_candidate` calls the worker actually made, keyed by symbol and by
+strict or fallback pass. A later refetch is not used. Symbols the worker never
+evaluated keep unknown features. Outcomes come from worker STATE: pick,
+`pick_type`, candidates, fallback candidates, and skip reasons.
+
 ## What matched
 
 On complete, constant-price minutes (`complete_flat`):
 
 - Opening-range volume, prior close, gap, relative volume, dollar volume,
   history counts, rank/tie-break, strict pick `AAA`.
-- Missing 09:30 bar, sparse opening range (five minutes), missing 09:44 bar,
-  and a late 09:44 arrival: both paths skip or keep the same names.
+- Missing 09:30 bar, sparse opening range (five minutes), and a missing 09:44
+  bar: both paths skip or keep the same names.
+- Late 09:44 arrival: the fixture data client withholds 09:44 on the first
+  fetch; after one 2-second retry, inside `data_wait`, the bar arrives and both
+  paths see 15 opening-range bars. If 09:44 never arrives, live keeps 14 bars
+  and the backtest file still has 15, so relative volume disagrees.
 - Half-day scan on 2026-12-24: same pick (`AAA` / strict).
 - Rank tie: both pick `AAA` over `BBB`.
 - Quiet tape: both no-pick with fallback off; both fallback-pick `AAA` with
   fallback on.
-- Denied feed and missing history: both produce no pick. Denied is recorded as
-  `denied_data`, not as a failed relative-volume filter.
+- Missing history that both paths can still evaluate: both no-pick. That is a
+  comparable `no_pick`, not a denied scan.
+- Denied feed, a live-only denial, and a live scan error are **unavailable**.
+  They are not counted as decision matches, even when both picks are empty.
 - A prior day with **no** 09:30–09:44 bars: both drop that day from opening-range
   volume history and both keep it in dollar-volume history (`or_history_n=19`,
   `dollar_history_n=20`). That live quirk is shared with the backtest.
@@ -157,14 +169,22 @@ write them. Proposed #15 fields:
 
 Parity disagreement measurement:
 
-- `decision_match`: same pick symbol and pick type
+- Decision class is `strict`, `fallback`, `no_pick`, `denied_data`, `error`,
+  or `unknown`. Only the first three are comparable.
+- `decision_match`: both sides comparable, same class, same pick
+- `rank_match`: same strict ranked list, and same fallback ranked list when
+  fallback is on
+- `parity_match`: comparable, decision match, and rank match
 - `n_feature_mismatch`: count of feature values that differ by more than `1e-9`
-- `n_disagreements`: feature, reason, rank, ranked-list, and decision mismatches
+- Unavailable sessions (denied/error) are counted separately and do not enter
+  the match denominator
 
-Fixture run on the frozen baseline: 21 sessions, 17 decision matches, 4
-decision mismatches (`dollar_volume_edge`, `missing_history_session`,
-`untradable_top`, `nonfractionable_top`), deterministic repeat of the journal
-record.
+Fixture run on the frozen baseline: 27 sessions, 24 comparable, 19 decision
+matches, 5 decision mismatches (`dollar_volume_edge`, `missing_history_session`,
+`untradable_top`, `nonfractionable_top`, `live_no_data`), 18 parity matches
+(the extra parity miss is `fallback_order_split`: same fallback pick `AAA`,
+different fallback order), 3 unavailable (`denied_data`, `denied_live_only`,
+`scan_error`), deterministic repeat of the journal record.
 
 ## Out of scope
 

@@ -123,14 +123,44 @@ def test_untradable_and_nonfractionable_are_live_only_eligibility_checks():
         assert "no tradable/fractionable flag" in row["backtest"]["eligibility"]
 
 
-def test_denied_feed_is_not_a_failed_filter():
+def test_denied_feed_is_not_a_failed_filter_or_a_comparable_match():
     row = _run("denied_data")
     assert row["live"]["result"]["status"] == "error"
     assert row["live_symbols"]["AAA"]["reason"] == sp.DENIED
     assert row["backtest_symbols"]["AAA"]["reason"] == sp.DENIED
     assert row["live"]["pick"] is None and row["backtest"]["pick"] is None
+    assert row["live"]["decision_class"] == row["backtest"]["decision_class"] == sp.DENIED
+    assert row["comparison"]["comparable"] is False
+    assert row["comparison"]["decision_match"] is False
     assert row["journal"]["data_status"] == sp.DENIED
     assert row["journal"]["skipped_reason"] == sp.DENIED
+    report = sp.run_all(["denied_data", "no_pick_strict"])
+    assert report["summary"]["unavailable_sessions"] == 1
+    assert report["summary"]["comparable_sessions"] == 1
+    assert report["summary"]["decision_matches"] == 1
+    assert "denied_data" in report["summary"]["unavailable_fixtures"]
+
+
+def test_denied_error_and_no_data_on_one_side_are_not_no_pick_matches():
+    denied = _run("denied_live_only")
+    assert denied["live"]["decision_class"] == sp.DENIED
+    assert denied["backtest"]["decision_class"] == sp.PICK_STRICT
+    assert denied["comparison"]["comparable"] is False
+    assert denied["comparison"]["decision_match"] is False
+    err = _run("scan_error")
+    assert err["live"]["decision_class"] == sp.ERROR
+    assert err["backtest"]["decision_class"] == sp.PICK_STRICT
+    assert err["comparison"]["comparable"] is False
+    missing = _run("live_no_data")
+    assert missing["live"]["decision_class"] == sp.NO_PICK
+    assert missing["backtest"]["decision_class"] == sp.PICK_STRICT
+    assert missing["live_symbols"]["AAA"]["reason"] == sp.UNAVAILABLE
+    assert missing["comparison"]["comparable"] is True
+    assert missing["comparison"]["decision_match"] is False
+    quiet = _run("no_pick_strict")
+    assert quiet["live"]["decision_class"] == quiet["backtest"]["decision_class"] == sp.NO_PICK
+    assert quiet["comparison"]["comparable"] is True
+    assert quiet["comparison"]["decision_match"] is True
 
 
 def test_unavailable_history_is_insufficient_history_not_a_rel_volume_fail():
@@ -153,13 +183,35 @@ def test_missing_opening_bar_and_sparse_today_are_incomplete_range_on_both_paths
     assert sparse["comparison"]["decision_match"]
 
 
-def test_missing_last_or_bar_and_late_arrival_still_form_the_range():
-    for name in ("missing_last_or_bar", "late_arrival"):
-        row = _run(name)
-        assert row["live_symbols"]["AAA"]["features"]["or_bars"] == 14
-        assert row["backtest_symbols"]["AAA"]["features"]["or_bars"] == 14
-        assert row["comparison"]["decision_match"]
-        assert row["live"]["pick"] == "AAA"
+def test_missing_last_or_bar_still_forms_the_range():
+    row = _run("missing_last_or_bar")
+    assert row["live_symbols"]["AAA"]["features"]["or_bars"] == 14
+    assert row["backtest_symbols"]["AAA"]["features"]["or_bars"] == 14
+    assert row["comparison"]["decision_match"]
+    assert row["live"]["pick"] == "AAA"
+
+
+def test_late_arrival_retries_until_the_0944_bar_lands():
+    row = _run("late_arrival")
+    assert row["live_symbols"]["AAA"]["features"]["or_bars"] == 15
+    assert row["backtest_symbols"]["AAA"]["features"]["or_bars"] == 15
+    assert row["comparison"]["decision_match"]
+    # Clock starts at 09:45:02; one 2s retry is required before 09:44 is served.
+    fx = sp.fixture_late_arrival()
+    clock = sp.Clock(sp.utc(fx.day, 9, 45, 2))
+    data = sp.FixtureData(fx, clock)
+    first = data.get_bars(["AAA"], "1Min", sp.at(fx.day, sp.REGULAR_OPEN), fx.rule.or_end(fx.day))
+    assert all(b.ts != sp.at(fx.day, sp.time(9, 44)) for b in first["AAA"])
+    clock.sleep(2.0)
+    second = data.get_bars(["AAA"], "1Min", sp.at(fx.day, sp.REGULAR_OPEN), fx.rule.or_end(fx.day))
+    assert any(b.ts == sp.at(fx.day, sp.time(9, 44)) for b in second["AAA"])
+
+
+def test_late_arrival_timeout_keeps_the_missing_live_bar():
+    row = _run("late_arrival_timeout")
+    assert row["live_symbols"]["AAA"]["features"]["or_bars"] == 14
+    assert row["backtest_symbols"]["AAA"]["features"]["or_bars"] == 15
+    assert row["live_symbols"]["AAA"]["features"]["rel_volume"] != row["backtest_symbols"]["AAA"]["features"]["rel_volume"]
 
 
 def test_missing_last_session_bar_keeps_the_same_prior_close():
@@ -190,6 +242,21 @@ def test_strict_and_fallback_picks_match_on_a_quiet_tape():
     fb = _run("fallback_quiet")
     assert fb["live"]["pick"] == fb["backtest"]["pick"] == "AAA"
     assert fb["live"]["pick_type"] == fb["backtest"]["pick_type"] == "fallback"
+    assert fb["live"]["fallback_ranked"] == fb["backtest"]["fallback_ranked"]
+    assert fb["live_symbols"]["AAA"]["reason"] != sp.QUALIFIED
+    assert fb["live_symbols"]["AAA"]["fallback_reason"] == sp.QUALIFIED
+    assert fb["journal"]["fallback_ranked_observed"] == fb["live"]["fallback_ranked"]
+
+
+def test_same_fallback_pick_with_different_fallback_order_is_a_mismatch():
+    row = _run("fallback_order_split")
+    assert row["live"]["pick"] == row["backtest"]["pick"] == "AAA"
+    assert row["live"]["pick_type"] == row["backtest"]["pick_type"] == "fallback"
+    assert row["comparison"]["decision_match"] is True
+    assert row["live"]["fallback_ranked"] != row["backtest"]["fallback_ranked"]
+    assert row["comparison"]["rank_match"] is False
+    assert row["comparison"]["parity_match"] is False
+    assert any(d["kind"] == "ranked_list" and d["pass"] == "fallback" for d in row["comparison"]["disagreements"])
 
 
 def test_stale_signal_is_not_a_failed_scan_filter():
@@ -230,6 +297,28 @@ def test_parity_output_is_deterministic():
     report = sp.run_all(["complete_flat", "untradable_top"])
     assert report["summary"]["deterministic"] is True
     assert report["summary"]["historical_paper_evidence"]["status"] == "unavailable"
+
+
+def test_observed_live_features_come_from_captured_evaluate_calls():
+    row = _run("feed_changes_after_scan")
+    assert row["live"]["captured_evaluate_calls"] == 3
+    observed = row["live_symbols"]["AAA"]["features"]["dollar_volume"]
+    assert observed == row["backtest_symbols"]["AAA"]["features"]["dollar_volume"]
+    obs = sp.observe_live(sp.fixture_feed_changes_after_scan())
+    later = obs["data"].get_bars(["AAA"], "15Min",
+                                 sp.at(sp.prior_sessions(sp.FIXTURE_DAY, 1)[0], sp.REGULAR_OPEN),
+                                 sp.at(sp.FIXTURE_DAY, sp.REGULAR_OPEN))
+    assert later["AAA"][0].volume != 150_000.0
+    assert obs["symbols"]["AAA"]["features"]["dollar_volume"] == observed
+    assert obs["symbols"]["AAA"]["evaluated"] is True
+
+
+def test_unevaluated_live_features_stay_unknown():
+    row = _run("missing_opening_bar")
+    assert row["live_symbols"]["AAA"]["evaluated"] is False
+    assert row["live_symbols"]["AAA"]["features"]["rel_volume"] is None
+    assert row["live_symbols"]["AAA"]["features"]["dollar_volume"] is None
+    assert row["live_symbols"]["AAA"]["reason"] == sp.INCOMPLETE_OR
 
 
 def test_harness_does_not_place_orders():
