@@ -17,6 +17,10 @@ import { lambdaCode, PAPER_BASE_URL, SECRET_NAME } from "./paperpilot-stack";
 export const WORKER_NAME = "paperpilot-intraday-paper";
 export const INTRADAY_KILL_SWITCH_PARAM = "/paperpilot/intraday/kill-switch";
 export const METRIC_NAMESPACE = "PaperPilotIntraday";
+/** UTC: Monday is DAY 1; hours 15-19 UTC are 10:00-14:59 New York in winter, 11:00-15:59 in summer. */
+export const SCHEDULE_HEARTBEAT_EXPRESSION =
+  "IF(DAY(FILL(invocations, 0)) < 6 AND HOUR(FILL(invocations, 0)) >= 15 AND HOUR(FILL(invocations, 0)) <= 19, " +
+  "FILL(invocations, 0), 1)";
 
 export interface IntradayWorkerStackProps extends cdk.StackProps {
   readonly notifyEmail?: string;
@@ -24,16 +28,15 @@ export interface IntradayWorkerStackProps extends cdk.StackProps {
   readonly budget?: number;
   /** Planned loss per day (stop-out after costs). Default 25. */
   readonly lossLimit?: number;
-  /** Secrets Manager secret with the paper keys. Default: the daily stack's paperpilot/alpaca-paper. */
+  /** Secrets Manager secret with the paper keys and EXPECTED_ACCOUNT. Default: the daily stack's paperpilot/alpaca-paper. */
   readonly secretName?: string;
-  /** Required: the $500 Alpaca paper account number (PA...). Every run refuses any other account. */
-  readonly expectedAccount: string;
   /** Low-limit new accounts only: no reserved concurrency (the DynamoDB session lock still serialises runs). */
   readonly skipReservedConcurrency?: boolean;
   /**
-   * Opt-in: on days the strict scan finds nothing, take the top-ranked symbol by the looser fallback scan
-   * (tagged "fallback"). Default false (strict only). Only true adds FALLBACK_PICK=on to the worker; otherwise
-   * the variable is left out, so the worker's configuration is exactly as before.
+   * On days the strict scan finds nothing, take the top-ranked symbol by the looser fallback scan
+   * (tagged "fallback"). Left unset, no variable is added and the worker uses its code default
+   * (PAPER_FALLBACK_DEFAULT, on since Dec 29, 2026), so a code-only deploy leaves the configuration as before.
+   * true adds FALLBACK_PICK=on and false adds FALLBACK_PICK=off (strict only); either is a configuration change.
    */
   readonly fallbackPick?: boolean;
 }
@@ -43,10 +46,6 @@ export class IntradayWorkerStack extends cdk.Stack {
 
   constructor(scope: Construct, id: string, props: IntradayWorkerStackProps) {
     super(scope, id, props);
-    if (typeof props.expectedAccount !== "string" || !/^PA[A-Z0-9]+$/.test(props.expectedAccount)) {
-      throw new Error("expectedAccount is required: the PaperPilot Alpaca paper account number (PA...), " +
-        "e.g. cdk deploy -c expectedAccount=PA...");
-    }
     const budget = props.budget ?? 500;
     const lossLimit = props.lossLimit ?? 25;
     for (const [name, v] of [["budget", budget], ["lossLimit", lossLimit]] as const) {
@@ -100,8 +99,7 @@ export class IntradayWorkerStack extends cdk.Stack {
         BUDGET: String(budget),
         LOSS_LIMIT: String(lossLimit),
         DATA_FEED: "iex",
-        EXPECTED_ACCOUNT: props.expectedAccount,
-        ...(props.fallbackPick === true ? { FALLBACK_PICK: "on" } : {}),
+        ...(props.fallbackPick === undefined ? {} : { FALLBACK_PICK: props.fallbackPick ? "on" : "off" }),
       },
       logGroup: new logs.LogGroup(this, "WorkerLogs", {
         retention: logs.RetentionDays.THREE_MONTHS,
@@ -113,11 +111,11 @@ export class IntradayWorkerStack extends cdk.Stack {
         "Reserved concurrency is OFF; the DynamoDB session lock serialises overlapping minutes.");
     }
     // Checkov CKV_AWS_45 (secrets in a Lambda's environment) flags this function on
-    // GitHub's runner only. Its environment holds names, limits and the paper account
-    // number, never keys: the keys stay in Secrets Manager. Skipped for this one
+    // GitHub's runner only. Its environment holds names and limits, never keys or the
+    // paper account number: those stay in Secrets Manager. Skipped for this one
     // resource; the check still blocks every other function. Template metadata only.
     (this.fn.node.defaultChild as lambda.CfnFunction).addMetadata("checkov", {
-      skip: [{ id: "CKV_AWS_45", comment: "Environment holds no keys; keys are read from Secrets Manager at runtime" }],
+      skip: [{ id: "CKV_AWS_45", comment: "Environment holds no keys; keys and the expected paper account are read from Secrets Manager at runtime" }],
     });
 
     // Published version for PP-6's PaperWorkerVersion parameter.
@@ -161,6 +159,29 @@ export class IntradayWorkerStack extends cdk.Stack {
     alarm("ScanMissingAlarm", "PaperPilot intraday: no 09:45 scan recorded", m("ScanMissing"));
     alarm("FlatCheckExposureAlarm", "PaperPilot intraday: strategy exposure left after the close", m("FlatCheckExposure"));
     alarm("EventRejectedAlarm", "PaperPilot intraday: an event was rejected (stale, wrong time or wrong schema)", m("EventRejected"));
+
+    // Heartbeat: the PP-6 schedules invoke the worker every minute from 09:45 to 15:55 New York on
+    // every weekday, holidays included (the worker itself skips non-sessions), so 15:00 to 19:59 UTC
+    // on any weekday always has invocations, in winter and summer time. If two of those hours in a
+    // row have none, the schedules have stopped (disabled, deleted, or delivery broken) and nothing
+    // else would say so: ScanMissing is raised by a scheduled run itself. Weekends and the other
+    // hours count as fine (1). FILL makes an hour with no invocations a 0 rather than no data.
+    // An alarm can't trade; the deploy guard allows exactly this alarm (scripts/ci_deploy_guard.py).
+    new cloudwatch.Alarm(this, "ScheduleHeartbeatAlarm", {
+      alarmDescription: "PaperPilot intraday: the scanner schedules stopped invoking the worker " +
+        "(no runs in two market hours in a row on a weekday)",
+      metric: new cloudwatch.MathExpression({
+        expression: SCHEDULE_HEARTBEAT_EXPRESSION,
+        usingMetrics: { invocations: this.fn.metricInvocations({ period: cdk.Duration.hours(1), statistic: "Sum" }) },
+        period: cdk.Duration.hours(1),
+        label: "Worker invocations in market hours (1 outside them)",
+      }),
+      threshold: 1,
+      evaluationPeriods: 2,
+      datapointsToAlarm: 2,
+      comparisonOperator: cloudwatch.ComparisonOperator.LESS_THAN_THRESHOLD,
+      treatMissingData: cloudwatch.TreatMissingData.BREACHING,
+    }).addAlarmAction(notify);
 
     new cdk.CfnOutput(this, "PaperWorkerName", { value: this.fn.functionName });
     new cdk.CfnOutput(this, "PaperWorkerVersion", { value: version.version });

@@ -10,14 +10,15 @@
 # (PaperPilotAgentAccess), which it may also create the first time. It never makes an
 # access key: the agent's key, and the freeze test before it, stay a person's steps.
 # It never deletes a stack, never runs `aws lambda invoke`, never writes the kill switch,
-# and never deploys PaperPilotIntradaySchedules (that one stays a reviewed, manual step).
+# PaperPilotIntradaySchedules is never in DEPLOY_STACKS: after the worker stack, the
+# schedules follow the worker's new version through scripts/ci_deploy_schedules.sh, which
+# keeps every schedule ENABLED or DISABLED as it is. Off unless SCHEDULES_FOLLOW_WORKER=on.
 #
 # Environment (set by the workflow from GitHub secrets and variables):
 #   DEPLOY_STACKS            space-separated; default "PaperPilot PaperPilotIntradayWorker",
 #                            plus PaperPilotDashboard when DASHBOARD_AUTH_PREFIX is set
 #   NOTIFY_EMAIL             alert email the stacks were deployed with (required)
 #   AWS_ACCOUNT_ID           the only AWS account a deploy may run in (required to deploy)
-#   INTRADAY_EXPECTED_ACCOUNT  Alpaca paper account (PA...), required for PaperPilotIntradayWorker
 #   DAILY_BUDGET, DAILY_CADENCE, DAILY_SKIP_RESERVED_CONCURRENCY          optional
 #   INTRADAY_BUDGET, INTRADAY_LOSS_LIMIT, INTRADAY_SKIP_RESERVED_CONCURRENCY  optional
 #   DASHBOARD_DAILY_TABLE, DASHBOARD_INTRADAY_TABLE, DASHBOARD_AUTH_PREFIX  required for PaperPilotDashboard
@@ -27,6 +28,8 @@
 #                            required for PaperPilotAgentAccess (joins the default list
 #                            when AGENT_DAILY_FUNCTION is set)
 #   AGENT_MONTHLY_LIMIT, AGENT_SKIP_OPERATOR_CONCURRENCY                     optional
+#   SCHEDULES_FOLLOW_WORKER  "on" moves the intraday schedules to each new worker version;
+#                            unset or anything else leaves them where they are
 set -euo pipefail
 
 MODE="${1:-}"
@@ -61,12 +64,8 @@ stack_args() {
       [[ "${DAILY_SKIP_RESERVED_CONCURRENCY:-}" == "true" ]] && ARGS+=(-c "skipReservedConcurrency=true")
       ;;
     PaperPilotIntradayWorker)
-      if [[ -z "${INTRADAY_EXPECTED_ACCOUNT:-}" ]]; then
-        echo "INTRADAY_EXPECTED_ACCOUNT secret is missing (needed for PaperPilotIntradayWorker)." >&2
-        return 1
-      fi
       ARGS+=(--app "npx ts-node --prefer-ts-exts bin/paperpilot-intraday-worker.ts")
-      ARGS+=(-c "expectedAccount=$INTRADAY_EXPECTED_ACCOUNT" -c "notifyEmail=$NOTIFY_EMAIL")
+      ARGS+=(-c "notifyEmail=$NOTIFY_EMAIL")
       [[ -n "${INTRADAY_BUDGET:-}" ]] && ARGS+=(-c "budget=$INTRADAY_BUDGET")
       [[ -n "${INTRADAY_LOSS_LIMIT:-}" ]] && ARGS+=(-c "lossLimit=$INTRADAY_LOSS_LIMIT")
       [[ "${INTRADAY_SKIP_RESERVED_CONCURRENCY:-}" == "true" ]] && ARGS+=(-c "skipReservedConcurrency=true")
@@ -106,7 +105,7 @@ stack_args() {
       [[ "${AGENT_SKIP_OPERATOR_CONCURRENCY:-}" == "true" ]] && ARGS+=(-c "skipOperatorReservedConcurrency=true")
       ;;
     PaperPilotIntradaySchedules)
-      echo "PaperPilotIntradaySchedules is never deployed automatically: an update can switch enabled schedules off. Deploy it by hand." >&2
+      echo "Don't list PaperPilotIntradaySchedules in DEPLOY_STACKS: it follows the worker stack on its own (scripts/ci_deploy_schedules.sh), keeping each schedule's state." >&2
       return 1
       ;;
     *)
@@ -158,7 +157,15 @@ for stack in $STACKS; do
   python3 "$GUARD" "$stack" "$OUT_DIR/$stack.txt" --account "${AWS_ACCOUNT_ID:?AWS_ACCOUNT_ID is required}"
 done
 
+# The intraday schedules follow the worker: after the worker stack, never on their own.
+follow_worker() {
+  [[ " $STACKS " == *" PaperPilotIntradayWorker "* && "${SCHEDULES_FOLLOW_WORKER:-}" == "on" ]]
+}
+
 if [[ "$MODE" == "diff" ]]; then
+  if follow_worker; then
+    bash "$REPO_ROOT/scripts/ci_deploy_schedules.sh" diff
+  fi
   echo "Diff only (AUTO_DEPLOY=diff): nothing was deployed."
   exit 0
 fi
@@ -253,3 +260,9 @@ for i in "${!READY[@]}"; do
   fi
 done
 echo "Deployed the checked change sets: ${READY[*]:-none}"
+
+# Point the intraday schedules at the worker version just published, each keeping its
+# state. Runs even when the worker had no change, so schedules left behind catch up.
+if follow_worker; then
+  bash "$REPO_ROOT/scripts/ci_deploy_schedules.sh" deploy
+fi

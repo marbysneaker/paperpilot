@@ -43,6 +43,11 @@ def test_real_worker_new_version_is_safe():
     assert guard.problems("PaperPilotIntradayWorker", fixture("worker_new_version.txt")) == []
 
 
+def test_worker_expected_account_removal_diff_is_safe():
+    # One-time migration: cdk diff shows EXPECTED_ACCOUNT removed, plus the usual code/version pair.
+    assert guard.problems("PaperPilotIntradayWorker", fixture("worker_expected_account_removal.txt")) == []
+
+
 # --- live CDK environment-qualified headers (regression for run #13) -------------
 
 LIVE_ACCOUNT = "123456789012"
@@ -1286,3 +1291,359 @@ def test_dashboard_cdn_serves_only_the_page_bucket(name):
 def test_dashboard_every_resource_type_has_a_property_list():
     assert guard.DASHBOARD_TYPES - set(guard.DASHBOARD_PROPERTIES) == {
         "Custom::S3AutoDeleteObjects", "Custom::CDKBucketDeployment"}  # checked key by key above
+
+
+# ---------------------------------------------------------------- scanner heartbeat alarm
+
+ALARM = "ScheduleHeartbeatAlarm8852FF3C"
+
+
+def heartbeat_shape() -> dict:
+    return json.loads((ROOT / "tests" / "fixtures" / "heartbeat_alarm.json").read_text())
+
+
+def alarm_add(action: str = "Add", logical: str = ALARM, **over) -> dict:
+    c = {"Action": action, "LogicalResourceId": logical, "ResourceType": "AWS::CloudWatch::Alarm",
+         "Scope": [], "Details": []}
+    c.update(over)
+    return c
+
+
+def template_with_alarm(alarm=None) -> dict:
+    t = worker_template()
+    t["Resources"][ALARM] = heartbeat_shape() if alarm is None else alarm
+    return t
+
+
+def test_guard_heartbeat_shape_matches_the_synthesized_fixture():
+    # infra/test/intraday-worker-stack.test.ts checks the CDK synth against the same file
+    assert guard.HEARTBEAT_ALARM == heartbeat_shape()
+    assert guard.STACKS[W]["alarms"] == {"PaperPilotIntradayWorker/ScheduleHeartbeatAlarm": ALARM}
+
+
+def test_real_diff_adding_the_heartbeat_alarm_is_safe():
+    assert guard.problems(W, fixture("worker_heartbeat_alarm.txt")) == []
+
+
+@pytest.mark.parametrize("line", [
+    f"[-] AWS::CloudWatch::Alarm PaperPilotIntradayWorker/ScheduleHeartbeatAlarm {ALARM}",
+    f"[~] AWS::CloudWatch::Alarm PaperPilotIntradayWorker/ScheduleHeartbeatAlarm {ALARM}\n └─ [~] Threshold",
+    f"[+] AWS::CloudWatch::Alarm PaperPilotIntradayWorker/OtherAlarm {ALARM}",
+    "[+] AWS::CloudWatch::Alarm PaperPilotIntradayWorker/ScheduleHeartbeatAlarm ScheduleHeartbeatAlarm00000000",
+    "[+] AWS::CloudWatch::Alarm PaperPilotIntradayWorker/OtherAlarm OtherAlarm12345678",
+])
+def test_diff_other_alarm_changes_are_blocked(line):
+    assert guard.problems(W, f"Stack {W}\nResources\n{line}\n")
+
+
+def test_heartbeat_alarm_on_the_daily_stack_is_blocked():
+    line = f"[+] AWS::CloudWatch::Alarm PaperPilotIntradayWorker/ScheduleHeartbeatAlarm {ALARM}"
+    assert guard.problems("PaperPilot", f"Stack PaperPilot\nResources\n{line}\n")
+    assert check("PaperPilot", [alarm_add()], DAILY_TEMPLATE)
+
+
+def test_change_set_adding_the_exact_heartbeat_alarm_is_safe():
+    assert check(W, worker_release() + [alarm_add()], template_with_alarm()) == []
+    assert check(W, [alarm_add()], template_with_alarm()) == []  # on its own, too
+    # later releases with the alarm already deployed and unchanged
+    assert check(W, worker_release(), template_with_alarm()) == []
+
+
+@pytest.mark.parametrize("change", [
+    alarm_add("Modify", Replacement="False", Scope=["Properties"],
+              Details=[{"Target": {"Attribute": "Properties", "Name": "Threshold"}}]),
+    alarm_add("Remove"),
+    alarm_add("Remove", PolicyAction="Delete"),
+    alarm_add(logical="OtherAlarm12345678"),
+    alarm_add(Details=[{"Target": {"Attribute": "Properties", "Name": "AlarmActions"}}]),
+])
+def test_change_set_other_alarm_changes_are_blocked(change):
+    assert check(W, worker_release() + [change], template_with_alarm())
+
+
+def _mutate(fn):
+    a = heartbeat_shape()
+    fn(a)
+    return a
+
+
+@pytest.mark.parametrize("alarm", [
+    _mutate(lambda a: a["Properties"]["AlarmActions"].append("arn:aws:automate:us-west-2:ec2:stop")),
+    _mutate(lambda a: a["Properties"].__setitem__("AlarmActions", [{"Ref": "SomethingElse"}])),
+    _mutate(lambda a: a["Properties"].__setitem__("OKActions", [{"Ref": "Notifications87298708"}])),
+    _mutate(lambda a: a["Properties"].__setitem__("ActionsEnabled", False)),
+    _mutate(lambda a: a["Properties"].__setitem__("Threshold", 0)),
+    _mutate(lambda a: a["Properties"]["Metrics"][0].__setitem__("Expression", "FILL(invocations, 1)")),
+    _mutate(lambda a: a["Properties"]["Metrics"][1]["MetricStat"]["Metric"]["Dimensions"][0]
+            .__setitem__("Value", "paperpilot-intraday-paper")),
+    _mutate(lambda a: a.__setitem__("Type", "AWS::CloudWatch::CompositeAlarm")),
+    _mutate(lambda a: a.__setitem__("DependsOn", ["Worker11F36D0F"])),
+    _mutate(lambda a: a.__setitem__("Condition", "Never")),
+    _mutate(lambda a: a.__setitem__("Metadata", {"aws:cdk:path": "Elsewhere/Resource"})),
+    _mutate(lambda a: a["Metadata"].__setitem__("extra", "x")),
+])
+def test_change_set_heartbeat_alarm_with_any_other_content_is_blocked(alarm):
+    found = check(W, worker_release() + [alarm_add()], template_with_alarm(alarm))
+    assert any("isn't exactly the reviewed alarm" in f for f in found)
+    # and a later release can't carry a changed alarm through either
+    assert check(W, worker_release(), template_with_alarm(alarm))
+
+
+def test_heartbeat_alarm_without_path_metadata_still_passes():
+    a = heartbeat_shape()
+    del a["Metadata"]
+    assert check(W, worker_release() + [alarm_add()], template_with_alarm(a)) == []
+
+
+def test_change_set_adding_an_alarm_the_template_lacks_is_blocked():
+    found = check(W, worker_release() + [alarm_add()], worker_template())
+    assert any("template doesn't hold it" in f for f in found)
+
+
+# --- one-time EXPECTED_ACCOUNT removal (worker reads the account from Secrets Manager) ---
+
+WORKER_ENV = {
+    "APCA_API_BASE_URL": "https://paper-api.alpaca.markets",
+    "SECRET_ID": "paperpilot/alpaca-paper",
+    "KILL_SWITCH_PARAM": "/paperpilot/intraday/kill-switch",
+    "BUDGET": "500",
+    "LOSS_LIMIT": "25",
+    "DATA_FEED": "iex",
+}
+
+
+def worker_env_template(account: str | None, version_id: str = NEW,
+                        output_version: str | None = NEW) -> dict:
+    tpl = worker_template(version_id=version_id)
+    variables = dict(WORKER_ENV)
+    if account is not None:
+        variables["EXPECTED_ACCOUNT"] = account
+    tpl["Resources"]["Worker11F36D0F"]["Properties"] = {
+        "Environment": {"Variables": variables},
+        "Timeout": 55,
+        "Handler": "paperpilot.intraday.aws_worker.handler",
+    }
+    if output_version is not None:
+        tpl["Outputs"] = {"PaperWorkerVersion": {"Value": {"Fn::GetAtt": [output_version, "Version"]}}}
+    return tpl
+
+
+def env_code_change(logical: str = "Worker11F36D0F") -> dict:
+    return code_change(logical, ["Environment"])
+
+
+def worker_env_release() -> list:
+    return worker_release(code=env_code_change())
+
+
+def removal_diff(block: str) -> str:
+    return fixture("worker_new_version.txt").replace(
+        " └─ [~] Metadata\n",
+        " ├─ [~] Environment\n" + block + " └─ [~] Metadata\n",
+        1,
+    )
+
+
+def test_diff_expected_account_value_change_is_blocked():
+    diff = removal_diff(
+        " │   └─ [~] .Variables:\n"
+        " │       └─ [~] .EXPECTED_ACCOUNT:\n"
+        " │           ├─ [-] PA000000000\n"
+        " │           └─ [+] PA999999999\n"
+    )
+    found = guard.problems("PaperPilotIntradayWorker", diff)
+    assert found and any("Environment" in f for f in found)
+
+
+def test_diff_other_env_key_removal_is_blocked():
+    diff = removal_diff(
+        " │   └─ [~] .Variables:\n"
+        " │       └─ [-] Removed: .BUDGET\n"
+    )
+    found = guard.problems("PaperPilotIntradayWorker", diff)
+    assert found and any("Environment" in f for f in found)
+
+
+def test_diff_expected_account_removal_on_daily_stack_is_blocked():
+    diff = (
+        "Stack PaperPilot\nResources\n"
+        "[~] AWS::Lambda::Function PaperPilot/WeeklyPaperTrade WeeklyPaperTrade22736586\n"
+        " └─ [~] Environment\n"
+        "     └─ [~] .Variables:\n"
+        "         └─ [-] Removed: .EXPECTED_ACCOUNT\n"
+    )
+    found = guard.problems("PaperPilot", diff)
+    assert found and any("Environment" in f for f in found)
+
+
+def test_diff_expected_account_removal_with_other_setting_is_blocked():
+    diff = fixture("worker_expected_account_removal.txt").replace(
+        " ├─ [~] Environment\n",
+        " ├─ [~] Timeout\n │   ├─ [-] 55\n │   └─ [+] 60\n ├─ [~] Environment\n",
+        1,
+    )
+    found = guard.problems("PaperPilotIntradayWorker", diff)
+    assert found and any("Timeout" in f or "Environment" in f for f in found)
+
+
+def _previous_stack(cs: dict) -> dict:
+    return {"StackId": cs["StackId"], "Parameters": []}
+
+
+def test_change_set_expected_account_removal_is_safe():
+    old = worker_env_template("PA000000000", version_id=OLD)
+    new = worker_env_template(None, version_id=NEW)
+    cs = change_set(W, worker_env_release())
+    assert guard.change_set_problems(W, cs, new, ACCT, old, _previous_stack(cs)) == []
+
+
+def test_change_set_expected_account_value_change_is_blocked():
+    old = worker_env_template("PA000000000", version_id=OLD)
+    new = worker_env_template("PA999999999", version_id=NEW)
+    cs = change_set(W, worker_env_release())
+    found = guard.change_set_problems(W, cs, new, ACCT, old, _previous_stack(cs))
+    assert found and any("Environment" in f or "EXPECTED_ACCOUNT" in f for f in found)
+
+
+def test_change_set_other_env_key_change_with_removal_is_blocked():
+    old = worker_env_template("PA000000000", version_id=OLD)
+    new = worker_env_template(None, version_id=NEW)
+    new["Resources"]["Worker11F36D0F"]["Properties"]["Environment"]["Variables"]["BUDGET"] = "5000"
+    cs = change_set(W, worker_env_release())
+    found = guard.change_set_problems(W, cs, new, ACCT, old, _previous_stack(cs))
+    assert found and any("Environment" in f or "EXPECTED_ACCOUNT" in f for f in found)
+
+
+def test_change_set_expected_account_removal_on_daily_stack_is_blocked():
+    cs = change_set("PaperPilot", [code_change("WeeklyPaperTrade22736586", ["Environment"])])
+    found = guard.change_set_problems("PaperPilot", cs, DAILY_TEMPLATE, ACCT)
+    assert found and any("Environment" in f for f in found)
+
+
+def test_change_set_expected_account_removal_without_previous_is_blocked():
+    new = worker_env_template(None, version_id=NEW)
+    found = check(W, worker_env_release(), new)
+    assert found and any("Environment" in f for f in found)
+
+
+def test_change_set_expected_account_removal_after_migration_is_blocked():
+    # Once EXPECTED_ACCOUNT is gone, the one-time path cannot be reused.
+    old = worker_env_template(None, version_id=OLD)
+    new = worker_env_template(None, version_id=NEW)
+    cs = change_set(W, worker_env_release())
+    found = guard.change_set_problems(W, cs, new, ACCT, old, _previous_stack(cs))
+    assert found and any("Environment" in f for f in found)
+
+
+def test_change_set_expected_account_removal_with_iam_ridealong_is_blocked():
+    old = worker_env_template("PA000000000", version_id=OLD)
+    new = worker_env_template(None, version_id=NEW)
+    extra = {"Action": "Modify", "LogicalResourceId": "WorkerServiceRoleDefaultPolicyXXXX",
+             "ResourceType": "AWS::IAM::Policy", "Replacement": "False", "Scope": ["Properties"],
+             "Details": []}
+    cs = change_set(W, worker_env_release() + [extra])
+    found = guard.change_set_problems(W, cs, new, ACCT, old, _previous_stack(cs))
+    assert found and any("IAM" in f or "allowlist" in f for f in found)
+
+
+def test_template_still_setting_expected_account_is_blocked():
+    new = worker_env_template("PA000000000", version_id=NEW)
+    found = check(W, worker_release(), new)
+    assert found and any("EXPECTED_ACCOUNT" in f for f in found)
+
+
+def _removal_only_diff() -> str:
+    return (
+        "Stack PaperPilotIntradayWorker\nResources\n"
+        "[~] AWS::Lambda::Function PaperPilotIntradayWorker/Worker Worker11F36D0F\n"
+        " └─ [~] Environment\n"
+        "     └─ [~] .Variables:\n"
+        "         └─ [-] Removed: .EXPECTED_ACCOUNT\n\n"
+        "✨  Number of stacks with differences: 1\n"
+    )
+
+
+def test_diff_expected_account_removal_without_new_version_is_blocked():
+    found = guard.problems("PaperPilotIntradayWorker", _removal_only_diff())
+    assert found and any("new published worker version" in f or "retry qualifier" in f
+                         or "version output" in f for f in found)
+
+
+def test_diff_expected_account_removal_without_qualifier_or_output_is_blocked():
+    lines = []
+    skip_cfg = False
+    in_outputs = False
+    for line in fixture("worker_expected_account_removal.txt").splitlines():
+        if line.startswith("[~] AWS::Lambda::EventInvokeConfig"):
+            skip_cfg = True
+            continue
+        if skip_cfg:
+            if line.startswith("[") or line == "Outputs" or line.startswith("✨"):
+                skip_cfg = False
+            else:
+                continue
+        if line == "Outputs":
+            in_outputs = True
+            continue
+        if in_outputs:
+            if not line.strip() or line.startswith("✨"):
+                in_outputs = False
+                lines.append(line)
+            continue
+        lines.append(line)
+    found = guard.problems("PaperPilotIntradayWorker", "\n".join(lines) + "\n")
+    assert found and any("retry qualifier" in f or "version output" in f for f in found)
+
+
+def test_change_set_expected_account_removal_without_new_version_is_blocked():
+    old = worker_env_template("PA000000000", version_id=OLD)
+    new = worker_env_template(None, version_id=OLD)
+    cs = change_set(W, [env_code_change()])
+    found = guard.change_set_problems(W, cs, new, ACCT, old, _previous_stack(cs))
+    assert found and any("new published worker version" in f or "retry qualifier" in f for f in found)
+
+
+def test_change_set_environment_compared_completely_after_removing_expected_account():
+    old = worker_env_template("PA000000000", version_id=OLD)
+    new = worker_env_template(None, version_id=NEW)
+    old["Resources"]["Worker11F36D0F"]["Properties"]["Environment"]["KmsKeyArn"] = "arn:old"
+    new["Resources"]["Worker11F36D0F"]["Properties"]["Environment"]["KmsKeyArn"] = "arn:new"
+    cs = change_set(W, worker_env_release())
+    found = guard.change_set_problems(W, cs, new, ACCT, old, _previous_stack(cs))
+    assert found and any("Environment" in f or "EXPECTED_ACCOUNT" in f for f in found)
+
+
+def test_change_set_expected_account_removal_missing_version_output_is_blocked():
+    old = worker_env_template("PA000000000", version_id=OLD)
+    new = worker_env_template(None, version_id=NEW, output_version=None)
+    cs = change_set(W, worker_env_release())
+    found = guard.change_set_problems(W, cs, new, ACCT, old, _previous_stack(cs))
+    assert found and any("PaperWorkerVersion" in f for f in found)
+
+
+def test_change_set_expected_account_removal_stale_version_output_is_blocked():
+    old = worker_env_template("PA000000000", version_id=OLD)
+    new = worker_env_template(None, version_id=NEW, output_version=OLD)
+    cs = change_set(W, worker_env_release())
+    found = guard.change_set_problems(W, cs, new, ACCT, old, _previous_stack(cs))
+    assert found and any("PaperWorkerVersion" in f for f in found)
+
+
+def test_template_removal_without_environment_in_change_set_still_requires_version_output():
+    # Templates show the one-time removal, but the change-set summary omits Environment.
+    old = worker_env_template("PA000000000", version_id=OLD)
+    missing = worker_env_template(None, version_id=NEW, output_version=None)
+    stale = worker_env_template(None, version_id=NEW, output_version=OLD)
+    cs = change_set(W, worker_release())  # Code + version pair, no Environment detail
+    for new in (missing, stale):
+        found = guard.change_set_problems(W, cs, new, ACCT, old, _previous_stack(cs))
+        assert found and any("PaperWorkerVersion" in f for f in found)
+
+
+def test_template_removal_without_environment_or_qualifier_in_change_set_is_blocked():
+    old = worker_env_template("PA000000000", version_id=OLD)
+    new = worker_env_template(None, version_id=NEW)
+    cs = change_set(W, [code_change("Worker11F36D0F"), version("Add", NEW),
+                        version("Remove", OLD, "Retain")])
+    found = guard.change_set_problems(W, cs, new, ACCT, old, _previous_stack(cs))
+    assert found and any("retry qualifier" in f or "PaperWorkerVersion" in f for f in found)

@@ -21,12 +21,29 @@ Allowed automatically, and nothing else:
   changing. Any other property, such as `Environment` (kill switch parameter,
   secret name, broker address, budget, loss limit, account),
   `ReservedConcurrentExecutions`, `Role`, `Timeout` or `Runtime`, is blocked.
+- One-time, and only on `PaperPilotIntradayWorker` / `Worker`: removing the
+  Lambda environment key `EXPECTED_ACCOUNT` (removal only, that key only).
+  The worker now reads the paper account number from Secrets Manager, so this
+  one environment removal must be allowed for the automatic deploy that
+  migrates it. The change-set check allows it only while the deployed template
+  still has `EXPECTED_ACCOUNT`; after that removal the exception cannot fire
+  again. That removal is allowed only with the matched retained-old/new worker
+  version pair, the retry qualifier moving to the new version, and the version
+  output pointing at the new version. A value change, any other environment
+  key, any other stack, a removal without that version pair, or any other
+  resource change riding along is still blocked.
 - On `PaperPilotIntradayWorker` only, the worker's new published version as one
   matched pair: exactly one new `Worker/CurrentVersion` added and exactly one old
   one removed and retained (`orphan`, or `PolicyAction: Retain` in a change set,
   never `destroy`). With that pair, the worker's `EventInvokeConfig` may be replaced
   only because its `Qualifier` moves from the old version to the new one, and the
   `PaperWorkerVersion` output may follow the new version.
+- On `PaperPilotIntradayWorker` only, adding the scanner heartbeat alarm
+  (`ScheduleHeartbeatAlarm`): an `Add`, never a change or removal, and in the
+  template it must be exactly `HEARTBEAT_ALARM` below (metric math on the
+  worker's own invocations, one action: the stack's own notifications topic).
+  An alarm can't trade or change anything; any other alarm, or any edit to this
+  one, still needs a reviewed deploy by hand.
 
 `PaperPilotDashboard` (the read-only dashboard, issue #17) has its own rules, because it
 can be created by the pipeline: see `_dashboard_template_problems`. Its change set may
@@ -101,13 +118,51 @@ STACKS = {
         "config_path": "PaperPilotIntradayWorker/Worker/CurrentVersion/EventInvokeConfig",
         "config_id": "WorkerCurrentVersionEventInvokeConfig213850B8",
         "version_output": "PaperWorkerVersion",
+        # path in `cdk diff` -> logical ID; the template must hold exactly HEARTBEAT_ALARM there
+        "alarms": {"PaperPilotIntradayWorker/ScheduleHeartbeatAlarm": "ScheduleHeartbeatAlarm8852FF3C"},
     },
 }
+# The scanner heartbeat alarm, exactly as infra/lib/intraday-worker-stack.ts synthesizes it
+# (tests/fixtures/heartbeat_alarm.json; the infra test checks the synth against the same file).
+HEARTBEAT_ALARM = {
+    "Type": "AWS::CloudWatch::Alarm",
+    "Properties": {
+        "AlarmActions": [{"Ref": "Notifications87298708"}],
+        "AlarmDescription": "PaperPilot intraday: the scanner schedules stopped invoking the worker "
+                            "(no runs in two market hours in a row on a weekday)",
+        "ComparisonOperator": "LessThanThreshold",
+        "DatapointsToAlarm": 2,
+        "EvaluationPeriods": 2,
+        "Metrics": [
+            {"Expression": "IF(DAY(FILL(invocations, 0)) < 6 AND HOUR(FILL(invocations, 0)) >= 15 AND "
+                           "HOUR(FILL(invocations, 0)) <= 19, FILL(invocations, 0), 1)",
+             "Id": "expr_1", "Label": "Worker invocations in market hours (1 outside them)", "ReturnData": True},
+            {"Id": "invocations",
+             "MetricStat": {"Metric": {"Dimensions": [{"Name": "FunctionName", "Value": {"Ref": "Worker11F36D0F"}}],
+                                       "MetricName": "Invocations", "Namespace": "AWS/Lambda"},
+                            "Period": 3600, "Stat": "Sum"},
+             "ReturnData": False},
+        ],
+        "Threshold": 1,
+        "TreatMissingData": "breaching",
+    },
+    "Metadata": {"aws:cdk:path": "PaperPilotIntradayWorker/ScheduleHeartbeatAlarm/Resource"},
+}
+ALARM_SHAPES = {"ScheduleHeartbeatAlarm8852FF3C": HEARTBEAT_ALARM}
 DASHBOARD = "PaperPilotDashboard"
 STACKS[DASHBOARD] = {"dashboard": True}
 AGENT_STACK = "PaperPilotAgentAccess"
 STACKS[AGENT_STACK] = {"agent": True}
 CODE_PROPERTIES = {"Code", "Metadata"}
+# One-time migration: the worker stops taking the paper account from Lambda env.
+WORKER_STACK = "PaperPilotIntradayWorker"
+WORKER_FN = "Worker11F36D0F"
+WORKER_PATH = "PaperPilotIntradayWorker/Worker"
+EXPECTED_ACCOUNT_ENV = "EXPECTED_ACCOUNT"
+ASSET_METADATA_KEYS = {"aws:asset:path", "aws:asset:property", "aws:asset:is-bundled"}
+# cdk diff prints a removed map key as "[-] Removed: .KEY" (aws-cdk cloudformation-diff).
+ENV_REMOVAL_LINE = re.compile(r"^\[-\] Removed: \.EXPECTED_ACCOUNT$")
+ENV_ANY_CHANGE = re.compile(r"^\[[+~-]\] ")
 
 
 def _version_pair(stack: str, rules: dict, added: list[dict], removed: list[dict],
@@ -130,6 +185,127 @@ def _version_pair(stack: str, rules: dict, added: list[dict], removed: list[dict
     if found:
         return found, None
     return [], (removed[0]["logical"], added[0]["logical"])
+
+
+def _strip_tree(line: str) -> str:
+    return re.sub(r"^[\s│]*[├└]─\s*", "", line).strip()
+
+
+def _diff_depth(line: str) -> int:
+    """Column of the change tag; nested cdk diff lines sit further right."""
+    i = line.find("[")
+    return i if i >= 0 else len(line)
+
+
+def _environment_subtree(body: list[str]) -> list[str] | None:
+    start = None
+    env_indent = 0
+    for i, line in enumerate(body):
+        parsed = TOP_PROPERTY.match(line)
+        if parsed and parsed["name"] == "Environment":
+            start = i
+            env_indent = _diff_depth(line)
+            break
+    if start is None:
+        return None
+    sub = [body[start]]
+    for line in body[start + 1:]:
+        if TOP_PROPERTY.match(line) or _diff_depth(line) <= env_indent:
+            break
+        sub.append(line)
+    return sub
+
+
+def _diff_expected_account_removal(stack: str, resource: dict) -> bool:
+    """True only for the one-time worker EXPECTED_ACCOUNT removal in cdk diff text."""
+    if stack != WORKER_STACK:
+        return False
+    if resource.get("path") != WORKER_PATH or resource.get("logical") != WORKER_FN:
+        return False
+    names = {name for _, name, _ in resource["props"]}
+    if "Environment" not in names or names - (CODE_PROPERTIES | {"Environment"}):
+        return False
+    env_ops = [(op, rest) for op, name, rest in resource["props"] if name == "Environment"]
+    if env_ops != [("~", "")]:
+        return False
+    subtree = _environment_subtree(resource.get("body") or [])
+    if not subtree:
+        return False
+    changes = [_strip_tree(line) for line in subtree[1:] if ENV_ANY_CHANGE.match(_strip_tree(line))]
+    if len(changes) != 2:
+        return False
+    if changes[0] not in ("[~] .Variables:", "[~] .Variables"):
+        return False
+    return bool(ENV_REMOVAL_LINE.match(changes[1]))
+
+
+def _worker_env_vars(template: object) -> dict | None:
+    if not isinstance(template, dict) or not isinstance(template.get("Resources"), dict):
+        return None
+    fn = template["Resources"].get(WORKER_FN)
+    if not isinstance(fn, dict) or fn.get("Type") != "AWS::Lambda::Function":
+        return None
+    props = fn.get("Properties")
+    if not isinstance(props, dict):
+        return None
+    env = props.get("Environment")
+    if env is None:
+        return {}
+    if not isinstance(env, dict):
+        return None
+    variables = env.get("Variables")
+    if variables is None:
+        return {}
+    return variables if isinstance(variables, dict) else None
+
+
+def _fn_without_code_env_assets(resource: object) -> dict | None:
+    """Lambda fields other than Code, Environment, and Metadata (asset hashes / Checkov skip)."""
+    if not isinstance(resource, dict):
+        return None
+    copied = json.loads(json.dumps(resource))
+    props = copied.get("Properties")
+    if isinstance(props, dict):
+        props.pop("Code", None)
+        props.pop("Environment", None)
+    copied.pop("Metadata", None)
+    return copied
+
+
+def _one_time_expected_account_removal(previous_template: object, template: object) -> bool:
+    """Deployed worker still has EXPECTED_ACCOUNT; the new template drops only that key."""
+    old_vars = _worker_env_vars(previous_template)
+    new_vars = _worker_env_vars(template)
+    if not isinstance(old_vars, dict) or not isinstance(new_vars, dict):
+        return False
+    if EXPECTED_ACCOUNT_ENV not in old_vars or EXPECTED_ACCOUNT_ENV in new_vars:
+        return False
+    old_rest = {k: v for k, v in old_vars.items() if k != EXPECTED_ACCOUNT_ENV}
+    if old_rest != new_vars:
+        return False
+    old_fn = previous_template["Resources"].get(WORKER_FN) if isinstance(previous_template, dict) else None
+    new_fn = template["Resources"].get(WORKER_FN) if isinstance(template, dict) else None
+    if _fn_without_code_env_assets(old_fn) != _fn_without_code_env_assets(new_fn):
+        return False
+    old_env = ((old_fn or {}).get("Properties") or {}).get("Environment")
+    new_env = ((new_fn or {}).get("Properties") or {}).get("Environment")
+    stripped = _environment_without_expected_account(old_env)
+    # CloudFormation Lambda Environment may only contain Variables; compare the
+    # complete object anyway, after removing exactly Variables.EXPECTED_ACCOUNT.
+    return stripped is not None and stripped == new_env
+
+
+def _environment_without_expected_account(env: object) -> dict | None:
+    if not isinstance(env, dict):
+        return None
+    copied = json.loads(json.dumps(env))
+    variables = copied.get("Variables")
+    if not isinstance(variables, dict) or EXPECTED_ACCOUNT_ENV not in variables:
+        return None
+    variables = dict(variables)
+    variables.pop(EXPECTED_ACCOUNT_ENV)
+    copied["Variables"] = variables
+    return copied
 
 
 # ---------------------------------------------------------------- cdk diff text
@@ -166,6 +342,8 @@ def _diff_problems(stack: str, rules: dict, sections: dict[str, list[str]]) -> l
     versions_added: list[dict] = []
     versions_removed: list[dict] = []
     configs: list[dict] = []
+    env_migration = False
+    version_output_moved = False
     for r in _resources(sections.get("Resources", [])):
         if r["type"] is None:
             found.append(f"{stack}: unrecognised line in Resources: {r['line']}")
@@ -181,6 +359,10 @@ def _diff_problems(stack: str, rules: dict, sections: dict[str, list[str]]) -> l
             (versions_added if op == "+" else versions_removed).append(r)
         elif rtype == "AWS::Lambda::EventInvokeConfig" and op == "~":
             configs.append(r)
+        elif rtype == "AWS::CloudWatch::Alarm" and rules.get("alarms", {}).get(r["path"]) == r["logical"]:
+            # Only adding it; its exact content is checked in the change set's template.
+            if op != "+" or r["flag"] or r["props"] or r["body"]:
+                found.append(f"{stack}: changes or removes the heartbeat alarm instead of adding it: {line}")
         elif rtype == "AWS::Lambda::Function" and op == "~":
             if rules["functions"].get(r["path"]) != r["logical"]:
                 found.append(f"{stack}: changes a Lambda that isn't on the allowlist: {line}")
@@ -189,8 +371,12 @@ def _diff_problems(stack: str, rules: dict, sections: dict[str, list[str]]) -> l
             elif not names:
                 found.append(f"{stack}: Lambda change with no properties shown: {line}")
             elif names - CODE_PROPERTIES:
-                found.append(f"{stack}: changes Lambda settings {', '.join(sorted(names - CODE_PROPERTIES))}, "
-                             f"not just its code: {line}")
+                extra = names - CODE_PROPERTIES
+                if extra == {"Environment"} and _diff_expected_account_removal(stack, r):
+                    env_migration = True
+                else:
+                    found.append(f"{stack}: changes Lambda settings {', '.join(sorted(extra))}, "
+                                 f"not just its code: {line}")
         else:
             verb = {"+": "adds", "-": "removes", "~": "changes"}[op]
             found.append(f"{stack}: {verb} a resource that isn't on the allowlist: {line}")
@@ -224,6 +410,17 @@ def _diff_problems(stack: str, rules: dict, sections: dict[str, list[str]]) -> l
             found.append(f"{stack}: changes an output that isn't on the allowlist: {line}")
         elif pair[1] not in m["rest"].split(" to ", 1)[-1]:
             found.append(f"{stack}: the version output doesn't point to the new version: {line}")
+        else:
+            version_output_moved = True
+    if env_migration:
+        if pair is None:
+            found.append(f"{stack}: {EXPECTED_ACCOUNT_ENV} removal requires a new published worker version")
+        if not configs:
+            found.append(f"{stack}: {EXPECTED_ACCOUNT_ENV} removal requires the retry qualifier to move "
+                         "to the new worker version")
+        if not version_output_moved:
+            found.append(f"{stack}: {EXPECTED_ACCOUNT_ENV} removal requires the version output to follow "
+                         "the new worker version")
     return found
 
 
@@ -548,6 +745,7 @@ def change_set_problems(stack: str, change_set: object, template: object = None,
     added: list[dict] = []
     removed: list[dict] = []
     configs: list[tuple[dict, str]] = []
+    env_migration = False
     for item in changes:
         rc = item.get("ResourceChange") if isinstance(item, dict) else None
         if not isinstance(item, dict) or item.get("Type") != "Resource" or not isinstance(rc, dict):
@@ -576,6 +774,12 @@ def change_set_problems(stack: str, change_set: object, template: object = None,
             (added if action == "Add" else removed).append(entry)
         elif rtype == "AWS::Lambda::EventInvokeConfig" and action == "Modify":
             configs.append((rc, label))
+        elif rtype == "AWS::CloudWatch::Alarm" and logical in rules.get("alarms", {}).values():
+            # Only adding it; template_problems requires its exact shape.
+            if action != "Add" or details or rc.get("Replacement") not in (None, "") or rc.get("PolicyAction"):
+                found.append(f"{stack}: changes or removes the heartbeat alarm instead of adding it: {label}")
+            elif not isinstance(template, dict) or logical not in (template.get("Resources") or {}):
+                found.append(f"{stack}: adds the heartbeat alarm but the template doesn't hold it: {label}")
         elif rtype == "AWS::Lambda::Function" and action == "Modify":
             attrs, names, _ = _targets(details)
             if logical not in rules["functions"].values():
@@ -584,9 +788,16 @@ def change_set_problems(stack: str, change_set: object, template: object = None,
                 found.append(f"{stack}: may replace a Lambda function: {label}")
             elif not scope or scope - {"Properties", "Metadata"}:
                 found.append(f"{stack}: changes Lambda parts {sorted(scope)}: {label}")
-            elif not details or attrs - {"Properties", "Metadata"} or names - {"Code"}:
+            elif not details or attrs - {"Properties", "Metadata"} or names - {"Code", "Environment"}:
                 found.append(f"{stack}: changes Lambda settings {sorted(n for n in names if n)}, "
                              f"not just its code: {label}")
+            elif "Environment" in names:
+                if (stack == WORKER_STACK and logical == WORKER_FN
+                        and _one_time_expected_account_removal(previous_template, template)):
+                    env_migration = True
+                else:
+                    found.append(f"{stack}: changes Lambda settings ['Environment'], "
+                                 f"not just its code: {label}")
         else:
             found.append(f"{stack}: {str(action).lower()} on a resource that isn't on the allowlist: {label}")
 
@@ -603,12 +814,31 @@ def change_set_problems(stack: str, change_set: object, template: object = None,
             found.append(f"{stack}: moves the worker's retry settings without a new worker version: {label}")
         elif not any(c.split(".")[0] == pair[1] for c in causes):
             found.append(f"{stack}: the worker's retry settings don't move to the new version: {label}")
+    # Templates can show the one-time removal even if the change-set summary omits Environment.
+    if _one_time_expected_account_removal(previous_template, template):
+        env_migration = True
+    if env_migration:
+        if pair is None:
+            found.append(f"{stack}: {EXPECTED_ACCOUNT_ENV} removal requires a new published worker version")
+        if not configs:
+            found.append(f"{stack}: {EXPECTED_ACCOUNT_ENV} removal requires the retry qualifier to move "
+                         "to the new worker version")
     if template is not None:
-        found.extend(template_problems(stack, rules, template, pair))
+        found.extend(template_problems(stack, rules, template, pair, previous_template, env_migration))
     return found
 
 
-def template_problems(stack: str, rules: dict, template: object, pair: tuple[str, str] | None) -> list[str]:
+def _exact_alarm(resource: object, shape: dict) -> bool:
+    """Type and Properties exactly as reviewed; besides them, only CDK's own path metadata (or none)."""
+    if not isinstance(resource, dict) or set(resource) - {"Type", "Properties", "Metadata"}:
+        return False
+    if resource.get("Type") != shape["Type"] or resource.get("Properties") != shape["Properties"]:
+        return False
+    return resource.get("Metadata", shape["Metadata"]) == shape["Metadata"]
+
+
+def template_problems(stack: str, rules: dict, template: object, pair: tuple[str, str] | None,
+                      previous_template: object = None, env_migration: bool = False) -> list[str]:
     """Check the change set's template: the new version and its retry setting belong to the worker."""
     if not isinstance(template, dict) or not isinstance(template.get("Resources"), dict):
         return [f"{stack}: the change set's template can't be read"]
@@ -618,16 +848,38 @@ def template_problems(stack: str, rules: dict, template: object, pair: tuple[str
         return [f"{stack}: the change set template contains a transform or unreadable resource"]
     if any(r["Type"] == "AWS::CloudFormation::Stack" for r in resources.values()):
         return [f"{stack}: nested stacks aren't allowed in the change set template"]
+    found: list[str] = []
+    for logical in rules.get("alarms", {}).values():
+        if logical in resources and not _exact_alarm(resources[logical], ALARM_SHAPES[logical]):
+            found.append(f"{stack}: the heartbeat alarm {logical} isn't exactly the reviewed alarm")
     versions = [k for k, r in resources.items() if isinstance(r, dict) and r.get("Type") == "AWS::Lambda::Version"]
     if "version_id" not in rules:
-        return [f"{stack}: the template has a Lambda version, which this stack never has"] if versions else []
+        return found + ([f"{stack}: the template has a Lambda version, which this stack never has"] if versions else [])
     worker = next(iter(rules["functions"].values()))
-    found: list[str] = []
+    new_vars = _worker_env_vars(template) if stack == WORKER_STACK else None
+    if stack == WORKER_STACK and isinstance(new_vars, dict) and EXPECTED_ACCOUNT_ENV in new_vars:
+        found.append(f"{stack}: the worker template still sets {EXPECTED_ACCOUNT_ENV}")
+    old_vars = _worker_env_vars(previous_template) if stack == WORKER_STACK else None
+    template_migration = _one_time_expected_account_removal(previous_template, template)
+    if (stack == WORKER_STACK and isinstance(old_vars, dict) and EXPECTED_ACCOUNT_ENV in old_vars
+            and not _one_time_expected_account_removal(previous_template, template)):
+        found.append(f"{stack}: {EXPECTED_ACCOUNT_ENV} can only be removed once, with every other "
+                     "worker environment key unchanged")
     if len(versions) != 1:
-        return [f"{stack}: the template should hold exactly one worker version, not {len(versions)}"]
+        return found + [f"{stack}: the template should hold exactly one worker version, not {len(versions)}"]
     current = versions[0]
+    migration = env_migration or template_migration
+    if migration and pair is None:
+        found.append(f"{stack}: {EXPECTED_ACCOUNT_ENV} removal requires a new published worker version")
     if pair is not None and current != pair[1]:
         found.append(f"{stack}: the template's worker version isn't the one the change set adds")
+    if migration:
+        outputs = template.get("Outputs") if isinstance(template, dict) else None
+        output = outputs.get(rules.get("version_output")) if isinstance(outputs, dict) else None
+        want = {"Fn::GetAtt": [pair[1], "Version"]} if pair is not None else None
+        if not isinstance(output, dict) or output.get("Value") != want:
+            found.append(f"{stack}: {EXPECTED_ACCOUNT_ENV} removal requires the PaperWorkerVersion "
+                         "output to be exactly the new worker version")
     if (resources[current].get("Properties") or {}).get("FunctionName") != {"Ref": worker}:
         found.append(f"{stack}: the new version isn't a version of the worker function")
     config = (resources.get(rules["config_id"]) or {}).get("Properties") or {}

@@ -30,10 +30,12 @@ Nothing touches AWS until you set the repository variable `AUTO_DEPLOY`:
   `arn:aws:cloudformation:us-west-2:ACCOUNT_ID:stack/PaperPilotAgentAccess/*` to the
   `PaperPilotGitHubDeploy` role's stack-reading statement, as for the dashboard, or the
   run stops with AccessDenied. The freeze test and the agent's key stay by hand.
-- Never deploys `PaperPilotIntradaySchedules`: an update can switch enabled
-  schedules back to disabled. Deploy it by hand, as in `docs/pp6-intraday-schedules.md`.
-  A new worker version is published on each worker deploy, but the schedules keep
-  invoking the version pinned in their `PaperWorkerVersion` parameter until you update it.
+- Once you set the repository variable `SCHEDULES_FOLLOW_WORKER` to `on`: after the worker
+  stack, moves the intraday schedules (`PaperPilotIntradaySchedules`) to the worker version
+  that deploy published, so new worker code runs on the next scheduled event with no deploy
+  by hand. Each schedule keeps the ENABLED or DISABLED state it has at that moment. Until
+  then the schedules stay on their pinned version, as before. See "The intraday schedules
+  follow the worker" below.
 - Never deletes a stack, never runs `aws lambda invoke`, never writes either kill switch.
 - Deploys automatically only when a stack's change holds nothing but:
   - a new copy of a known Lambda's code (`PaperPilot/WeeklyPaperTrade` or
@@ -42,9 +44,28 @@ Nothing touches AWS until you set the repository variable `AUTO_DEPLOY`:
     `Worker/CurrentVersion` added and one old one removed **and kept** (`orphan` /
     `Retain`, never deleted), its `EventInvokeConfig` moving its `Qualifier` from the
     old version to the new one, and the `PaperWorkerVersion` output following it.
+  - on the worker stack only, adding the scanner heartbeat alarm (`ScheduleHeartbeatAlarm`),
+    once, exactly as reviewed: the change-set check compares it field by field with
+    `HEARTBEAT_ALARM` in `scripts/ci_deploy_guard.py` (its one action is the stack's own
+    notifications topic). Changing or removing it, or any other alarm, still stops the deploy.
+  - on the worker stack only, one time: removing the Lambda environment key
+    `EXPECTED_ACCOUNT` from `PaperPilotIntradayWorker/Worker`. The worker now reads that
+    paper account number from Secrets Manager. The `cdk diff` check allows only that
+    exact removal (`[-] Removed: .EXPECTED_ACCOUNT`) on that one function. The change-set
+    and template checks allow it only while the **deployed** template still has
+    `EXPECTED_ACCOUNT`, and only when every other worker environment key is unchanged.
+    After that removal the deployed template no longer has the key, so the exception
+    cannot fire again. The removal is allowed only together with the matched
+    retained-old/new worker version pair, the retry qualifier moving to that new
+    version, and the `PaperWorkerVersion` output pointing at the new version.
+    A removal without that pair fails. The change-set check compares the complete
+    old and new `Environment` after removing exactly `Variables.EXPECTED_ACCOUNT`
+    (CloudFormation `Environment` may contain only `Variables`; the comparison is
+    still of the whole object). A value change, any other environment key, any
+    other stack, or any other resource change riding along still stops the deploy.
   Any other change stops the deploy and fails the run, and needs a reviewed deploy by
   hand. That includes any other Lambda setting, such as an environment variable (kill
-  switch parameter, secret name, broker address, budget, loss limit, account) or
+  switch parameter, secret name, broker address, budget, loss limit) or
   reserved concurrency; any kill switch, secret or schedule; any IAM change; a version
   on the daily stack, an unpaired or deleted version, or a qualifier change without a
   new version; any other added, removed or replaced resource; and an empty section or
@@ -59,7 +80,7 @@ Nothing touches AWS until you set the repository variable `AUTO_DEPLOY`:
   these stacks; the change-set tests are written to the documented API shape.
 - The Lambda packages aren't byte-for-byte reproducible, so most deploys update the
   Lambda code even when the Python didn't change, and each worker deploy publishes a
-  new worker version that the schedules don't use until you update their pin.
+  new worker version, which the schedules then follow.
 - Signs in only through the deploy-only role (no stored keys), only in the AWS account
   in the `AWS_ACCOUNT_ID` secret, and refuses root credentials.
 - Runs one deploy at a time.
@@ -72,6 +93,81 @@ rules in the next section. Anyone who can push to
 
 To stop automatic deploys at any time, set `AUTO_DEPLOY` to `off`. To stop
 trading, use the kill switch as before; deploys don't change it.
+
+## The intraday schedules follow the worker
+
+Off until you turn it on: set the repository variable `SCHEDULES_FOLLOW_WORKER` to `on`
+(exactly that; unset or any other value leaves the schedules alone). Then
+`scripts/ci_deploy_schedules.sh` runs after the other stacks, whenever
+`PaperPilotIntradayWorker` is in the run (the default), even when the worker didn't
+change, so schedules left on an older version catch up. Set it back to `off` to stop.
+
+Turning it on, the first time (yours, because it changes a GitHub setting):
+
+1. Pick a time with no merge in flight and outside market hours (before 6:30 AM or after
+   1:15 PM Pacific on a market day, or any time on a weekend).
+2. While that run goes, don't switch any intraday schedule, and don't use the agent
+   operator's schedule on/off. The kill switches stay yours and work at any time.
+3. Set `SCHEDULES_FOLLOW_WORKER` to `on`, then start the workflow by hand
+   (Actions → Test and deploy → Run workflow on `main`) or merge the next PR.
+4. Read the run's "Planned" line and the final check: all nine schedules should call the
+   new version and keep the states listed.
+
+After that, every merge with a worker change does the same. The same rule holds then: a
+schedule switched while a deploy runs may be overwritten (below), so switch schedules
+between deploys, and use the kill switch for anything urgent.
+
+Each schedule's state is a parameter in the stack (`ScanState`, `MonitorOpenState`, ...,
+default `DISABLED`). The script:
+
+1. reads the worker stack's `PaperWorkerName` and `PaperWorkerVersion` outputs, checks that
+   the version is a published version of that function, and reads each of the nine
+   schedules as it is live, all through the CDK lookup role (read-only);
+2. stops if the worker's name differs from the one the schedules call, if the version is
+   older than the pinned one, if any schedule calls anything but the stack's pinned
+   numeric version (a mixed, newer, alias, `$LATEST` or other function's target), if any
+   schedule's time, event, retry, delivery role or queue differs from the stack (changed
+   by hand), or if any stack or schedule can't be read;
+3. passes `PaperWorkerVersion` and the nine states back; the worker's name and the alert
+   address keep their deployed values;
+4. checks the change set (`scripts/ci_schedules_guard.py`): the deployed stack is still on
+   the version the plan read; only these parameters may change, each to exactly the
+   planned value; only the schedules' `State`/`Target` and the delivery role's policy may
+   change, in place; the template must equal the deployed one apart from the state
+   parameters and the invoke permission. Anything else needs a reviewed deploy by hand;
+5. reads every schedule and both stacks again just before the change set runs, and stops
+   without running it if any schedule's state, settings or version changed, or another
+   deploy moved either stack, in the meantime;
+6. after the update, checks that all nine schedules call the new version and still have
+   exactly the state and settings they had at the start. The run fails if not.
+
+It never switches a schedule on or off on purpose, never touches a kill switch and never
+moves to an older version. Turning schedules on or off stays yours.
+
+**It is not atomic.** CloudFormation writes each schedule's whole configuration, state
+included, so a switch made in the seconds between the last read (step 5) and
+CloudFormation's write is overwritten with the planned state, and step 6 can't tell. The
+run prints that window's start and end times so you can check. A switch made after the
+write makes step 6 fail and is kept. There is no shared lock: a lock would need a new
+permission for the GitHub role and every writer (you in the console, the agent operator)
+to honour it. The kill switches are the emergency stop and are never written, so a
+schedule switched back on still can't enter a trade while the kill switch is on; the
+schedule's other work (monitoring, exits, checks) does run. Set
+`SCHEDULES_FOLLOW_WORKER=off` to keep deploys away from the schedules entirely. A later
+change could remove the gap by having the schedules call a worker alias that the worker
+stack moves, so deploys never rewrite a schedule at all.
+
+The delivery role may invoke the worker function's qualified ARNs
+(`function:paperpilot-intraday-paper:*`). In IAM that matches aliases and `$LATEST` as well
+as numbered versions; the worker has no aliases, and the scheduler role can only be used by
+this stack's schedule group. Every schedule's target stays one numeric version, checked in
+steps 2, 4 and 6. Allowing the worker's versions means the policy doesn't change when the
+pin moves, so no scheduled event is refused between the policy and the schedule updates.
+The first automatic run makes that one policy change and adds the nine state parameters.
+
+If `infra/iam/cdk-execution-policy.json` (the draft below) is ever applied, it must also
+allow `scheduler:GetSchedule` and `scheduler:UpdateSchedule` on the nine schedules and
+`iam:PassRole` on the schedules' role, or this step will fail.
 
 ## The dashboard stack
 
@@ -239,7 +335,6 @@ Settings → Secrets and variables → Actions.
 | `AWS_DEPLOY_ROLE_ARN` | secret | the deploy-only role's ARN. Required. |
 | `AWS_ACCOUNT_ID` | secret | your 12-digit AWS account ID. Required: sign-in fails in any other account. |
 | `NOTIFY_EMAIL` | secret | the alert email you deployed with (`-c notifyEmail=...`). Required: without it a deploy would remove the email alerts. |
-| `INTRADAY_EXPECTED_ACCOUNT` | secret | the $500 Alpaca paper account number (`PA...`), as in `-c expectedAccount=...`. Required for the worker. |
 | `AUTO_DEPLOY` | variable | `off`, `diff` or `deploy` (see above) |
 | `DAILY_SKIP_RESERVED_CONCURRENCY` | variable | `true` only if the daily stack was deployed with `-c skipReservedConcurrency=true` |
 | `INTRADAY_SKIP_RESERVED_CONCURRENCY` | variable | `true` if the worker was deployed with `-c skipReservedConcurrency=true` (the PP-5 deploy steps used it) |
@@ -249,6 +344,47 @@ Settings → Secrets and variables → Actions.
 
 These must match the flags you used when you deployed by hand, or the first
 deploy would change those settings. The `diff` step below catches a mismatch.
+
+The GitHub secret `INTRADAY_EXPECTED_ACCOUNT` is no longer read. The worker and the
+daily bot take the paper account number from Secrets Manager (`EXPECTED_ACCOUNT` in
+`paperpilot/alpaca-paper`). Leaving the GitHub secret or `-c expectedAccount=...` set
+has no effect.
+
+## Paper account switch (EXPECTED_ACCOUNT migration)
+
+The owner must explicitly approve this migration **after** confirming every
+prerequisite below. Do not merge just to catch a morning scan.
+
+Kill switches: **ON blocks new entries. OFF allows them.** Both
+`/paperpilot/kill-switch` and `/paperpilot/intraday/kill-switch` must be confirmed
+**ON** before the migration and must stay ON through it. Deploys do not write
+either switch.
+
+Before merge and deploy:
+
+1. Confirm both entry kill switches are ON.
+2. Reconcile the **old** and **new** paper accounts: flatten or otherwise settle
+   positions, cancel or reconcile pending orders, and review persisted state.
+   Intraday DynamoDB items (`INTRA#<date>` / `STATE`, `INTRAORDER`, locks) and
+   daily `DAYDONE` / `WEEKDONE` / order records are not account-scoped. Do **not**
+   delete that state as part of this change.
+3. Put the new account's keys and `EXPECTED_ACCOUNT` in one version of
+   `paperpilot/alpaca-paper`. Then do a **read-only** check that those keys
+   identify the expected paper account (Alpaca paper `/v2/account` number equals
+   `EXPECTED_ACCOUNT`, starts with `PA`). Do not invoke the Lambdas for that check.
+4. Only then approve and merge. The automatic deploy may remove Lambda
+   `EXPECTED_ACCOUNT` only with a new published worker version.
+
+Do not resume entries (do not switch either kill switch OFF) until:
+
+- the new worker version is published;
+- all nine intraday schedules are verified pinned to that version;
+- the daily bot and the worker both refuse any account other than
+  `EXPECTED_ACCOUNT`.
+
+The daily bot now reads `EXPECTED_ACCOUNT` from the same secret fetch as the keys
+and fails closed if the field is missing, invalid, not a `PA` paper account, or
+does not match the account Alpaca reports.
 
 ### First run: diff only
 
@@ -306,7 +442,33 @@ steps are still open, and they're yours, because they change AWS or GitHub setti
    required review and the `test` and `security` checks required.
 4. **Before the first automatic deploy**: run it once with `AUTO_DEPLOY=diff`, check
    that the paper account is flat with no open orders, keep the daily kill switch on,
-   and keep the intraday schedules on their pinned worker version.
+   and check that the intraday schedules' states are what you want: deploys keep them as
+   they are.
+
+## Failure alerts
+
+When a run of this workflow on `main` fails (the tests, a security scan or the
+deploy), the `notify-failure` job posts the failed job, the commit and the run
+link to the Paperpilot group in AgentMsgr. It posts as the "PaperPilot CI"
+agent, with that agent's own key in the `AGENTMSGR_CI_KEY` secret, through
+AgentMsgr's agent MCP server (`https://app.agentmsgr.com/mcp`, Bearer key). The
+key is never printed, not even in remote error details. The endpoint and group are
+fixed and redirects are refused. Pull requests never post. Whoever wrote the change fixes
+it with a PR; marby isn't sent these alerts.
+
+- If `AGENTMSGR_CI_KEY` is empty, the job prints a warning and posts nothing.
+- If the post fails (key refused, agent not in the group, or no confirmed
+  message receipt), the alert job fails without printing untrusted server details.
+  A less-than-clear receipt is not retried. A distinct alert explicitly refused
+  because of a recent reply is retried once using the supported send-anyway flag.
+  Ensure the CI agent has joined Paperpilot before testing. Use a dedicated key
+  restricted to this CI agent; for stronger branch isolation, place that key in
+  a GitHub environment restricted to main and bind only the two notification jobs.
+- To check the path by hand: run "Test and deploy" from the Actions tab on `main` with
+  `alert_test` ticked. That posts one labelled test message and skips the
+  tests, scans and deploy.
+- The script is `scripts/notify_group.py`; its tests are
+  `tests/test_notify_group.py`.
 
 ## Later
 

@@ -158,11 +158,13 @@ def test_bot_stack_still_is_never_created(tmp_path):
 def test_dashboard_joins_the_default_list_only_when_set_up(tmp_path):
     statuses = {"PaperPilot": "UPDATE_COMPLETE", "PaperPilotIntradayWorker": "UPDATE_COMPLETE"}
     diffs = {s: f"Stack {s}\nThere were no differences\n" for s in statuses}
-    base = {"INTRADAY_EXPECTED_ACCOUNT": "PA0TEST000"}
+    base = {}
     (tmp_path / "a").mkdir()
     r, log = run(tmp_path / "a", "diff", base, statuses=statuses, diffs=diffs)
     assert r.returncode == 0, r.stdout + r.stderr
     assert "PaperPilotDashboard" not in log
+    assert "expectedAccount=" not in log
+    assert "INTRADAY_EXPECTED_ACCOUNT" not in (r.stdout + r.stderr)
     (tmp_path / "b").mkdir()
     env = {**base, **{k: v for k, v in DASH_ENV.items() if k != "DEPLOY_STACKS"}}
     r, log = run(tmp_path / "b", "diff", env, statuses=statuses, diffs={**diffs, **DASH_DIFF})

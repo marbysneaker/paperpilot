@@ -29,6 +29,8 @@ export const INTRADAY_SCHEDULE_DEFS = SCHEDULES.map(([id, time, mode]) => ({
   name: scheduleName(id), expression: scheduleExpression(time), mode,
 }));
 export const INTRADAY_SCHEDULE_TZ = TZ;
+/** The parameter that holds each schedule's ENABLED/DISABLED state, e.g. ScanState. */
+export const INTRADAY_STATE_PARAMETERS = SCHEDULES.map(([id]) => ({ name: scheduleName(id), parameter: `${id}State` }));
 /** The fixed part of every intraday schedule's event; mode is added per schedule. */
 export const INTRADAY_EVENT_BASE = { workflow: "paperpilot-intraday-paper-v1", scheduled_at: "<aws.scheduler.scheduled-time>" };
 /** No retries: a late trading event must not be replayed. */
@@ -61,10 +63,35 @@ export class IntradaySchedulesStack extends cdk.Stack {
       allowedPattern: "[^@\\s]+@[^@\\s]+\\.[^@\\s]+",
       description: "Address to confirm for schedule delivery alerts.",
     });
+    // Each schedule's on/off state is a parameter, never a fixed value in the template.
+    // The merge pipeline (scripts/ci_deploy.sh) reads every schedule's live state and
+    // passes it back unchanged, so an update can move the worker version without
+    // switching a schedule on or off. A deploy that leaves them out gets DISABLED,
+    // as before. Turning a schedule on or off stays a person's step.
+    const states = new Map<string, cdk.CfnParameter>();
+    for (const [id] of SCHEDULES) {
+      states.set(id, new cdk.CfnParameter(this, `${id}State`, {
+        type: "String",
+        allowedValues: ["ENABLED", "DISABLED"],
+        default: "DISABLED",
+        description: `State of ${scheduleName(id)}. Automatic deploys pass its current state back unchanged.`,
+      }));
+    }
     const workerArn = this.formatArn({
       service: "lambda",
       resource: "function",
       resourceName: `${worker.valueAsString}:${version.valueAsString}`,
+      arnFormat: cdk.ArnFormat.COLON_RESOURCE_NAME,
+    });
+    // The role may invoke qualified ARNs of this one worker function. In IAM that also
+    // matches aliases and $LATEST (the worker has no aliases); the schedules themselves
+    // pin one numeric version (workerArn), and the pipeline checks every target is one.
+    // Allowing the worker's versions here means the policy doesn't change when the pin
+    // moves, so no run is refused between the policy update and the schedule update.
+    const workerVersionsArn = this.formatArn({
+      service: "lambda",
+      resource: "function",
+      resourceName: `${worker.valueAsString}:*`,
       arnFormat: cdk.ArnFormat.COLON_RESOURCE_NAME,
     });
 
@@ -86,7 +113,7 @@ export class IntradaySchedulesStack extends cdk.Stack {
     const delivery = new iam.Policy(this, "ScheduleDelivery", {
       roles: [role],
       statements: [
-        new iam.PolicyStatement({ actions: ["lambda:InvokeFunction"], resources: [workerArn] }),
+        new iam.PolicyStatement({ actions: ["lambda:InvokeFunction"], resources: [workerVersionsArn] }),
         new iam.PolicyStatement({ actions: ["sqs:SendMessage"], resources: [failures.queueArn] }),
       ],
     });
@@ -99,7 +126,7 @@ export class IntradaySchedulesStack extends cdk.Stack {
         scheduleExpression: scheduleExpression(time),
         scheduleExpressionTimezone: TZ,
         flexibleTimeWindow: { mode: "OFF" },
-        state: "DISABLED",
+        state: states.get(id)!.valueAsString,
         target: {
           arn: workerArn,
           roleArn: role.roleArn,

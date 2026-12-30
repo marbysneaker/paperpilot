@@ -6,6 +6,9 @@
   (``AUDIT#<UTC date>``): signal, plan, and how each run ended.
 - ``intraday``: each recent session's ``INTRA#<date>`` / ``STATE`` item (scan result,
   pick, opening range, fills, exit, outcome) and the P&L before fees it implies.
+  ``pick_type`` says whether the pick met the strict rules (``"strict"``) or was the
+  looser ``"fallback"`` pick; it is null when the item doesn't record one (no pick, or a
+  session saved before the worker recorded it), never guessed.
 - ``kill_switches``: both SSM switches, read live.
 - ``alarms``: every CloudWatch alarm whose name starts with ``PaperPilot``.
 
@@ -38,6 +41,7 @@ from paperpilot.exchange_calendar import is_session
 NEW_YORK = ZoneInfo("America/New_York")
 ROUTE = "/api/dashboard"
 DEFAULT_SESSIONS = 10
+PICK_TYPES = ("strict", "fallback")  # paperpilot.intraday.strategy.PICK_STRICT / PICK_FALLBACK
 MAX_SESSIONS = 30
 
 # How a daily run ended, strongest evidence first (event names from paperpilot.paper / aws_lambda).
@@ -180,6 +184,7 @@ def intraday_sessions(deps: Deps, sessions: list[date]) -> dict:
             "phase": state.get("phase"),
             "outcome": state.get("outcome"),
             "symbol": state.get("symbol"),
+            "pick_type": state.get("pick_type") if state.get("pick_type") in PICK_TYPES else None,
             "or_high": state.get("or_high"),
             "or_low": state.get("or_low"),
             "rel_volume": state.get("rel_volume"),
