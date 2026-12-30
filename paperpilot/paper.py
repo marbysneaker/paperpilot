@@ -181,18 +181,20 @@ class OrderPlan:
     order: dict | None = None
 
 
-def check_paper_account(account: dict) -> None:
+def check_paper_account(account: dict, expected_account: str | None = None) -> None:
     number = str(account.get("account_number", ""))
     if not number.startswith("PA"):
         raise PaperOnlyError("refusing: account is not an Alpaca paper account (number must start with 'PA')")
+    if expected_account is not None and number != expected_account:
+        raise PaperOnlyError("refusing: this is not the configured PaperPilot paper account")
     if account.get("trading_blocked") or account.get("account_blocked"):
         raise RefusedError("account is blocked from trading")
 
 
 def plan_order(signal: Signal, account: dict, positions: list[dict],
                open_orders: list[dict], existing: dict | None,
-               budget: float = DEFAULT_BUDGET) -> OrderPlan:
-    check_paper_account(account)
+               budget: float = DEFAULT_BUDGET, expected_account: str | None = None) -> OrderPlan:
+    check_paper_account(account, expected_account)
     cid = client_order_id(signal)
     if existing is not None:
         status = str(existing.get("status", "")).lower()
@@ -292,6 +294,7 @@ def execute(
     dry_run: bool = False,
     approval_mode: str = "human",
     cadence: str = DEFAULT_CADENCE,
+    expected_account: str | None = None,
 ) -> Outcome:
     """Signal -> plan -> approval -> revalidation -> at most one PAPER order.
 
@@ -322,7 +325,8 @@ def execute(
         client = client_factory(creds)
         cid = client_order_id(signal)
         plan = plan_order(signal, client.get_account(), client.get_positions(), client.list_open_orders(),
-                          client.get_order_by_client_id(cid), budget=budget)
+                          client.get_order_by_client_id(cid), budget=budget,
+                          expected_account=expected_account)
     except PaperOnlyError as exc:
         log.write("refused_config", reason=str(exc))
         return done(EXIT_CONFIG, "config", f"error: {exc}", signal=signal)
@@ -376,7 +380,8 @@ def execute(
             return stop
         try:
             fresh = plan_order(signal, client.get_account(), client.get_positions(), client.list_open_orders(),
-                               client.get_order_by_client_id(cid), budget=budget)
+                               client.get_order_by_client_id(cid), budget=budget,
+                               expected_account=expected_account)
         except PaperOnlyError as exc:
             log.write("refused_config", reason=str(exc))
             return done(EXIT_CONFIG, "config", f"error: {exc}", signal=signal, order=plan.order)

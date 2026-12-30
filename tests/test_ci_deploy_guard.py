@@ -1547,3 +1547,64 @@ def test_template_still_setting_expected_account_is_blocked():
     new = worker_env_template("PA000000000", version_id=NEW)
     found = check(W, worker_release(), new)
     assert found and any("EXPECTED_ACCOUNT" in f for f in found)
+
+
+def _removal_only_diff() -> str:
+    return (
+        "Stack PaperPilotIntradayWorker\nResources\n"
+        "[~] AWS::Lambda::Function PaperPilotIntradayWorker/Worker Worker11F36D0F\n"
+        " └─ [~] Environment\n"
+        "     └─ [~] .Variables:\n"
+        "         └─ [-] Removed: .EXPECTED_ACCOUNT\n\n"
+        "✨  Number of stacks with differences: 1\n"
+    )
+
+
+def test_diff_expected_account_removal_without_new_version_is_blocked():
+    found = guard.problems("PaperPilotIntradayWorker", _removal_only_diff())
+    assert found and any("new published worker version" in f or "retry qualifier" in f
+                         or "version output" in f for f in found)
+
+
+def test_diff_expected_account_removal_without_qualifier_or_output_is_blocked():
+    lines = []
+    skip_cfg = False
+    in_outputs = False
+    for line in fixture("worker_expected_account_removal.txt").splitlines():
+        if line.startswith("[~] AWS::Lambda::EventInvokeConfig"):
+            skip_cfg = True
+            continue
+        if skip_cfg:
+            if line.startswith("[") or line == "Outputs" or line.startswith("✨"):
+                skip_cfg = False
+            else:
+                continue
+        if line == "Outputs":
+            in_outputs = True
+            continue
+        if in_outputs:
+            if not line.strip() or line.startswith("✨"):
+                in_outputs = False
+                lines.append(line)
+            continue
+        lines.append(line)
+    found = guard.problems("PaperPilotIntradayWorker", "\n".join(lines) + "\n")
+    assert found and any("retry qualifier" in f or "version output" in f for f in found)
+
+
+def test_change_set_expected_account_removal_without_new_version_is_blocked():
+    old = worker_env_template("PA000000000", version_id=OLD)
+    new = worker_env_template(None, version_id=OLD)
+    cs = change_set(W, [env_code_change()])
+    found = guard.change_set_problems(W, cs, new, ACCT, old, _previous_stack(cs))
+    assert found and any("new published worker version" in f or "retry qualifier" in f for f in found)
+
+
+def test_change_set_environment_compared_completely_after_removing_expected_account():
+    old = worker_env_template("PA000000000", version_id=OLD)
+    new = worker_env_template(None, version_id=NEW)
+    old["Resources"]["Worker11F36D0F"]["Properties"]["Environment"]["KmsKeyArn"] = "arn:old"
+    new["Resources"]["Worker11F36D0F"]["Properties"]["Environment"]["KmsKeyArn"] = "arn:new"
+    cs = change_set(W, worker_env_release())
+    found = guard.change_set_problems(W, cs, new, ACCT, old, _previous_stack(cs))
+    assert found and any("Environment" in f or "EXPECTED_ACCOUNT" in f for f in found)

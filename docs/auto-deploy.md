@@ -48,8 +48,14 @@ Nothing touches AWS until you set the repository variable `AUTO_DEPLOY`:
     and template checks allow it only while the **deployed** template still has
     `EXPECTED_ACCOUNT`, and only when every other worker environment key is unchanged.
     After that removal the deployed template no longer has the key, so the exception
-    cannot fire again. A value change, any other environment key, any other stack, or
-    any other resource change riding along still stops the deploy.
+    cannot fire again. The removal is allowed only together with the matched
+    retained-old/new worker version pair, the retry qualifier moving to that new
+    version, and the `PaperWorkerVersion` output pointing at the new version.
+    A removal without that pair fails. The change-set check compares the complete
+    old and new `Environment` after removing exactly `Variables.EXPECTED_ACCOUNT`
+    (CloudFormation `Environment` may contain only `Variables`; the comparison is
+    still of the whole object). A value change, any other environment key, any
+    other stack, or any other resource change riding along still stops the deploy.
   Any other change stops the deploy and fails the run, and needs a reviewed deploy by
   hand. That includes any other Lambda setting, such as an environment variable (kill
   switch parameter, secret name, broker address, budget, loss limit) or
@@ -332,9 +338,46 @@ Settings → Secrets and variables → Actions.
 These must match the flags you used when you deployed by hand, or the first
 deploy would change those settings. The `diff` step below catches a mismatch.
 
-The GitHub secret `INTRADAY_EXPECTED_ACCOUNT` is no longer read. The worker takes the
-paper account number from Secrets Manager (`EXPECTED_ACCOUNT` in `paperpilot/alpaca-paper`).
-Leaving the GitHub secret or `-c expectedAccount=...` set has no effect.
+The GitHub secret `INTRADAY_EXPECTED_ACCOUNT` is no longer read. The worker and the
+daily bot take the paper account number from Secrets Manager (`EXPECTED_ACCOUNT` in
+`paperpilot/alpaca-paper`). Leaving the GitHub secret or `-c expectedAccount=...` set
+has no effect.
+
+## Paper account switch (EXPECTED_ACCOUNT migration)
+
+The owner must explicitly approve this migration **after** confirming every
+prerequisite below. Do not merge just to catch a morning scan.
+
+Kill switches: **ON blocks new entries. OFF allows them.** Both
+`/paperpilot/kill-switch` and `/paperpilot/intraday/kill-switch` must be confirmed
+**ON** before the migration and must stay ON through it. Deploys do not write
+either switch.
+
+Before merge and deploy:
+
+1. Confirm both entry kill switches are ON.
+2. Reconcile the **old** and **new** paper accounts: flatten or otherwise settle
+   positions, cancel or reconcile pending orders, and review persisted state.
+   Intraday DynamoDB items (`INTRA#<date>` / `STATE`, `INTRAORDER`, locks) and
+   daily `DAYDONE` / `WEEKDONE` / order records are not account-scoped. Do **not**
+   delete that state as part of this change.
+3. Put the new account's keys and `EXPECTED_ACCOUNT` in one version of
+   `paperpilot/alpaca-paper`. Then do a **read-only** check that those keys
+   identify the expected paper account (Alpaca paper `/v2/account` number equals
+   `EXPECTED_ACCOUNT`, starts with `PA`). Do not invoke the Lambdas for that check.
+4. Only then approve and merge. The automatic deploy may remove Lambda
+   `EXPECTED_ACCOUNT` only with a new published worker version.
+
+Do not resume entries (do not switch either kill switch OFF) until:
+
+- the new worker version is published;
+- all nine intraday schedules are verified pinned to that version;
+- the daily bot and the worker both refuse any account other than
+  `EXPECTED_ACCOUNT`.
+
+The daily bot now reads `EXPECTED_ACCOUNT` from the same secret fetch as the keys
+and fails closed if the field is missing, invalid, not a `PA` paper account, or
+does not match the account Alpaca reports.
 
 ### First run: diff only
 

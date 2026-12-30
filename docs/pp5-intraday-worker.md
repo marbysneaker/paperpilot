@@ -152,9 +152,11 @@ duplicate or overlapping runs can't double an order.
   secret as the Alpaca keys (`paperpilot/alpaca-paper`). The worker reads the keys and that
   account number from one fetch of one secret version. Every run, in any mode, checks it before
   reading or changing orders. A missing, empty, invalid, wrong, non-`PA` or blocked account makes
-  the run refuse and alert.
+  the run refuse and alert. The daily bot uses the same secret field and the same match check.
 - Kill switch: the SSM parameter `/paperpilot/intraday/kill-switch` deploys as `on`. Only `off` allows **new entries**,
-  and an unreadable switch blocks them. Stops, exits and flat checks always run.
+  and an unreadable switch blocks them. Stops, exits and flat checks always run. During an
+  account switch both entry kill switches stay **ON** (ON blocks new entries; OFF allows them)
+  until the new worker version is published and all nine schedule pins are verified.
 - Lock: a DynamoDB session lock (`INTRA#<date>`/`LOCK`, 55 s TTL) serialises overlapping minutes. A busy monitor
   minute is skipped quietly, because the next minute retries; a busy exit, flat check or missed-scan alerts. State is written with an
   optimistic version check.

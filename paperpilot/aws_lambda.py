@@ -218,22 +218,26 @@ def expected_account_from_secret_values(values: dict, secret_id: str) -> str:
     return account
 
 
-def read_credentials(secrets, secret_id: str, base_url: str | None):
-    """Alpaca paper keys from Secrets Manager; the base URL must be the paper one.
-
-    Extra JSON keys (including EXPECTED_ACCOUNT) are ignored so the daily bot
-    keeps working after the intraday worker starts reading that field.
-    """
-    values = load_secret_values(secrets, secret_id)
-    return credentials_from_secret_values(values, secret_id, base_url)
-
-
-def read_worker_paper_secret(secrets, secret_id: str, base_url: str | None):
+def read_paper_secret(secrets, secret_id: str, base_url: str | None):
     """Keys and expected paper account from one secret version / one fetch."""
     values = load_secret_values(secrets, secret_id)
     creds = credentials_from_secret_values(values, secret_id, base_url)
     account = expected_account_from_secret_values(values, secret_id)
     return creds, account
+
+
+def read_credentials(secrets, secret_id: str, base_url: str | None):
+    """Alpaca paper keys from Secrets Manager; the base URL must be the paper one.
+
+    Also requires EXPECTED_ACCOUNT in the same secret object. Callers that trade
+    must still check that Alpaca reports that account number.
+    """
+    creds, _account = read_paper_secret(secrets, secret_id, base_url)
+    return creds
+
+
+# Worker and daily bot share this one-fetch reader.
+read_worker_paper_secret = read_paper_secret
 
 
 # --------------------------------------------------------------------------- window
@@ -316,9 +320,10 @@ def run_signal(deps: Deps) -> dict:
         return {"status": "already_done", "signal_date": str(last), "previous": done.get("status")}
 
     log.write("start", mode="scheduled", cadence=cadence, base_url=env.get(BASE_URL_VAR))
+    expected_account = None
     try:
         budget = paper.positive_budget(env.get("BUDGET", str(paper.DEFAULT_BUDGET)))
-        creds = read_credentials(deps.secrets, env["SECRET_ID"], env.get(BASE_URL_VAR))
+        creds, expected_account = read_paper_secret(deps.secrets, env["SECRET_ID"], env.get(BASE_URL_VAR))
     except (ConfigError, PaperOnlyError, AlpacaError, argparse.ArgumentTypeError) as exc:
         log.write("refused_config", reason=str(exc))
         say(f"error: {exc}")
@@ -346,7 +351,7 @@ def run_signal(deps: Deps) -> dict:
             outcome = paper.execute(
                 data, creds=creds, client_factory=deps.client_factory, clock=deps.clock, log=log,
                 kill_switch=kill, approve=lambda order, round_no: True, say=say, budget=budget,
-                approval_mode="auto", cadence=cadence,
+                approval_mode="auto", cadence=cadence, expected_account=expected_account,
             )
 
     if outcome.status == "blocked" and kill is not None and kill.last_read_failed:

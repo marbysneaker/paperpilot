@@ -27,8 +27,11 @@ Allowed automatically, and nothing else:
   one environment removal must be allowed for the automatic deploy that
   migrates it. The change-set check allows it only while the deployed template
   still has `EXPECTED_ACCOUNT`; after that removal the exception cannot fire
-  again. A value change, any other environment key, any other stack, or any
-  other resource change riding along is still blocked.
+  again. That removal is allowed only with the matched retained-old/new worker
+  version pair, the retry qualifier moving to the new version, and the version
+  output pointing at the new version. A value change, any other environment
+  key, any other stack, a removal without that version pair, or any other
+  resource change riding along is still blocked.
 - On `PaperPilotIntradayWorker` only, the worker's new published version as one
   matched pair: exactly one new `Worker/CurrentVersion` added and exactly one old
   one removed and retained (`orphan`, or `PolicyAction: Retain` in a change set,
@@ -276,11 +279,23 @@ def _one_time_expected_account_removal(previous_template: object, template: obje
         return False
     old_env = ((old_fn or {}).get("Properties") or {}).get("Environment")
     new_env = ((new_fn or {}).get("Properties") or {}).get("Environment")
-    if not isinstance(old_env, dict) or not isinstance(new_env, dict):
-        return False
-    if set(old_env) != set(new_env):
-        return False
-    return True
+    stripped = _environment_without_expected_account(old_env)
+    # CloudFormation Lambda Environment may only contain Variables; compare the
+    # complete object anyway, after removing exactly Variables.EXPECTED_ACCOUNT.
+    return stripped is not None and stripped == new_env
+
+
+def _environment_without_expected_account(env: object) -> dict | None:
+    if not isinstance(env, dict):
+        return None
+    copied = json.loads(json.dumps(env))
+    variables = copied.get("Variables")
+    if not isinstance(variables, dict) or EXPECTED_ACCOUNT_ENV not in variables:
+        return None
+    variables = dict(variables)
+    variables.pop(EXPECTED_ACCOUNT_ENV)
+    copied["Variables"] = variables
+    return copied
 
 
 # ---------------------------------------------------------------- cdk diff text
@@ -317,6 +332,8 @@ def _diff_problems(stack: str, rules: dict, sections: dict[str, list[str]]) -> l
     versions_added: list[dict] = []
     versions_removed: list[dict] = []
     configs: list[dict] = []
+    env_migration = False
+    version_output_moved = False
     for r in _resources(sections.get("Resources", [])):
         if r["type"] is None:
             found.append(f"{stack}: unrecognised line in Resources: {r['line']}")
@@ -346,7 +363,7 @@ def _diff_problems(stack: str, rules: dict, sections: dict[str, list[str]]) -> l
             elif names - CODE_PROPERTIES:
                 extra = names - CODE_PROPERTIES
                 if extra == {"Environment"} and _diff_expected_account_removal(stack, r):
-                    pass
+                    env_migration = True
                 else:
                     found.append(f"{stack}: changes Lambda settings {', '.join(sorted(extra))}, "
                                  f"not just its code: {line}")
@@ -383,6 +400,17 @@ def _diff_problems(stack: str, rules: dict, sections: dict[str, list[str]]) -> l
             found.append(f"{stack}: changes an output that isn't on the allowlist: {line}")
         elif pair[1] not in m["rest"].split(" to ", 1)[-1]:
             found.append(f"{stack}: the version output doesn't point to the new version: {line}")
+        else:
+            version_output_moved = True
+    if env_migration:
+        if pair is None:
+            found.append(f"{stack}: {EXPECTED_ACCOUNT_ENV} removal requires a new published worker version")
+        if not configs:
+            found.append(f"{stack}: {EXPECTED_ACCOUNT_ENV} removal requires the retry qualifier to move "
+                         "to the new worker version")
+        if not version_output_moved:
+            found.append(f"{stack}: {EXPECTED_ACCOUNT_ENV} removal requires the version output to follow "
+                         "the new worker version")
     return found
 
 
@@ -702,6 +730,7 @@ def change_set_problems(stack: str, change_set: object, template: object = None,
     added: list[dict] = []
     removed: list[dict] = []
     configs: list[tuple[dict, str]] = []
+    env_migration = False
     for item in changes:
         rc = item.get("ResourceChange") if isinstance(item, dict) else None
         if not isinstance(item, dict) or item.get("Type") != "Resource" or not isinstance(rc, dict):
@@ -748,8 +777,10 @@ def change_set_problems(stack: str, change_set: object, template: object = None,
                 found.append(f"{stack}: changes Lambda settings {sorted(n for n in names if n)}, "
                              f"not just its code: {label}")
             elif "Environment" in names:
-                if not (stack == WORKER_STACK and logical == WORKER_FN
+                if (stack == WORKER_STACK and logical == WORKER_FN
                         and _one_time_expected_account_removal(previous_template, template)):
+                    env_migration = True
+                else:
                     found.append(f"{stack}: changes Lambda settings ['Environment'], "
                                  f"not just its code: {label}")
         else:
@@ -768,8 +799,14 @@ def change_set_problems(stack: str, change_set: object, template: object = None,
             found.append(f"{stack}: moves the worker's retry settings without a new worker version: {label}")
         elif not any(c.split(".")[0] == pair[1] for c in causes):
             found.append(f"{stack}: the worker's retry settings don't move to the new version: {label}")
+    if env_migration:
+        if pair is None:
+            found.append(f"{stack}: {EXPECTED_ACCOUNT_ENV} removal requires a new published worker version")
+        if not configs:
+            found.append(f"{stack}: {EXPECTED_ACCOUNT_ENV} removal requires the retry qualifier to move "
+                         "to the new worker version")
     if template is not None:
-        found.extend(template_problems(stack, rules, template, pair, previous_template))
+        found.extend(template_problems(stack, rules, template, pair, previous_template, env_migration))
     return found
 
 
@@ -783,7 +820,7 @@ def _exact_alarm(resource: object, shape: dict) -> bool:
 
 
 def template_problems(stack: str, rules: dict, template: object, pair: tuple[str, str] | None,
-                      previous_template: object = None) -> list[str]:
+                      previous_template: object = None, env_migration: bool = False) -> list[str]:
     """Check the change set's template: the new version and its retry setting belong to the worker."""
     if not isinstance(template, dict) or not isinstance(template.get("Resources"), dict):
         return [f"{stack}: the change set's template can't be read"]
@@ -812,8 +849,13 @@ def template_problems(stack: str, rules: dict, template: object, pair: tuple[str
     if len(versions) != 1:
         return found + [f"{stack}: the template should hold exactly one worker version, not {len(versions)}"]
     current = versions[0]
+    if env_migration and pair is None:
+        found.append(f"{stack}: {EXPECTED_ACCOUNT_ENV} removal requires a new published worker version")
     if pair is not None and current != pair[1]:
         found.append(f"{stack}: the template's worker version isn't the one the change set adds")
+    if env_migration and pair is not None and current != pair[1]:
+        found.append(f"{stack}: {EXPECTED_ACCOUNT_ENV} removal requires the version output to follow "
+                     "the new worker version")
     if (resources[current].get("Properties") or {}).get("FunctionName") != {"Ref": worker}:
         found.append(f"{stack}: the new version isn't a version of the worker function")
     config = (resources.get(rules["config_id"]) or {}).get("Properties") or {}
