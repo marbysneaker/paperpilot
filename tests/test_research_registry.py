@@ -24,7 +24,8 @@ def make_spec(**over) -> dict:
         "family": "intraday-orb",
         "baseline": "BF-003",
         "issue": 27,
-        "data": {"feed": "iex", "adjustment": "split", "dir": "data/minute-test", "universe": "three-test-names"},
+        "data": {"feed": "iex", "adjustment": "split", "dir": "data/minute-test", "universe": "three-test-names",
+                 "manifest_sha256": None},
         "windows": {"development": {"start": "2026-10-01", "end": "2026-11-27"},
                     "last_look": {"start": "2026-11-30", "end": "2026-12-18"}},
         "config": {
@@ -122,6 +123,27 @@ def test_hash_ignores_wording_but_not_settings():
     d = copy.deepcopy(a)
     d["windows"]["development"]["end"] = "2026-11-20"
     assert reg.config_sha256(a) != reg.config_sha256(d)
+    # what it is compared with and the budget it claims are part of the declaration too
+    assert reg.config_sha256(a) != reg.config_sha256(make_spec(baseline="BF-007"))
+    assert reg.config_sha256(a) != reg.config_sha256(make_spec(variant_budget_used=3))
+    e = copy.deepcopy(a)
+    e["data"]["manifest_sha256"] = "0" * 64
+    assert reg.config_sha256(a) != reg.config_sha256(e)
+
+
+def test_only_supported_metric_and_rule():
+    with pytest.raises(reg.SpecError, match="primary_metric"):
+        reg.check_spec(make_spec(primary_metric="net_return"))
+    with pytest.raises(reg.SpecError, match="decision_rule"):
+        reg.check_spec(make_spec(decision_rule="looks-good"))
+
+
+def test_manifest_uses_the_measurement_encoding(bars_dir):
+    from research import measurement as ms
+    import hashlib
+    want = ms.canonical_hash({s: hashlib.sha256((bars_dir / f"{s}.csv").read_bytes()).hexdigest()
+                              for s in sorted(SYMBOLS)})
+    assert reg.data_manifest_sha256(bars_dir, list(SYMBOLS)) == want
 
 
 # --------------------------------------------------------------------------- declarations
@@ -186,9 +208,13 @@ def test_backfill_covers_every_variant_already_run():
 CLEAN = lambda commit: ("abc", [])  # noqa: E731  a clean checkout at the declared commit
 
 
-def declared(tmp_path, spec=None, name="EXP-001-test.json"):
+def declared(tmp_path, spec=None, name="EXP-001-test.json", bars=None):
+    """Declare a spec, with its data manifest frozen from ``bars`` when given."""
     registry = tmp_path / "registry.jsonl"
-    p = write_spec(tmp_path, spec or make_spec(), name)
+    spec = spec or make_spec()
+    if bars is not None:
+        spec["data"]["manifest_sha256"] = reg.data_manifest_sha256(bars, reg.spec_symbols(spec))
+    p = write_spec(tmp_path, spec, name)
     reg.declare(p, registry, commit="abc")
     return p, registry
 
@@ -212,7 +238,7 @@ def test_run_refuses_an_undeclared_or_changed_spec(tmp_path, bars_dir):
 
 
 def test_run_uses_the_window_dates_and_logs_a_line(tmp_path, bars_dir):
-    p, registry = declared(tmp_path)
+    p, registry = declared(tmp_path, bars=bars_dir)
     line = go(p, registry, data_dir=bars_dir)
     assert line["window_start"] == "2026-10-01" and line["window_end"] == "2026-11-27"
     assert line["sessions"] == len(sessions_between(date(2026, 10, 1), date(2026, 11, 27)))
@@ -228,14 +254,14 @@ def test_missing_bars_null_the_window_figures(tmp_path, bars_dir):
     qqq = bars_dir / "QQQ.csv"
     rows = qqq.read_text(encoding="utf-8").splitlines(keepends=True)
     qqq.write_text("".join(r for r in rows if not r.startswith("2026-10-15")), encoding="utf-8")
-    p, registry = declared(tmp_path)
+    p, registry = declared(tmp_path, bars=bars_dir)
     line = go(p, registry, data_dir=bars_dir)
     assert line["unknown_sessions"] >= 1
     assert line["r_per_session"] is None and line["return_stressed"] is None
 
 
 def test_freeze_problems_refuse_unless_logged_as_exploratory(tmp_path, bars_dir):
-    p, registry = declared(tmp_path)
+    p, registry = declared(tmp_path, bars=bars_dir)
     dirty = lambda commit: ("def", ["code changed since the declaration: paperpilot/intraday/strategy.py"])  # noqa: E731
     with pytest.raises(reg.SpecError, match="code changed"):
         go(p, registry, data_dir=bars_dir, code_check=dirty)
@@ -244,17 +270,25 @@ def test_freeze_problems_refuse_unless_logged_as_exploratory(tmp_path, bars_dir)
     assert "code changed" in line["exploratory_reason"] and line["commit"] == "def"
 
 
-def test_first_run_pins_the_data(tmp_path, bars_dir):
-    p, registry = declared(tmp_path)
+def test_data_must_match_the_declared_manifest(tmp_path, bars_dir):
+    p, registry = declared(tmp_path, bars=bars_dir)
     go(p, registry, data_dir=bars_dir)
     aapl = bars_dir / "AAPL.csv"
     aapl.write_text(aapl.read_text(encoding="utf-8") + "\n", encoding="utf-8")
-    with pytest.raises(reg.SpecError, match="data differs"):
+    with pytest.raises(reg.SpecError, match="declared manifest"):
         go(p, registry, data_dir=bars_dir)
 
 
-def test_second_last_look_needs_a_logged_override(tmp_path, bars_dir):
+def test_no_declared_manifest_means_exploratory_only(tmp_path, bars_dir):
     p, registry = declared(tmp_path)
+    with pytest.raises(reg.SpecError, match="no data manifest"):
+        go(p, registry, data_dir=bars_dir)
+    line = go(p, registry, data_dir=bars_dir, exploratory_reason="first look before freezing data")
+    assert line["exploratory"] is True and "no data manifest" in line["exploratory_reason"]
+
+
+def test_second_last_look_needs_a_logged_override(tmp_path, bars_dir):
+    p, registry = declared(tmp_path, bars=bars_dir)
     first = go(p, registry, "last_look", data_dir=bars_dir)
     assert first["last_look"] is True and first["last_look_prior_uses"] == 0 and not first["exploratory"]
     with pytest.raises(reg.SpecError, match="already had its last look"):
@@ -267,9 +301,11 @@ def test_second_last_look_needs_a_logged_override(tmp_path, bars_dir):
 
 
 def test_other_experiments_last_looks_are_counted(tmp_path, bars_dir):
-    p, registry = declared(tmp_path)
+    p, registry = declared(tmp_path, bars=bars_dir)
     go(p, registry, "last_look", data_dir=bars_dir)
-    p2 = write_spec(tmp_path, make_spec(id="EXP-002"), "EXP-002-test.json")
+    spec2 = make_spec(id="EXP-002")
+    spec2["data"]["manifest_sha256"] = reg.data_manifest_sha256(bars_dir, reg.spec_symbols(spec2))
+    p2 = write_spec(tmp_path, spec2, "EXP-002-test.json")
     reg.declare(p2, registry, commit="abc")
     assert go(p2, registry, "last_look", data_dir=bars_dir)["last_look_prior_uses"] == 1
 
@@ -277,7 +313,7 @@ def test_other_experiments_last_looks_are_counted(tmp_path, bars_dir):
 def test_early_exit_specs_are_refused_until_scored(tmp_path, bars_dir):
     spec = make_spec()
     spec["config"]["early_exit"] = True
-    p, registry = declared(tmp_path, spec)
+    p, registry = declared(tmp_path, spec, bars=bars_dir)
     with pytest.raises(reg.SpecError, match="early_exit"):
         go(p, registry, data_dir=bars_dir)
 
@@ -285,11 +321,12 @@ def test_early_exit_specs_are_refused_until_scored(tmp_path, bars_dir):
 def test_window_must_be_covered_by_the_data(tmp_path, bars_dir):
     spec = make_spec()
     spec["windows"] = {"development": {"start": "2026-08-10", "end": "2026-11-27"}}
-    p, registry = declared(tmp_path, spec)
+    p, registry = declared(tmp_path, spec, bars=bars_dir)
     with pytest.raises(reg.SpecError, match="scanner needs 20"):
         go(p, registry, data_dir=bars_dir)
     spec2 = make_spec(id="EXP-002")
     spec2["windows"] = {"development": {"start": "2026-10-01", "end": "2026-12-31"}}
+    spec2["data"]["manifest_sha256"] = reg.data_manifest_sha256(bars_dir, reg.spec_symbols(spec2))
     p2 = write_spec(tmp_path, spec2, "EXP-002-test.json")
     reg.declare(p2, registry, commit="abc")
     with pytest.raises(reg.SpecError, match="last session"):

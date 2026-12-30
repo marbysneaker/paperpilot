@@ -14,9 +14,10 @@ be declared (``python -m research.registry declare SPEC``) with the same config 
 cannot drift from what was declared. (``paperpilot.intraday``'s own CLI gives every flag a
 default, so it cannot tell a flag that was passed from one left alone; this runner has none.)
 
-Before scoring, the runner checks that the checkout is clean and that the code a result depends
-on is unchanged since the declaration, and it hashes the data. The first run of an experiment
-pins the data hash; a later run must match it. The data is hashed again after scoring. A run
+Before scoring, the runner checks that the checkout is clean, that the code a result depends
+on is unchanged since the declaration, and that the data's hash matches the spec's declared
+``data.manifest_sha256`` (``python -m research.registry manifest SPEC`` prints it). The data
+is hashed again after scoring. A run
 that can't meet these checks is refused, unless ``--exploratory REASON`` is given, which marks
 the line exploratory: it can inform, never decide.
 """
@@ -140,9 +141,7 @@ def run(spec_path: str | Path, window: str, *, data_dir: str | Path | None = Non
 
     commit, reasons = code_check(decl["commit"])
     built = build(spec)
-    watch = [x.strip().upper() for x in cfg["watchlist"]]
-    if BENCHMARK not in watch:
-        watch.insert(0, BENCHMARK)
+    watch = reg.spec_symbols(spec)
     directory = Path(data_dir) if data_dir else ROOT / spec["data"]["dir"]
     try:
         manifest = reg.data_manifest_sha256(directory, watch)
@@ -151,9 +150,11 @@ def run(spec_path: str | Path, window: str, *, data_dir: str | Path | None = Non
         raise reg.SpecError(f"cannot load the spec's data: {exc}") from None
     if any(v.synthetic for v in universe.values()):
         raise reg.SpecError("synthetic bars cannot be registered as an experiment result")
-    pinned = next((ln["data_manifest_sha256"] for ln in previous), None)
-    if pinned is not None and pinned != manifest:
-        reasons.append("data differs from this experiment's first run")
+    declared_manifest = spec["data"]["manifest_sha256"]
+    if declared_manifest is None:
+        reasons.append("the spec declares no data manifest")
+    elif declared_manifest != manifest:
+        reasons.append("data differs from the spec's declared manifest")
     if reasons and not exploratory_reason:
         raise reg.SpecError("refused, because " + "; ".join(reasons) +
                             ". Fix it, or rerun with --exploratory REASON to log an exploratory line")

@@ -26,16 +26,20 @@ Standard library only, Python 3.10 or later, which is why specs are JSON.
 
 1. **Declare before you look.** Write the spec (hypothesis, frozen config,
    feed, windows with start and end dates, baseline, costs, primary metric,
-   decision rule) and run `python -m research.registry declare SPEC` before the
-   first run. The declaration stores the spec's hash.
+   decision rule, variant budget) and freeze its data: run
+   `python -m research.registry manifest SPEC` where the data lives and put the
+   printed hash in `data.manifest_sha256`. Then run
+   `python -m research.registry declare SPEC` before the first run. The
+   declaration stores the hash of every frozen field, the baseline and the
+   variant budget included.
 2. **No drift.** `run_experiment` takes no strategy flags. Every setting comes
    from the spec, and a spec whose hash differs from its declaration is
    refused. A changed idea is a new experiment with a new id.
 3. **Frozen code and data.** Before scoring, the runner checks that the
    checkout is clean and that `paperpilot/` and the research scoring code are
-   unchanged since the declaration's commit. The first run of an experiment
-   pins the data's hash, later runs must match it, and the data is hashed again
-   after scoring. A run that fails a check is refused, unless it is given
+   unchanged since the declaration's commit, and that the data's hash matches
+   the declared `data.manifest_sha256`. A spec without a declared manifest can
+   only be run as exploratory. The data is hashed again after scoring. A run that fails a check is refused, unless it is given
    `--exploratory REASON`, which logs it as exploratory: it can inform, never
    decide.
 4. **Every trial counts.** Failed, abandoned and back-filled variants all stay
@@ -102,8 +106,8 @@ judges doubled costs; `metrics` holds #44's full summary at base and 2x.
 | `unknown_sessions` | Sessions without full coverage. |
 | `sharpe` | Annualised Sharpe of session returns, null if any session is unknown. |
 | `return_base`, `return_stressed`, `max_drawdown_stressed` | Whole-window figures, null if any session is unknown. |
-| `config_sha256` | Hash of the spec's frozen fields (family, data, windows, config, primary metric, decision rule). |
-| `data_manifest_sha256` | Hash of each minute file's name and content. Only computable where the data lives (marby's desktop): the data is never committed, so CI cannot check it. |
+| `config_sha256` | Hash of the spec's frozen fields (family, baseline, data with its manifest, windows, config, primary metric, decision rule, variant budget). |
+| `data_manifest_sha256` | The files' hash in #44's encoding: canonical JSON of `{SYMBOL: sha256 of SYMBOL.csv}` over the watchlist and SPY. Only computable where the data lives (marby's desktop): the data is never committed, so CI cannot check it. |
 | `exploratory`, `exploratory_reason` | Set when a freeze check failed or a second last look was allowed. |
 
 Baselines and paired differences (random pick, fixed symbol, same-minute SPY)
@@ -126,7 +130,8 @@ marby's decision.
 
 A run line is written with `"decision": "pending"`. The decision is recorded by
 appending a `decision` line (`id`, `decided_at`, `decision`, `by`, `evidence`,
-`notes`), never by editing one. protocol-v1 requires `stress_factor` 2.
+`notes`), never by editing one. protocol-v1 requires `stress_factor` 2, and
+`r_per_session` is the only primary metric it supports.
 
 ## Registry and GitHub issues
 
@@ -158,7 +163,8 @@ nobody has a verified v1 result.
   "family": "intraday-orb",
   "baseline": "BF-003",
   "issue": 14,
-  "data": {"feed": "iex", "adjustment": "split", "dir": "data/minute-iex", "universe": "top50-dv20-v1"},
+  "data": {"feed": "iex", "adjustment": "split", "dir": "data/minute-iex", "universe": "top50-dv20-v1",
+           "manifest_sha256": "<printed by python -m research.registry manifest SPEC>"},
   "windows": {
     "development": {"start": "2020-08-03", "end": "2025-12-31"},
     "last_look": {"start": "2026-01-02", "end": "2026-12-24"}
@@ -186,6 +192,7 @@ back to a default. The dates above are an example, not the fixed windows.
 
 ```sh
 python -m research.registry check                       # CI runs this through the tests
+python -m research.registry manifest research/experiments/EXP-001-wide-baseline.json   # where the data lives
 python -m research.registry declare research/experiments/EXP-001-wide-baseline.json
 python -m research.run_experiment research/experiments/EXP-001-wide-baseline.json --window development
 python -m research.run_experiment research/experiments/EXP-001-wide-baseline.json --window last_look

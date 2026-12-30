@@ -116,16 +116,20 @@ def check_windows(ws: Any, where: str = "windows") -> dict[str, tuple[date, date
 
 SPEC_FIELDS = {"id", "title", "hypothesis", "declared", "family", "baseline", "issue", "data",
                "windows", "config", "primary_metric", "decision_rule", "variant_budget_used"}
-DATA_FIELDS = {"feed", "adjustment", "dir", "universe"}
+DATA_FIELDS = {"feed", "adjustment", "dir", "universe", "manifest_sha256"}
 CONFIG_FIELDS = {"watchlist", "rule", "scan", "capital", "loss_limit", "costs", "stress_factor",
                  "fallback", "early_exit", "whole_shares", "extra_closures"}
 RULE_FIELDS = {"range_minutes", "last_entry", "exit_buffer_minutes", "target_r"}
 SCAN_FIELDS = {"lookback", "min_history", "min_price", "min_dollar_volume", "min_rel_volume", "min_gap"}
 COST_FIELDS = {"bps", "slippage", "commission"}
-# Hashed together: everything that decides a result. Title, hypothesis and the data folder's
-# location are not; moving the files does not change the experiment, their content does
-# (that is data_manifest_sha256, computed where the data lives).
-FROZEN_FIELDS = ("family", "data", "windows", "config", "primary_metric", "decision_rule")
+# Hashed together: everything that decides a result or how it is judged, including the
+# baseline it is compared with and the trial budget it claims. Title and hypothesis are not.
+# The data folder's location is hashed with the rest, but the runner checks the files' content
+# against data.manifest_sha256, which is what actually freezes the data.
+FROZEN_FIELDS = ("family", "baseline", "data", "windows", "config", "primary_metric", "decision_rule",
+                 "variant_budget_used")
+PRIMARY_METRICS = {"r_per_session"}
+DECISION_RULES = {"protocol-v1"}
 
 
 def check_config(cfg: Any, where: str = "config") -> None:
@@ -182,6 +186,13 @@ def check_spec(spec: Any) -> dict:
     for k in ("adjustment", "dir", "universe"):
         if not isinstance(spec["data"][k], str) or not spec["data"][k]:
             raise SpecError(f"spec.data.{k}: expected text")
+    m = spec["data"]["manifest_sha256"]
+    if m is not None and not (isinstance(m, str) and re.fullmatch(r"[0-9a-f]{64}", m)):
+        raise SpecError("spec.data.manifest_sha256: expected null or a sha256 hex digest")
+    if spec["primary_metric"] not in PRIMARY_METRICS:
+        raise SpecError(f"spec.primary_metric: expected one of {sorted(PRIMARY_METRICS)}")
+    if spec["decision_rule"] not in DECISION_RULES:
+        raise SpecError(f"spec.decision_rule: expected one of {sorted(DECISION_RULES)}")
     check_windows(spec["windows"], "spec.windows")
     check_config(spec["config"], "spec.config")
     if spec["config"]["scan"]["min_history"] > spec["config"]["scan"]["lookback"]:
@@ -210,16 +221,26 @@ def config_sha256(spec: dict) -> str:
 
 
 def data_manifest_sha256(directory: str | Path, symbols: list[str]) -> str:
-    """Hash of the minute files a run reads: each file's name and content hash, sorted.
+    """Hash of the minute files a run reads, in #44's encoding (``research/measurement.py``):
+    canonical JSON of ``{SYMBOL: sha256 of SYMBOL.csv}``, so the two hashes compare.
 
     Only computable where the data lives (marby's desktop): the data is never committed,
     so CI cannot see it.
     """
-    entries = []
+    digests = {}
     for sym in sorted(set(symbols)):
-        p = Path(directory) / f"{sym}.csv"
-        entries.append([p.name, hashlib.sha256(p.read_bytes()).hexdigest()])
-    return hashlib.sha256(canonical(entries)).hexdigest()
+        h = hashlib.sha256()
+        with (Path(directory) / f"{sym}.csv").open("rb") as fh:
+            for chunk in iter(lambda: fh.read(1 << 20), b""):
+                h.update(chunk)
+        digests[sym] = h.hexdigest()
+    return hashlib.sha256(canonical(digests)).hexdigest()
+
+
+def spec_symbols(spec: dict) -> list[str]:
+    """The files a spec reads: its watchlist plus SPY, the benchmark and clock."""
+    watch = {s.strip().upper() for s in spec["config"]["watchlist"]}
+    return sorted(watch | {"SPY"})
 
 
 # --------------------------------------------------------------------------- registry lines
@@ -412,7 +433,10 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("check", help="validate the registry and every spec")
     d = sub.add_parser("declare", help="freeze a spec by appending its declaration")
     d.add_argument("spec")
-    sub.add_parser("list", help="one line per experiment, with the trial count")
+    sub.add_parser("list", help="one line per experiment, with the trial counts")
+    m = sub.add_parser("manifest", help="print the data hash to put in a spec's data.manifest_sha256")
+    m.add_argument("spec")
+    m.add_argument("--data-dir", help="where the files are, if not at the spec's data.dir")
     args = p.parse_args(argv)
     try:
         if args.cmd == "check":
@@ -422,6 +446,14 @@ def main(argv: list[str] | None = None) -> int:
             if not problems:
                 print("registry and specs OK")
             return 1 if problems else 0
+        if args.cmd == "manifest":
+            spec = load_spec(args.spec)
+            directory = Path(args.data_dir) if args.data_dir else RESEARCH_DIR.parent / spec["data"]["dir"]
+            try:
+                print(data_manifest_sha256(directory, spec_symbols(spec)))
+            except OSError as exc:
+                raise SpecError(f"cannot read the data: {exc}") from None
+            return 0
         if args.cmd == "declare":
             line = declare(args.spec)
             print(f"{line['id']} declared, config {line['config_sha256'][:12]}")
