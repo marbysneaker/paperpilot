@@ -408,7 +408,11 @@ def main(argv=None) -> int:
     p.add_argument("--data", type=Path, help="private minute data directory, never committed")
     p.add_argument("--synthetic", action="store_true")
     p.add_argument("--spy-total-returns", type=Path, help="optional JSON date -> dividend-inclusive close-to-close return")
+    p.add_argument("--sizing-audit", action="store_true", help="run the frozen #30 risk/cash grid")
+    p.add_argument("--gap-shock-per-share", type=float, default=None, help="explicit additional adverse dollars/share on stop exits; required for sizing audit")
     args = p.parse_args(argv)
+    if args.sizing_audit != (args.gap_shock_per_share is not None):
+        p.error("sizing-audit requires explicit gap-shock-per-share; do not pass it in measurement mode")
     spec = json.loads(args.spec.read_text(encoding="utf-8"))
     required = {"commit","feed","window_start","window_end","watchlist","rule","scan","costs",
                 "capital","loss_limit","seeds","bootstrap_seed","draws","duration_tolerance",
@@ -461,14 +465,23 @@ def main(argv=None) -> int:
              {date.fromisoformat(k):float(v) for k,v in json.loads(
                  args.spy_total_returns.read_text(encoding="utf-8")).items()})
     plans = build_plans(universe,start,end,rule,scan)
-    result = report(universe,plans,rule=rule,costs=costs,capital=spec["capital"],
+    if args.sizing_audit:
+        from research.sizing_audit import audit
+        result = audit(universe,plans,rule,costs,seed=spec["bootstrap_seed"],draws=spec["draws"],
+                       gap_shock_per_share=args.gap_shock_per_share,whole_shares=spec["whole_shares"])
+    else:
+        result = report(universe,plans,rule=rule,costs=costs,capital=spec["capital"],
                     loss_limit=spec["loss_limit"],seeds=tuple(spec["seeds"]),
                     bootstrap_seed=spec["bootstrap_seed"],draws=spec["draws"],
                     duration_tolerance=spec["duration_tolerance"],fixed=spec["fixed_symbol"],
                     whole_shares=spec["whole_shares"],spy_total_returns=total)
     result["metadata"] = {"spec":spec,"config_sha256":canonical_hash(spec),
                           "declared_trial_count":len(spec["trial_family"]),
-                          "account_cost_lanes":sum(len(s["metrics"]) for s in result["scenarios"].values()),
+                          "account_cost_lanes":(len(result["lanes"]) if args.sizing_audit else
+                                               sum(len(s["metrics"]) for s in result["scenarios"].values())),
+                          "sizing_audit":args.sizing_audit, "gap_shock_per_share":args.gap_shock_per_share,
+                          "run_config_sha256":canonical_hash({"spec":spec,"sizing_audit":args.sizing_audit,
+                                                              "gap_shock_per_share":args.gap_shock_per_share}),
                           "data_manifest_sha256":manifest,
                           "spy_total_returns_sha256":None if total is None else
                           canonical_hash({d.isoformat():v for d,v in total.items()}),
