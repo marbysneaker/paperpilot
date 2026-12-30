@@ -85,6 +85,39 @@ test("the synthesized agent access stack passes the auto-deploy guard", () => {
   assert.match(r.out, /safe to deploy automatically/);
 });
 
+// CI synthesizes bin/paperpilot-agent-access.ts with CDK_DEFAULT_ACCOUNT/REGION set, so the
+// stack is bound to a concrete environment and the default synthesizer writes the exact asset
+// bucket name (in the template and in the assets manifest) instead of the Fn::Sub form.
+const BOUND = { env: { account: ACCOUNT, region: "us-west-2" } };
+const operatorCode = (tpl: any) => byType(tpl, "AWS::Lambda::Function")[0][1].Properties.Code;
+
+test("an environment-bound synth, as CI deploys it, passes the auto-deploy guard", () => {
+  const tpl = template(BOUND);
+  assert.equal(operatorCode(tpl).S3Bucket, `cdk-hnb659fds-assets-${ACCOUNT}-us-west-2`);
+  const r = guard(tpl);
+  assert.equal(r.ok, true, r.out);
+  assert.match(r.out, /safe to deploy automatically/);
+});
+
+test("an environment-bound synth for another account or region is blocked", () => {
+  for (const env of [{ account: "000000000000", region: "us-west-2" }, { account: ACCOUNT, region: "us-east-1" }]) {
+    const r = guard(template({ env }));
+    assert.equal(r.ok, false, r.out);
+    assert.match(r.out, /CDK asset bucket/);
+  }
+});
+
+test("an environment-bound synth with the operator's code in another bucket is blocked", () => {
+  for (const bucket of ["someone-elses-bucket", `cdk-hnb659fds-assets-000000000000-us-west-2`,
+    "cdk-hnb659fds-assets-${AWS::AccountId}-${AWS::Region}"]) {
+    const tpl = template(BOUND);
+    operatorCode(tpl).S3Bucket = bucket;
+    const r = guard(tpl);
+    assert.equal(r.ok, false, r.out);
+    assert.match(r.out, /CDK asset bucket/);
+  }
+});
+
 test("the guard needs the deploy variables to know what the agent is for", () => {
   assert.match(guard(template(), {}).out, /didn't say which bot function/);
   const other = { ...ENV, AGENT_DAILY_SCHEDULES: "Other-A,Other-B,Other-C" };

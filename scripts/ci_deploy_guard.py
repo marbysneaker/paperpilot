@@ -1510,9 +1510,22 @@ OPERATOR_SOURCE = Path(__file__).resolve().parent.parent / "paperpilot" / "agent
 CDK_ASSET_BUCKET_SUB = "cdk-hnb659fds-assets-${AWS::AccountId}-${AWS::Region}"
 
 
-def agent_assets_from_manifest(path: str) -> dict:
+def cdk_asset_bucket_ok(value: object, account: str | None, *, in_template: bool) -> bool:
+    """True only for the CDK asset bucket of this account and region, in either of the two
+    forms the default synthesizer writes: the pseudo-parameter form when the stack has no
+    environment ({"Fn::Sub": ...} in a template, the bare placeholder string in an assets
+    manifest), or the exact concrete name when the stack is bound to an account and region,
+    as bin/paperpilot-agent-access.ts is in CI. Any other bucket, account or region is refused."""
+    if value == ({"Fn::Sub": CDK_ASSET_BUCKET_SUB} if in_template else CDK_ASSET_BUCKET_SUB):
+        return True
+    return isinstance(account, str) and re.fullmatch(r"\d{12}", account) is not None \
+        and value == f"cdk-hnb659fds-assets-{account}-{REGION}"
+
+
+def agent_assets_from_manifest(path: str, account: str | None = None) -> dict:
     """The zip assets this run's own synth staged, from cdk.out's <stack>.assets.json:
-    object key in the CDK asset bucket -> the staged directory it was zipped from."""
+    object key in the CDK asset bucket -> the staged directory it was zipped from.
+    Destinations count only in this account's and region's CDK asset bucket."""
     manifest = json.loads(Path(path).read_text(encoding="utf-8"))
     if not isinstance(manifest, dict) or manifest.get("dockerImages"):
         raise ValueError("unexpected assets manifest")
@@ -1523,7 +1536,8 @@ def agent_assets_from_manifest(path: str) -> dict:
             continue
         staged = (Path(path).parent / source["path"]).resolve()
         for dest in (asset.get("destinations") or {}).values():
-            if dest.get("bucketName") == CDK_ASSET_BUCKET_SUB and isinstance(dest.get("objectKey"), str):
+            if cdk_asset_bucket_ok(dest.get("bucketName"), account, in_template=False) \
+                    and isinstance(dest.get("objectKey"), str):
                 out[dest["objectKey"]] = staged
     return out
 
@@ -1839,8 +1853,7 @@ def agent_template_problems(stack: str, template: object, account: str | None, e
             or not isinstance(fp.get("Timeout"), int) or not 0 < fp["Timeout"] <= 60:
         found.append(f"{stack}: the operator's handler, runtime or timeout isn't the reviewed one")
     code = fp.get("Code") or {}
-    if set(code) != {"S3Bucket", "S3Key"} or code.get("S3Bucket") != {
-            "Fn::Sub": "cdk-hnb659fds-assets-${AWS::AccountId}-${AWS::Region}"} \
+    if set(code) != {"S3Bucket", "S3Key"} or not cdk_asset_bucket_ok(code.get("S3Bucket"), account, in_template=True) \
             or not isinstance(code.get("S3Key"), str) or not code["S3Key"].endswith(".zip"):
         found.append(f"{stack}: the operator's code doesn't come from this repository's CDK asset bucket")
     else:
@@ -2002,7 +2015,7 @@ def main(argv: list[str]) -> int:
         expected = agent_expected_from_env(os.environ)
         if expected is not None and agent_assets is not None:
             try:
-                expected["operator_assets"] = agent_assets_from_manifest(agent_assets)
+                expected["operator_assets"] = agent_assets_from_manifest(agent_assets, account)
             except (OSError, ValueError, AttributeError, json.JSONDecodeError) as exc:
                 print(f"Automatic deploy stopped: can't read the assets manifest ({exc}).")
                 return 1

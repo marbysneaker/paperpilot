@@ -374,3 +374,52 @@ def test_assets_manifest_is_read(tmp_path):
     (tmp_path / "PaperPilotAgentAccess.assets.json").write_text(json.dumps(manifest))
     assert g.agent_assets_from_manifest(str(tmp_path / "PaperPilotAgentAccess.assets.json")) == {
         "abc.zip": (tmp_path / "asset.abc").resolve()}
+
+
+CONCRETE_BUCKET = f"cdk-hnb659fds-assets-{ACCOUNT}-us-west-2"
+
+
+def test_an_environment_bound_synth_names_the_asset_bucket_exactly():
+    # bin/paperpilot-agent-access.ts binds the stack to CDK_DEFAULT_ACCOUNT/REGION, so the
+    # default synthesizer writes the concrete bucket name instead of the Fn::Sub form.
+    tpl = copy.deepcopy(TEMPLATE)
+    fn_props(tpl)["Code"]["S3Bucket"] = CONCRETE_BUCKET
+    assert check(tpl) == []
+    for wrong in ("cdk-hnb659fds-assets-000000000000-us-west-2",   # another account
+                  f"cdk-hnb659fds-assets-{ACCOUNT}-us-east-1",     # another region
+                  f"cdk-other-assets-{ACCOUNT}-us-west-2",         # another qualifier
+                  f"{CONCRETE_BUCKET}-x",
+                  g.CDK_ASSET_BUCKET_SUB,                          # the placeholder, unsubstituted
+                  {"Fn::Sub": f"cdk-hnb659fds-assets-{ACCOUNT}-${{AWS::Region}}"}):
+        tpl = copy.deepcopy(TEMPLATE)
+        fn_props(tpl)["Code"]["S3Bucket"] = wrong
+        assert any("CDK asset bucket" in f for f in check(tpl)), wrong
+
+
+def test_the_asset_bucket_check_needs_a_real_account():
+    assert g.cdk_asset_bucket_ok(CONCRETE_BUCKET, ACCOUNT, in_template=True)
+    assert not g.cdk_asset_bucket_ok(CONCRETE_BUCKET, None, in_template=True)
+    assert not g.cdk_asset_bucket_ok("cdk-hnb659fds-assets--us-west-2", "", in_template=True)
+    assert not g.cdk_asset_bucket_ok(g.CDK_ASSET_BUCKET_SUB, ACCOUNT, in_template=True)
+    assert not g.cdk_asset_bucket_ok({"Fn::Sub": g.CDK_ASSET_BUCKET_SUB}, ACCOUNT, in_template=False)
+
+
+def _manifest(tmp_path, bucket):
+    (tmp_path / "asset.abc").mkdir(exist_ok=True)
+    manifest = {"version": "39.0.0", "dockerImages": {}, "files": {"abc": {
+        "source": {"path": "asset.abc", "packaging": "zip"},
+        "destinations": {f"{ACCOUNT}-us-west-2": {"bucketName": bucket, "objectKey": "abc.zip"}}}}}
+    path = tmp_path / "PaperPilotAgentAccess.assets.json"
+    path.write_text(json.dumps(manifest))
+    return str(path)
+
+
+def test_an_environment_bound_assets_manifest_is_read(tmp_path):
+    assert g.agent_assets_from_manifest(_manifest(tmp_path, CONCRETE_BUCKET), ACCOUNT) == {
+        "abc.zip": (tmp_path / "asset.abc").resolve()}
+    # Without the account, or for another account or region, the destination doesn't count.
+    assert g.agent_assets_from_manifest(_manifest(tmp_path, CONCRETE_BUCKET)) == {}
+    assert g.agent_assets_from_manifest(
+        _manifest(tmp_path, "cdk-hnb659fds-assets-000000000000-us-west-2"), ACCOUNT) == {}
+    assert g.agent_assets_from_manifest(
+        _manifest(tmp_path, f"cdk-hnb659fds-assets-{ACCOUNT}-us-east-1"), ACCOUNT) == {}
