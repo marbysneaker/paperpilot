@@ -247,6 +247,45 @@ decision makes sense.
 | # | Requirement |
 |---|-------------|
 | G1 | **Broker:** Alpaca, a **separate** live **cash** account of about **$2,000**. No margin, no leverage, no shorting (I4 still applies: settled funds only). |
-| G2 | **Acceptance criteria, to be defined before any live decision (placeholder, no numbers yet):** minimum number of independent paper sessions and trades; results net of costs; maximum drawdown and risk-limit violations; a benchmark; verified exit, flat-check and alert behavior. They are written down in advance and judged on paper results, not backtests. |
+| G2 | **Acceptance criteria (set by the owner on 2026-12-30):** see [Go-live criteria](#go-live-criteria-g2) below. They are fixed in advance and judged once, on forward paper results after a freeze, never on backtests. |
 | G3 | **Owner go/no-go:** live trading starts only on the owner's explicit decision against G2. On paper, only merges that touch AWS keys need the owner's approval (C5). |
 | G4 | The switch to live is a separate, reviewed change with its own kill switch, account check and loss limits. It is never made by auto-deploy alone. **No live activation is authorized by this BRD.** |
+
+#### Go-live criteria (G2)
+
+Set by the owner (marby) on 2026-12-30, from the draft in #46 as reviewed by
+Dot and Grok Bot in the Paperpilot group. Passing them makes a live decision
+possible; it does not authorize one (G3, G4). Loosening any criterion after
+results are seen restarts the window.
+
+**The window**
+
+- **Freeze:** one strategy configuration, universe, data feed and commit,
+  declared in the research registry (`research/`, #27). A change to a rule,
+  threshold, universe or the fallback setting restarts the window. A fix that
+  changes no trade decision is logged and does not restart it.
+- **Fresh data only:** forward paper sessions after the freeze. Every
+  historical period already run is in-sample (`research/PROTOCOL.md`).
+- **One look:** judged once, at the end of the window.
+
+| # | Criterion | Threshold |
+|---|---|---|
+| L1 | **Sample** | At least **60 sessions and 100 reconciled trades**, whichever comes later, within a deadline of about **9 months (190 sessions)** after the freeze. Short of the sample at the deadline is a no-go. Fallback trades count, tagged, and strict-only results are reported beside them. |
+| L2 | **Profit** | Net dollars per session **above zero at 2x costs**, with the week-block bootstrap 95% lower bound above zero. R per trade is judged only once #30 freezes the sizing rule. |
+| L3 | **Controls** | R per session above the **95th percentile of the random-pick baseline** and above the **SPY-only ORB** account (#44). Same-minute SPY is reported as an exposure control, not a tradable baseline. |
+| L4 | **Execution** | Every session reconciled with the simulation, unknowns counted, never skipped. At least **90%** of sessions match its decision, entry fill rate at least **80%** of signals, median entry slippage within the modeled 1 bp + $0.01, and the slippage tail reported (#28). |
+| L5 | **Risk** | Maximum drawdown at most **10%** of the account. A trade that loses more than **1.5x its planned risk** triggers a halt and review; that is a trigger, not a promised loss ceiling. |
+| L6 | **Operations** | No unresolved overnight position. Every alert type and both kill switches shown working, a logged test counting. A test that blocks or exits a trade is logged and does not restart the window. |
+| L7 | **Diagnostics** | The walk-forward interval and a deflated Sharpe from the registry's trial counts are reported. They inform the review and are not grounds to reject a better-than-expected result. |
+
+The 9-month and two-year (strict only) figures are planning estimates from the
+2016–2020 trade rates (about 0.56 and 0.19 trades a session), not forecasts.
+
+**If it is a go (the owner's decision alone, G3)**
+
+- Separate live cash account of **$2,000** (G1).
+- Planned risk of **$50 a trade** (2.5% of the account).
+- Live trading halts at a **$200 loss** (10% of the account).
+- Review after the first **20 live sessions**.
+
+If it is a no-go, the bot stays on paper or the strategy is dropped.
