@@ -28,10 +28,8 @@ export interface IntradayWorkerStackProps extends cdk.StackProps {
   readonly budget?: number;
   /** Planned loss per day (stop-out after costs). Default 25. */
   readonly lossLimit?: number;
-  /** Secrets Manager secret with the paper keys. Default: the daily stack's paperpilot/alpaca-paper. */
+  /** Secrets Manager secret with the paper keys and EXPECTED_ACCOUNT. Default: the daily stack's paperpilot/alpaca-paper. */
   readonly secretName?: string;
-  /** Required: the $500 Alpaca paper account number (PA...). Every run refuses any other account. */
-  readonly expectedAccount: string;
   /** Low-limit new accounts only: no reserved concurrency (the DynamoDB session lock still serialises runs). */
   readonly skipReservedConcurrency?: boolean;
   /**
@@ -48,10 +46,6 @@ export class IntradayWorkerStack extends cdk.Stack {
 
   constructor(scope: Construct, id: string, props: IntradayWorkerStackProps) {
     super(scope, id, props);
-    if (typeof props.expectedAccount !== "string" || !/^PA[A-Z0-9]+$/.test(props.expectedAccount)) {
-      throw new Error("expectedAccount is required: the PaperPilot Alpaca paper account number (PA...), " +
-        "e.g. cdk deploy -c expectedAccount=PA...");
-    }
     const budget = props.budget ?? 500;
     const lossLimit = props.lossLimit ?? 25;
     for (const [name, v] of [["budget", budget], ["lossLimit", lossLimit]] as const) {
@@ -105,7 +99,6 @@ export class IntradayWorkerStack extends cdk.Stack {
         BUDGET: String(budget),
         LOSS_LIMIT: String(lossLimit),
         DATA_FEED: "iex",
-        EXPECTED_ACCOUNT: props.expectedAccount,
         ...(props.fallbackPick === undefined ? {} : { FALLBACK_PICK: props.fallbackPick ? "on" : "off" }),
       },
       logGroup: new logs.LogGroup(this, "WorkerLogs", {
@@ -118,11 +111,11 @@ export class IntradayWorkerStack extends cdk.Stack {
         "Reserved concurrency is OFF; the DynamoDB session lock serialises overlapping minutes.");
     }
     // Checkov CKV_AWS_45 (secrets in a Lambda's environment) flags this function on
-    // GitHub's runner only. Its environment holds names, limits and the paper account
-    // number, never keys: the keys stay in Secrets Manager. Skipped for this one
+    // GitHub's runner only. Its environment holds names and limits, never keys or the
+    // paper account number: those stay in Secrets Manager. Skipped for this one
     // resource; the check still blocks every other function. Template metadata only.
     (this.fn.node.defaultChild as lambda.CfnFunction).addMetadata("checkov", {
-      skip: [{ id: "CKV_AWS_45", comment: "Environment holds no keys; keys are read from Secrets Manager at runtime" }],
+      skip: [{ id: "CKV_AWS_45", comment: "Environment holds no keys; keys and the expected paper account are read from Secrets Manager at runtime" }],
     });
 
     // Published version for PP-6's PaperWorkerVersion parameter.

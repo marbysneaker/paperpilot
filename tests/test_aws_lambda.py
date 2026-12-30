@@ -30,11 +30,15 @@ class FakeSSM:
 
 
 class FakeSecrets:
-    def __init__(self, key=FAKE_KEY, secret=FAKE_SECRET, raw=None):
-        self.raw = raw if raw is not None else json.dumps(
-            {"APCA_API_KEY_ID": key, "APCA_API_SECRET_KEY": secret})
+    def __init__(self, key=FAKE_KEY, secret=FAKE_SECRET, raw=None, account="PA1234567"):
+        payload = {"APCA_API_KEY_ID": key, "APCA_API_SECRET_KEY": secret}
+        if account is not None:
+            payload["EXPECTED_ACCOUNT"] = account
+        self.raw = raw if raw is not None else json.dumps(payload)
+        self.reads = 0
 
     def get_secret_value(self, SecretId):
+        self.reads += 1
         return {"SecretString": self.raw}
 
 
@@ -235,6 +239,38 @@ def test_non_paper_account_refused(tmp_path):
 def test_placeholder_or_bad_secret_refused(tmp_path, secrets):
     deps, alpaca = make(tmp_path, FRI, secrets=secrets)
     assert lam.handler({}, None, deps)["status"] == "config" and alpaca.creds is None
+
+
+def test_daily_bot_accepts_secret_with_expected_account_key(tmp_path):
+    secrets = FakeSecrets(raw=json.dumps({
+        "APCA_API_KEY_ID": FAKE_KEY, "APCA_API_SECRET_KEY": FAKE_SECRET, "EXPECTED_ACCOUNT": "PA1234567"}))
+    deps, alpaca = make(tmp_path, FRI, secrets=secrets)
+    out = lam.handler({}, None, deps)
+    assert secrets.reads == 1
+    assert out["status"] == "submitted" and alpaca.creds is not None
+
+
+@pytest.mark.parametrize("secrets", [
+    FakeSecrets(account=None),
+    FakeSecrets(account=""),
+    FakeSecrets(account="123456"),
+    FakeSecrets(account="pa1234567"),
+])
+def test_daily_bot_expected_account_missing_or_invalid_fails_closed(tmp_path, secrets):
+    deps, alpaca = make(tmp_path, FRI, secrets=secrets)
+    out = lam.handler({}, None, deps)
+    assert out["status"] == "config" and alpaca.creds is None and alpaca.submitted == []
+    blob = json.dumps([deps.table.items, deps.sns.messages], default=str)
+    assert FAKE_KEY not in blob and FAKE_SECRET not in blob
+
+
+def test_daily_bot_refuses_mismatched_expected_account(tmp_path):
+    secrets = FakeSecrets(account="PA9999999")
+    deps, alpaca = make(tmp_path, FRI, secrets=secrets)
+    out = lam.handler({}, None, deps)
+    assert out["status"] == "config" and alpaca.submitted == []
+    blob = json.dumps([deps.table.items, deps.sns.messages, out], default=str)
+    assert FAKE_KEY not in blob and FAKE_SECRET not in blob and "PA9999999" not in blob
 
 
 @pytest.mark.parametrize("budget", ["inf", "nan", "0", "-1", "abc"])

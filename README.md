@@ -256,7 +256,9 @@ deploys the weekly rule instead):
   not retried. Order submits and cancels are sent exactly once and never retried.
 - **Keys** live in Secrets Manager (`paperpilot/alpaca-paper`). They are deployed
   as placeholders and read at runtime. The Lambda refuses to trade until you
-  replace them.
+  replace them. The same secret also holds `EXPECTED_ACCOUNT`, the paper account
+  number; both bots read it in the same fetch as the keys and refuse any other
+  account.
 - **Records:** DynamoDB holds the audit log (every event), signals,
   submitted orders and which signal days are done. Every key includes the run ID,
   and writes never overwrite, so concurrent runs can't clobber each other. No
@@ -304,7 +306,13 @@ without the flag once the limit is raised.
    ```
 
    Or paste them in the AWS console: Secrets Manager → `paperpilot/alpaca-paper`
-   → Retrieve secret value → Edit. Keep the two key names.
+   → Retrieve secret value → Edit. Keep the two key names. Both bots also need
+   a third JSON key, `EXPECTED_ACCOUNT`, whose value is the Alpaca paper account
+   number (`PA...`). Add that key in the same secret version as the keys for
+   that account. An account switch is an owner-approved migration: both kill
+   switches stay ON, old and new accounts are reconciled, and entries stay
+   paused until the new worker version and all nine schedule pins are verified.
+   See `docs/auto-deploy.md`.
 3. **Check the keys without using up a signal:** the Lambda has **no dry-run
    mode**. Check your paper keys locally instead:
    `python -m paperpilot.paper --refresh --dry-run` (with the same keys in

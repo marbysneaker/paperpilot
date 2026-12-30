@@ -5,12 +5,13 @@ Invoked only by the PP-6 schedules (all deployed DISABLED). See
 
 Environment:
 - ``APCA_API_BASE_URL`` must be Alpaca's paper URL (anything else refuses to start).
-- ``SECRET_ID``: Secrets Manager JSON with ``APCA_API_KEY_ID`` / ``APCA_API_SECRET_KEY`` (paper keys).
+- ``SECRET_ID``: Secrets Manager JSON with ``APCA_API_KEY_ID`` / ``APCA_API_SECRET_KEY``
+  (paper keys) and ``EXPECTED_ACCOUNT`` (the $500 Alpaca paper account number). Keys
+  and the expected account are read from one fetch of one secret version.
 - ``KILL_SWITCH_PARAM``: SSM String; only ``off`` allows new entries. Deployed ``on``.
 - ``TABLE_NAME``: DynamoDB pk/sk table for state, lock and audit.
 - ``TOPIC_ARN``: SNS topic for run results and failure alerts.
 - ``BUDGET`` (500), ``LOSS_LIMIT`` (25), ``WATCHLIST``, ``DATA_FEED`` (iex).
-- ``EXPECTED_ACCOUNT`` (required): the $500 Alpaca paper account number; every run checks it.
 - ``FALLBACK_PICK``: ``on`` takes the looser fallback pick on days the strict scan
   finds nothing (tagged ``pick_type`` "fallback"); ``off`` is strict only. Unset means
   ``PAPER_FALLBACK_DEFAULT`` (``on`` since Dec 29, 2026).
@@ -31,7 +32,9 @@ from datetime import date, datetime, timedelta, timezone
 from typing import Any, Callable
 
 from paperpilot.alpaca import AlpacaPaperClient, PaperOnlyError, ReadRetryBudget, require_paper_url
-from paperpilot.aws_lambda import ConfigError, SsmKillSwitch, _clean, read_credentials, require_real_new_york_tz
+from paperpilot.aws_lambda import (
+    ConfigError, SsmKillSwitch, _clean, read_worker_paper_secret, require_real_new_york_tz,
+)
 from paperpilot.intraday import live
 from paperpilot.intraday.market_data import AlpacaDataClient
 
@@ -107,7 +110,7 @@ class DynamoStore:
                 raise
 
 
-def config_from_env(env: dict[str, str]) -> live.WorkerConfig:
+def config_from_env(env: dict[str, str], expected_account: str) -> live.WorkerConfig:
     def num(name: str, default: float) -> float:
         try:
             return float(env.get(name, default))
@@ -117,7 +120,7 @@ def config_from_env(env: dict[str, str]) -> live.WorkerConfig:
     kw: dict[str, Any] = {"budget": num("BUDGET", 500.0), "loss_limit": num("LOSS_LIMIT", 25.0)}
     if env.get("WATCHLIST"):
         kw["watchlist"] = tuple(s.strip().upper() for s in env["WATCHLIST"].split(",") if s.strip())
-    kw["expected_account"] = env.get("EXPECTED_ACCOUNT", "").strip()
+    kw["expected_account"] = expected_account
     fallback = env.get("FALLBACK_PICK", PAPER_FALLBACK_DEFAULT).strip().lower()
     if fallback not in ("on", "off"):
         raise ConfigError("FALLBACK_PICK must be 'on' or 'off'")
@@ -149,7 +152,8 @@ def build_deps(env: dict[str, str], aws: dict[str, Any], clock=None, sleep=None,
     require_real_new_york_tz()
     require_paper_url(env.get("APCA_API_BASE_URL"))
     clock = clock or (lambda: datetime.now(timezone.utc))
-    creds = read_credentials(aws["secrets"], env["SECRET_ID"], env.get("APCA_API_BASE_URL"))
+    creds, expected_account = read_worker_paper_secret(
+        aws["secrets"], env["SECRET_ID"], env.get("APCA_API_BASE_URL"))
     # One retry budget for the whole invocation, shared by the trading and market-data clients:
     # read retries add at most READ_RETRY_BUDGET seconds to this run, however many reads fail,
     # and none starts unless the invocation keeps RETRY_RESERVE_SECONDS for state writes and alerts.
@@ -171,7 +175,7 @@ def build_deps(env: dict[str, str], aws: dict[str, Any], clock=None, sleep=None,
         store=DynamoStore(aws["table"], clock),
         kill_switch=SsmKillSwitch(aws["ssm"], env["KILL_SWITCH_PARAM"]),
         notify=notify, metric=metric, clock=clock, sleep=sleep or _time.sleep,
-        config=config_from_env(env),
+        config=config_from_env(env, expected_account),
     )
 
 
