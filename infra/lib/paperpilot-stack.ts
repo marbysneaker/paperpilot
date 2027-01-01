@@ -18,6 +18,7 @@ import { Construct } from "constructs";
 /** The ONLY Alpaca endpoint this project may use. There is no live endpoint anywhere. */
 export const PAPER_BASE_URL = "https://paper-api.alpaca.markets";
 export const SECRET_NAME = "paperpilot/alpaca-paper";
+export const FAILURE_ALERT_TABLE_NAME = "paperpilot-failure-alert-budget";
 export const KILL_SWITCH_PARAM = "/paperpilot/kill-switch";
 /** Signal cadences the Lambda understands (CADENCE env var). */
 export const CADENCES = ["daily", "weekly"];
@@ -163,6 +164,16 @@ export class PaperPilotStack extends cdk.Stack {
       removalPolicy: cdk.RemovalPolicy.RETAIN,
     });
 
+    // Shared failure-email reservations. Fixed name lets the independently
+    // deployed intraday stack reference just this table without cross-stack exports.
+    const failureBudget = new dynamodb.Table(this, "FailureAlertBudget", {
+      tableName: FAILURE_ALERT_TABLE_NAME,
+      partitionKey: { name: "pk", type: dynamodb.AttributeType.STRING },
+      billingMode: dynamodb.BillingMode.PAY_PER_REQUEST,
+      timeToLiveAttribute: "expires_at",
+      pointInTimeRecoverySpecification: { pointInTimeRecoveryEnabled: true },
+      removalPolicy: cdk.RemovalPolicy.RETAIN,
+    });
     const topic = new sns.Topic(this, "Notifications", { displayName: "PaperPilot" });
     if (props.notifyEmail) {
       topic.addSubscription(new subs.EmailSubscription(props.notifyEmail));
@@ -201,6 +212,10 @@ export class PaperPilotStack extends cdk.Stack {
     secret.grantRead(this.fn);
     killSwitch.grantRead(this.fn);
     table.grantReadWriteData(this.fn); // reads DAYDONE/WEEKDONE to skip finished signals
+    this.fn.addToRolePolicy(new iam.PolicyStatement({
+      actions: ["dynamodb:GetItem", "dynamodb:PutItem"],
+      resources: [failureBudget.tableArn],
+    }));
     topic.grantPublish(this.fn);
     this.fn.addToRolePolicy(new iam.PolicyStatement({
       actions: ["cloudwatch:PutMetricData"],

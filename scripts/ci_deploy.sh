@@ -118,6 +118,7 @@ stack_args() {
 
 # Check every stack before deploying any of them.
 NEW=" "   # stacks this run creates
+ALERT_MIGRATION=0
 for stack in $STACKS; do
   stack_args "$stack"
   status="$(aws cloudformation describe-stacks --stack-name "$stack" \
@@ -155,7 +156,37 @@ for stack in $STACKS; do
     exit 1
   fi
   python3 "$GUARD" "$stack" "$OUT_DIR/$stack.txt" --account "${AWS_ACCOUNT_ID:?AWS_ACCOUNT_ID is required}"
+  if [[ "$stack" == PaperPilot ]] && grep -Fq '[+] AWS::DynamoDB::Table PaperPilot/FailureAlertBudget ' "$OUT_DIR/$stack.txt"; then
+    ALERT_MIGRATION=1
+  elif [[ "$stack" == PaperPilotIntradayWorker ]] && grep -Fq '[+] AWS::SQS::Queue PaperPilotIntradayWorker/WorkerExecutionFailures ' "$OUT_DIR/$stack.txt"; then
+    ALERT_MIGRATION=1
+  fi
 done
+# PP-57's shared budget must be created (or verified as unchanged) before the
+# new worker version is installed. Do not allow a partial/reversed selection.
+if [[ "$ALERT_MIGRATION" == 1 ]]; then
+  daily_seen=0
+  worker_seen=0
+  for stack in $STACKS; do
+    if [[ "$stack" == PaperPilot ]]; then
+      if [[ "$daily_seen" == 1 || "$worker_seen" == 1 ]]; then
+        echo "PP-57 failure-budget migration requires exactly one daily stack before the worker." >&2
+        exit 1
+      fi
+      daily_seen=1
+    elif [[ "$stack" == PaperPilotIntradayWorker ]]; then
+      if [[ "$daily_seen" != 1 || "$worker_seen" == 1 ]]; then
+        echo "PP-57 failure-budget migration requires PaperPilot before PaperPilotIntradayWorker in DEPLOY_STACKS." >&2
+        exit 1
+      fi
+      worker_seen=1
+    fi
+  done
+  if [[ "$worker_seen" != 1 ]]; then
+    echo "PP-57 failure-budget migration requires PaperPilot before PaperPilotIntradayWorker in DEPLOY_STACKS." >&2
+    exit 1
+  fi
+fi
 
 # The intraday schedules follow the worker: after the worker stack, never on their own.
 follow_worker() {

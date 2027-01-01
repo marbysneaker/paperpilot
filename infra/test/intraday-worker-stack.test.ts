@@ -56,7 +56,7 @@ test("kill switch starts on and nothing schedules the worker", () => {
   t.resourceCountIs("AWS::SecretsManager::Secret", 0);
 });
 
-test("published version, no async retries, 60 s event age, failures to SNS", () => {
+test("published version, no async retries, 60 s event age, failures to encrypted SQS", () => {
   const t = synth();
   t.resourceCountIs("AWS::Lambda::Version", 1);
   const configs = Object.values(t.findResources("AWS::Lambda::EventInvokeConfig")).map((r: any) => r.Properties);
@@ -64,9 +64,27 @@ test("published version, no async retries, 60 s event age, failures to SNS", () 
   for (const c of configs) {
     assert.equal(c.MaximumRetryAttempts, 0);
     assert.equal(c.MaximumEventAgeInSeconds, 60);
-    assert.ok(c.DestinationConfig.OnFailure.Destination);
+    const queues = Object.keys(t.findResources("AWS::SQS::Queue"));
+    assert.equal(queues.length, 1);
+    assert.deepEqual(c.DestinationConfig.OnFailure.Destination, { "Fn::GetAtt": [queues[0], "Arn"] });
   }
   assert.ok(configs.some((c) => c.Qualifier && c.Qualifier["Fn::GetAtt"]));
+});
+
+test("execution failure queue is private, retained, and has an independent alarm", () => {
+  const t = synth();
+  t.hasResourceProperties("AWS::SQS::Queue", {
+    SqsManagedSseEnabled: true, MessageRetentionPeriod: 1209600,
+  });
+  t.hasResourceProperties("AWS::CloudWatch::Alarm", {
+    Namespace: "AWS/SQS", MetricName: "ApproximateNumberOfMessagesVisible", AlarmActions: Match.anyValue(),
+  });
+  t.resourceCountIs("AWS::Lambda::EventSourceMapping", 0);
+  t.hasResourceProperties("AWS::IAM::Policy", { PolicyDocument: { Statement: Match.arrayWith([
+    Match.objectLike({ Action: ["dynamodb:GetItem", "dynamodb:PutItem"], Effect: "Allow",
+      Resource: Match.anyValue() }),
+  ]) } });
+  assert.ok(JSON.stringify(t.toJSON()).includes("paperpilot-failure-alert-budget"));
 });
 
 test("failure alarms notify", () => {

@@ -1647,3 +1647,26 @@ def test_template_removal_without_environment_or_qualifier_in_change_set_is_bloc
                         version("Remove", OLD, "Retain")])
     found = guard.change_set_problems(W, cs, new, ACCT, old, _previous_stack(cs))
     assert found and any("retry qualifier" in f or "PaperWorkerVersion" in f for f in found)
+
+def test_pp57_preliminary_diff_requires_exact_new_resources():
+    text = fixture("daily_code_only.txt")
+    # Add the reviewed table and policy shape to the real code-only fixture.
+    added = ("[+] AWS::DynamoDB::Table PaperPilot/FailureAlertBudget FailureAlertBudget6133FE1C\n"
+             "[~] AWS::IAM::Policy PaperPilot/WeeklyPaperTrade/ServiceRole/DefaultPolicy "
+             "WeeklyPaperTradeServiceRoleDefaultPolicy9491B523\n"
+             " └─ [~] PolicyDocument\n")
+    text = text.replace("Resources\n", "Resources\n"+added)
+    assert guard.problems("PaperPilot", text) == []
+    assert guard.problems("PaperPilot", text.replace("FailureAlertBudget6133FE1C","OtherTable"))
+    assert guard.problems("PaperPilot", text.replace("└─ [~] PolicyDocument","└─ [~] Roles"))
+    assert guard.problems("PaperPilot", text.replace("[+] AWS::DynamoDB::Table","[-] AWS::DynamoDB::Table"))
+    assert guard.problems("PaperPilot", text.replace("Resources\n",
+        "Resources\n[~] AWS::SSM::Parameter PaperPilot/KillSwitch KillSwitch4130B528\n"))
+
+
+def test_pp57_real_template_diff_formats():
+    assert guard.problems("PaperPilot", fixture("pp57_daily.txt"), account=LIVE_ACCOUNT) == []
+    worker = fixture("pp57_worker.txt")
+    assert guard.problems("PaperPilotIntradayWorker", worker, account=LIVE_ACCOUNT) == []
+    assert guard.problems("PaperPilotIntradayWorker", worker.replace(" orphan", " destroy"), account=LIVE_ACCOUNT)
+    assert guard.problems("PaperPilotIntradayWorker", worker.replace("WorkerExecutionFailuresPolicy808D4C30", "OtherPolicy"), account=LIVE_ACCOUNT)

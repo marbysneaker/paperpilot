@@ -10,8 +10,9 @@ import * as secretsmanager from "aws-cdk-lib/aws-secretsmanager";
 import * as sns from "aws-cdk-lib/aws-sns";
 import * as subs from "aws-cdk-lib/aws-sns-subscriptions";
 import * as ssm from "aws-cdk-lib/aws-ssm";
+import * as sqs from "aws-cdk-lib/aws-sqs";
 import { Construct } from "constructs";
-import { lambdaCode, PAPER_BASE_URL, SECRET_NAME } from "./paperpilot-stack";
+import { lambdaCode, PAPER_BASE_URL, SECRET_NAME, FAILURE_ALERT_TABLE_NAME } from "./paperpilot-stack";
 
 /** Matches PP-6's PaperWorkerName pattern (paperpilot-intraday-paper, optional suffix). */
 export const WORKER_NAME = "paperpilot-intraday-paper";
@@ -73,10 +74,20 @@ export class IntradayWorkerStack extends cdk.Stack {
     const topic = new sns.Topic(this, "Notifications", { displayName: "PaperPilot intraday" });
     if (props.notifyEmail) topic.addSubscription(new subs.EmailSubscription(props.notifyEmail));
 
+    const failureBudget = dynamodb.Table.fromTableName(this, "FailureAlertBudget", FAILURE_ALERT_TABLE_NAME);
+    // An async failure destination to email SNS bypasses the application cap.
+    // Retain raw failure evidence in a private encrypted queue instead; no replay
+    // consumer and no per-message notification. Existing independent alarms stay.
+    const failures = new sqs.Queue(this, "WorkerExecutionFailures", {
+      encryption: sqs.QueueEncryption.SQS_MANAGED,
+      enforceSSL: true,
+      retentionPeriod: cdk.Duration.days(14),
+      removalPolicy: cdk.RemovalPolicy.RETAIN,
+    });
     const asyncOptions = {
       retryAttempts: 0,                        // never replay a trading minute
       maxEventAge: cdk.Duration.seconds(60),
-      onFailure: new destinations.SnsDestination(topic),
+      onFailure: new destinations.SqsDestination(failures),
     };
     this.fn = new lambda.Function(this, "Worker", {
       functionName: WORKER_NAME,
@@ -124,6 +135,10 @@ export class IntradayWorkerStack extends cdk.Stack {
     secret.grantRead(this.fn);
     killSwitch.grantRead(this.fn);
     table.grantReadWriteData(this.fn);
+    this.fn.addToRolePolicy(new iam.PolicyStatement({
+      actions: ["dynamodb:GetItem", "dynamodb:PutItem"],
+      resources: [failureBudget.tableArn],
+    }));
     topic.grantPublish(this.fn);
     this.fn.addToRolePolicy(new iam.PolicyStatement({
       actions: ["cloudwatch:PutMetricData"],
@@ -159,6 +174,9 @@ export class IntradayWorkerStack extends cdk.Stack {
     alarm("ScanMissingAlarm", "PaperPilot intraday: no 09:45 scan recorded", m("ScanMissing"));
     alarm("FlatCheckExposureAlarm", "PaperPilot intraday: strategy exposure left after the close", m("FlatCheckExposure"));
     alarm("EventRejectedAlarm", "PaperPilot intraday: an event was rejected (stale, wrong time or wrong schema)", m("EventRejected"));
+    // One transition alarm, not one email per failed invocation.
+    alarm("WorkerExecutionFailureQueueAlarm", "PaperPilot worker execution failures are retained; inspect, never replay",
+      failures.metricApproximateNumberOfMessagesVisible({ period: minute, statistic: "Maximum" }));
 
     // Heartbeat: the PP-6 schedules invoke the worker every minute from 09:45 to 15:55 New York on
     // every weekday, holidays included (the worker itself skips non-sessions), so 15:00 to 19:59 UTC

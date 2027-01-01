@@ -36,6 +36,7 @@ from paperpilot.aws_lambda import (
     ConfigError, SsmKillSwitch, _clean, read_worker_paper_secret, require_real_new_york_tz,
 )
 from paperpilot.intraday import live
+from paperpilot.failure_alerts import FailureAlerts, TABLE_NAME as FAILURE_TABLE_NAME, exception_category, mode_name
 from paperpilot.intraday.market_data import AlpacaDataClient
 
 METRIC_NAMESPACE = "PaperPilotIntraday"
@@ -141,6 +142,17 @@ def remaining_seconds(context) -> Callable[[], float] | None:
     return lambda: context.get_remaining_time_in_millis() / 1000.0
 
 
+def _failure_alerts(env, aws, clock=None, context=None):
+    # Independent of credentials and broker config. Missing table fails closed.
+    def metric(name):
+        aws.get("failure_cloudwatch", aws["cloudwatch"]).put_metric_data(Namespace=METRIC_NAMESPACE,
+                                          MetricData=[{"MetricName": name, "Value": 1.0, "Unit": "Count"}])
+    return FailureAlerts(aws.get("failure_table"),
+                         lambda subject, message: aws["failure_sns"].publish(
+                             TopicArn=env["TOPIC_ARN"], Subject=subject, Message=message),
+                         metric, clock, time_left=remaining_seconds(context))
+
+
 def build_deps(env: dict[str, str], aws: dict[str, Any], clock=None, sleep=None, *, context=None) -> live.Deps:
     """``aws``: boto3 clients/resources ``ssm``, ``secrets``, ``table``, ``sns``, ``cloudwatch``.
 
@@ -169,6 +181,7 @@ def build_deps(env: dict[str, str], aws: dict[str, Any], clock=None, sleep=None,
         aws["cloudwatch"].put_metric_data(Namespace=METRIC_NAMESPACE,
                                           MetricData=[{"MetricName": name, "Value": 1.0, "Unit": "Count"}])
 
+    alerts = _failure_alerts(env, aws, clock, context)
     return live.Deps(
         broker=broker,
         data=AlpacaDataClient(creds, env.get("DATA_FEED", "iex"), retry_budget=retry_budget),
@@ -176,15 +189,34 @@ def build_deps(env: dict[str, str], aws: dict[str, Any], clock=None, sleep=None,
         kill_switch=SsmKillSwitch(aws["ssm"], env["KILL_SWITCH_PARAM"]),
         notify=notify, metric=metric, clock=clock, sleep=sleep or _time.sleep,
         config=config_from_env(env, expected_account),
+        failure_report=lambda mode, category, critical: alerts.report("intraday", mode, category, critical=critical),
+        failure_recover=lambda mode: alerts.recover("intraday", mode),
     )
 
 
 def _boto() -> dict[str, Any]:  # pragma: no cover - needs boto3 + AWS
     import boto3
 
-    return {"ssm": boto3.client("ssm"), "secrets": boto3.client("secretsmanager"),
-            "table": boto3.resource("dynamodb").Table(os.environ["TABLE_NAME"]),
-            "sns": boto3.client("sns"), "cloudwatch": boto3.client("cloudwatch")}
+    aws = {"ssm": boto3.client("ssm"), "secrets": boto3.client("secretsmanager"),
+           "table": boto3.resource("dynamodb").Table(os.environ["TABLE_NAME"]),
+           "sns": boto3.client("sns"), "cloudwatch": boto3.client("cloudwatch")}
+    try:
+        aws.update({k: v for k, v in _failure_clients().items() if k != "cloudwatch"})
+    except Exception:
+        # Added notification-only client setup is not a trading prerequisite.
+        pass
+    return aws
+
+
+def _failure_clients():
+    import boto3
+    from botocore.config import Config
+
+    one_shot = Config(retries={"total_max_attempts": 1}, connect_timeout=1, read_timeout=1)
+    cw = boto3.client("cloudwatch", config=one_shot)
+    return {"failure_table": boto3.resource("dynamodb", config=one_shot).Table(FAILURE_TABLE_NAME),
+            "failure_sns": boto3.client("sns", config=one_shot),
+            "failure_cloudwatch": cw, "cloudwatch": cw}
 
 
 def handler(event, context, deps: live.Deps | None = None, aws: dict | None = None):
@@ -196,18 +228,29 @@ def handler(event, context, deps: live.Deps | None = None, aws: dict | None = No
         print(json.dumps(result, default=str))
         return result
     except Exception as exc:
-        # Unexpected failure: email it, count it, re-raise so the Lambda Errors alarm fires.
+        # Preserve the original exception and independent error alarm, even if
+        # notification or metric services fail. No raw exception in new alerts.
+        mode = mode_name(event.get("mode") if isinstance(event, dict) else None)
         try:
             if aws:
                 aws["cloudwatch"].put_metric_data(Namespace=METRIC_NAMESPACE, MetricData=[
                     {"MetricName": "WorkerProblem", "Value": 1.0, "Unit": "Count"}])
-                aws["sns"].publish(TopicArn=env.get("TOPIC_ARN", ""), Subject="PaperPilot intraday worker FAILED",
-                                   Message=f"{type(exc).__name__}: {exc}\nMode: {(event or {}).get('mode')}\n"
-                                           "Check open orders/positions in the Alpaca PAPER dashboard; the "
-                                           "13:10/16:10 flat checks still run.")
             elif deps:
                 deps.metric("WorkerProblem")
-                deps.notify("PaperPilot intraday worker FAILED", [f"{type(exc).__name__}: {exc}"])
-        except Exception:  # noqa: BLE001 - never mask the original failure
+        except Exception:
             pass
+        try:
+            if aws:
+                _failure_alerts(env, aws, context=context).report(
+                    "intraday", mode, exception_category(exc), critical=mode in {"exit", "flat_check"})
+            elif deps and deps.failure_report is not None:
+                deps.failure_report(mode, exception_category(exc), mode in {"exit", "flat_check"})
+            elif deps:
+                deps.notify("PaperPilot intraday worker FAILED", [f"{type(exc).__name__}: {exc}"])
+            else:
+                _failure_alerts(env, _failure_clients(), context=context).report(
+                    "intraday", mode, exception_category(exc), critical=mode in {"exit", "flat_check"})
+        except Exception:
+            print(json.dumps({"event": "FailureAlertBudgetUnavailable", "worker": "intraday",
+                              "operation": mode, "category": exception_category(exc)}))
         raise

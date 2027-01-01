@@ -1,0 +1,106 @@
+AI agent detected
+Stack PaperPilotIntradayWorker
+IAM Statement Changes
+┌───┬─────────────────────────────────────────────────────────────────────────────────────────────┬────────┬────────────────────────┬───────────────────────────┬──────────────────────────────────┬───────────────────────────────────────────────────────────┐
+│   │ Resource                                                                                    │ Effect │ Action                 │ Principal                 │ Condition                        │ Defined in                                                │
+├───┼─────────────────────────────────────────────────────────────────────────────────────────────┼────────┼────────────────────────┼───────────────────────────┼──────────────────────────────────┼───────────────────────────────────────────────────────────┤
+│ + │ ${WorkerExecutionFailures.Arn}                                                              │ Allow  │ sqs:GetQueueAttributes │ AWS:${Worker/ServiceRole} │                                  │ PaperPilotIntradayWorker/Worker/ServiceRole/DefaultPolicy │
+│   │                                                                                             │        │ sqs:GetQueueUrl        │                           │                                  │                                                           │
+│   │                                                                                             │        │ sqs:SendMessage        │                           │                                  │                                                           │
+│ + │ ${WorkerExecutionFailures.Arn}                                                              │ Deny   │ sqs:*                  │ AWS:*                     │ "Bool": {                        │ PaperPilotIntradayWorker/WorkerExecutionFailures/Policy   │
+│   │                                                                                             │        │                        │                           │   "aws:SecureTransport": "false" │                                                           │
+│   │                                                                                             │        │                        │                           │ }                                │                                                           │
+├───┼─────────────────────────────────────────────────────────────────────────────────────────────┼────────┼────────────────────────┼───────────────────────────┼──────────────────────────────────┼───────────────────────────────────────────────────────────┤
+│ + │ arn:${AWS::Partition}:dynamodb:us-west-2:123456789012:table/paperpilot-failure-alert-budget │ Allow  │ dynamodb:GetItem       │ AWS:${Worker/ServiceRole} │                                  │ PaperPilotIntradayWorker/Worker/ServiceRole/DefaultPolicy │
+│   │                                                                                             │        │ dynamodb:PutItem       │                           │                                  │                                                           │
+└───┴─────────────────────────────────────────────────────────────────────────────────────────────┴────────┴────────────────────────┴───────────────────────────┴──────────────────────────────────┴───────────────────────────────────────────────────────────┘
+(NOTE: There may be security-related changes not in this list. See https://github.com/aws/aws-cdk/issues/1299)
+
+Resources
+[-] AWS::Lambda::Version WorkerCurrentVersion8AEC97EC00000000000000000000000000000000 orphan
+[+] AWS::SQS::Queue PaperPilotIntradayWorker/WorkerExecutionFailures WorkerExecutionFailures65CF7499
+[+] AWS::SQS::QueuePolicy PaperPilotIntradayWorker/WorkerExecutionFailures/Policy WorkerExecutionFailuresPolicy808D4C30
+[+] AWS::Lambda::Version PaperPilotIntradayWorker/Worker/CurrentVersion WorkerCurrentVersion8AEC97ECc8ad7144ab7724975c42c522e3731b56
+[+] AWS::CloudWatch::Alarm PaperPilotIntradayWorker/WorkerExecutionFailureQueueAlarm WorkerExecutionFailureQueueAlarm17B6F402
+[~] AWS::IAM::Policy PaperPilotIntradayWorker/Worker/ServiceRole/DefaultPolicy WorkerServiceRoleDefaultPolicyAE71B5FA
+ └─ [~] PolicyDocument
+     └─ [~] .Statement:
+         └─ @@ -1,6 +1,20 @@
+            [ ] [
+            [ ]   {
+            [ ]     "Action": [
+            [+]       "sqs:SendMessage",
+            [+]       "sqs:GetQueueAttributes",
+            [+]       "sqs:GetQueueUrl"
+            [+]     ],
+            [+]     "Effect": "Allow",
+            [+]     "Resource": {
+            [+]       "Fn::GetAtt": [
+            [+]         "WorkerExecutionFailures65CF7499",
+            [+]         "Arn"
+            [+]       ]
+            [+]     }
+            [+]   },
+            [+]   {
+            [+]     "Action": [
+            [ ]       "secretsmanager:GetSecretValue",
+            [ ]       "secretsmanager:DescribeSecret"
+            [ ]     ],
+            @@ -81,6 +95,25 @@
+            [ ]   ]
+            [ ] },
+            [ ] {
+            [+]   "Action": [
+            [+]     "dynamodb:GetItem",
+            [+]     "dynamodb:PutItem"
+            [+]   ],
+            [+]   "Effect": "Allow",
+            [+]   "Resource": {
+            [+]     "Fn::Join": [
+            [+]       "",
+            [+]       [
+            [+]         "arn:",
+            [+]         {
+            [+]           "Ref": "AWS::Partition"
+            [+]         },
+            [+]         ":dynamodb:us-west-2:123456789012:table/paperpilot-failure-alert-budget"
+            [+]       ]
+            [+]     ]
+            [+]   }
+            [+] },
+            [+] {
+            [ ]   "Action": "sns:Publish",
+            [ ]   "Effect": "Allow",
+            [ ]   "Resource": {
+[~] AWS::Lambda::Function PaperPilotIntradayWorker/Worker Worker11F36D0F
+ └─ [~] Code
+     └─ [~] .S3Key:
+         ├─ [-] old-asset.zip
+         └─ [+] new-asset.zip
+[~] AWS::Lambda::EventInvokeConfig PaperPilotIntradayWorker/Worker/EventInvokeConfig WorkerEventInvokeConfig3C332003
+ └─ [~] DestinationConfig
+     └─ [~] .OnFailure:
+         └─ [~] .Destination:
+             ├─ [+] Added: .Fn::GetAtt
+             └─ [-] Removed: .Ref
+[~] AWS::Lambda::EventInvokeConfig PaperPilotIntradayWorker/Worker/CurrentVersion/EventInvokeConfig WorkerCurrentVersionEventInvokeConfig213850B8 replace
+ ├─ [~] DestinationConfig
+ │   └─ [~] .OnFailure:
+ │       └─ [~] .Destination:
+ │           ├─ [+] Added: .Fn::GetAtt
+ │           └─ [-] Removed: .Ref
+ └─ [~] Qualifier (requires replacement)
+     └─ [~] .Fn::GetAtt:
+         └─ @@ -1,4 +1,4 @@
+            [ ] [
+            [-]   "WorkerCurrentVersion8AEC97EC00000000000000000000000000000000",
+            [+]   "WorkerCurrentVersion8AEC97ECc8ad7144ab7724975c42c522e3731b56",
+            [ ]   "Version"
+            [ ] ]
+
+Outputs
+[~] Output PaperWorkerVersion PaperWorkerVersion: {"Value":{"Fn::GetAtt":["WorkerCurrentVersion8AEC97EC00000000000000000000000000000000","Version"]}} to {"Value":{"Fn::GetAtt":["WorkerCurrentVersion8AEC97ECc8ad7144ab7724975c42c522e3731b56","Version"]}}
+
+
+
+✨  Number of stacks with differences: 1

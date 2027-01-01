@@ -90,6 +90,17 @@ test("audit table, topic, email and alarms", () => {
     KeySchema: [{ AttributeName: "pk", KeyType: "HASH" }, { AttributeName: "sk", KeyType: "RANGE" }],
     PointInTimeRecoverySpecification: { PointInTimeRecoveryEnabled: true },
   });
+  template.hasResourceProperties("AWS::DynamoDB::Table", {
+    TableName: "paperpilot-failure-alert-budget",
+    KeySchema: [{ AttributeName: "pk", KeyType: "HASH" }],
+    TimeToLiveSpecification: { AttributeName: "expires_at", Enabled: true },
+    BillingMode: "PAY_PER_REQUEST",
+    PointInTimeRecoverySpecification: { PointInTimeRecoveryEnabled: true },
+  });
+  template.hasResourceProperties("AWS::IAM::Policy", { PolicyDocument: { Statement: Match.arrayWith([
+    Match.objectLike({ Action: ["dynamodb:GetItem", "dynamodb:PutItem"], Effect: "Allow",
+      Resource: Match.anyValue() }),
+  ]) } });
   template.hasResourceProperties("AWS::SNS::Subscription", { Protocol: "email", Endpoint: "owner@example.com" });
   template.resourceCountIs("AWS::CloudWatch::Alarm", 4);
   template.hasResourceProperties("AWS::CloudWatch::Alarm", {
