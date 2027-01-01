@@ -23,6 +23,9 @@ reports/
 # IEX vs SIP feed-check data (issue #28) stays local.
 data/feedcheck-*/
 feedcheck.zip
+# feedcheck.zip stores its folders at its own root, so an unzip at the repo root
+# would land here (#43).
+/feedcheck-*/
 # Local research outputs, caches, model files and broker exports (#43).
 research/out/
 research/results/

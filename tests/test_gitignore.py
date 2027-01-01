@@ -37,6 +37,8 @@ IGNORED = [
     "artifacts/backtest.png",
     "exports/fidelity_positions.csv",
     "feedcheck.zip",
+    "feedcheck-iex/SPY.csv",
+    "feedcheck-sip/SPY.csv",
     "some/dir/minute_bars.parquet",
     "features.feather",
 ]
