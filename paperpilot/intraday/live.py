@@ -159,6 +159,8 @@ class Deps:
     clock: Callable[[], datetime]
     sleep: Callable[[float], None]
     config: WorkerConfig
+    failure_report: Callable[[str, str, bool], None] | None = None
+    failure_recover: Callable[[str], None] | None = None
 
 
 # --------------------------------------------------------------------------- event checks
@@ -232,6 +234,7 @@ class Run:
         self.run_id = uuid.uuid4().hex[:12]
         self.state: dict | None = None
         self.problems: list[str] = []
+        self.problem_categories: set[str] = set()
         self.notes: list[str] = []
 
     # audit + alerts
@@ -241,8 +244,9 @@ class Run:
     def note(self, msg: str) -> None:
         self.notes.append(msg)
 
-    def problem(self, msg: str) -> None:
+    def problem(self, msg: str, *, category: str = "problem") -> None:
         self.problems.append(msg)
+        self.problem_categories.add(category)
         self.log("problem", message=msg)
 
     # state
@@ -284,7 +288,7 @@ class Run:
             return self.submit_once(order)
         except AlpacaError as exc:
             self.problem(f"{leg} order {cid}: submit returned an error ({exc}); Alpaca may have accepted it. "
-                         "Reconciling by client ID; nothing is sold over it until its state is known.")
+                         "Reconciling by client ID; nothing is sold over it until its state is known.", category="order_submit")
             return None
 
     def recorded_order(self, leg: str) -> dict | None:
@@ -514,17 +518,17 @@ def _enter(run: Run, signal_bar: MinuteBar) -> dict:
     reason = run.deps.kill_switch()
     if reason:
         run.save(phase="done", outcome="blocked", signal_bar=signal_bar.ts.isoformat())
-        run.problem(f"entry signal on {sym} at {signal_bar.ts:%H:%M} BLOCKED by kill switch: {reason}")
+        run.problem(f"entry signal on {sym} at {signal_bar.ts:%H:%M} BLOCKED by kill switch: {reason}", category="entry_blocked")
         return {"status": "blocked", "reason": reason}
     acct = run.check_account()
     if run.held_qty(sym) > 0:
         run.save(phase="done", outcome="refused", signal_bar=signal_bar.ts.isoformat())
-        run.problem(f"not entering {sym}: the account already holds {sym} (not opened by today's run)")
+        run.problem(f"not entering {sym}: the account already holds {sym} (not opened by today's run)", category="existing_position")
         return {"status": "refused"}
     open_orders = [o for o in run.deps.broker.list_open_orders() if o.get("symbol") == sym]
     if open_orders:
         run.save(phase="done", outcome="refused", signal_bar=signal_bar.ts.isoformat())
-        run.problem(f"not entering {sym}: open orders for {sym} already exist")
+        run.problem(f"not entering {sym}: open orders for {sym} already exist", category="existing_order")
         return {"status": "refused"}
     cash = min(cfg.budget, float(acct.get("cash", 0)))
     if acct.get("non_marginable_buying_power") is not None:
@@ -534,7 +538,7 @@ def _enter(run: Run, signal_bar: MinuteBar) -> dict:
     qty = _floor(size_position(limit, s["or_low"], cash, cfg.loss_limit, cfg.costs), 6)
     if qty <= 0 or qty * limit < 1.0:
         run.save(phase="done", outcome="too_small", signal_bar=signal_bar.ts.isoformat())
-        run.problem(f"not entering {sym}: position would be under $1 (cash ${cash:.2f})")
+        run.problem(f"not entering {sym}: position would be under $1 (cash ${cash:.2f})", category="insufficient_cash")
         return {"status": "too_small"}
     cid = client_id(run.day, sym, "entry")
     order = {"symbol": sym, "side": "buy", "type": "limit", "limit_price": f"{limit:.2f}",
@@ -563,11 +567,11 @@ def _enter(run: Run, signal_bar: MinuteBar) -> dict:
         # No POST was attempted, unlike a broker error with unknown outcome.
         run.save(phase="done", outcome="entry_not_sent", unsent_entry_cid=cid,
                  entry_cid=None, entry_submitted_at=None, block_reason=str(exc))
-        run.problem(f"entry for {sym} not sent: {exc}")
+        run.problem(f"entry for {sym} not sent: {exc}", category="entry_refused")
         return {"status": "blocked_before_submit", "reason": str(exc)}
     except AlpacaError as exc:
         run.problem(f"entry submit for {sym} failed with an error ({exc}); Alpaca may still have accepted "
-                    f"it. Reconciling {cid} every minute; exits and the flat check treat it as possibly filled.")
+                    f"it. Reconciling {cid} every minute; exits and the flat check treat it as possibly filled.", category="entry_uncertain")
         return {"status": "entry_unknown"}
     run.save(entry_order_id=res.get("id"))
     for _ in range(10):  # usually fills at once; protect it in the same run if so
@@ -603,7 +607,7 @@ def _place_stop(run: Run, qty: float) -> dict:
     run.save(stop_order_id=res.get("id"))
     status = _status(res)
     if status in DEAD_STATUSES:
-        run.problem(f"stop order for {sym} was {status}; selling at market now")
+        run.problem(f"stop order for {sym} was {status}; selling at market now", category="stop_failed")
         return _exit_now(run, why="stop order not accepted")
     return {"status": "in_position"}
 
@@ -620,7 +624,7 @@ def _exit_now(run: Run, why: str) -> dict:
     if snap is None:
         run.save(exit_pending=why)
         run.problem(f"the strategy's own {sym} shares can't be confirmed (entry lookup failed); NOT cancelling "
-                    "the stop or selling. The next monitor/exit run and the flat check retry.")
+                    "the stop or selling. The next monitor/exit run and the flat check retry.", category="position_unknown")
         return {"status": "unconfirmed_ownership"}
     ok_e, entry = run.cancel_confirmed(s.get("entry_cid"))
     ok_s, stop = run.cancel_confirmed(s.get("stop_cid"))
@@ -629,7 +633,7 @@ def _exit_now(run: Run, why: str) -> dict:
                    for c, ok, o in ((s.get("entry_cid"), ok_e, entry), (s.get("stop_cid"), ok_s, stop)) if not ok]
         run.save(exit_pending=why)
         run.problem(f"could not confirm that {', '.join(pending)} is cancelled; NOT selling {sym} while it may "
-                    "still be working. The next monitor/exit run and the flat check retry.")
+                    "still be working. The next monitor/exit run and the flat check retry.", category="cancel_unknown")
         return {"status": "cancel_pending"}
     _record_fill(run, entry)
     qty = run.owned_qty(snap, stop)
@@ -692,7 +696,7 @@ def _manage_entry(run: Run) -> dict:
     # Rejected/cancelled/expired, or still open after the timeout: final size only once terminal.
     ok, o = run.cancel_confirmed(cid)
     if not ok:
-        run.problem(f"could not confirm that entry {cid} is cancelled; not sizing the stop yet (retrying next minute)")
+        run.problem(f"could not confirm that entry {cid} is cancelled; not sizing the stop yet (retrying next minute)", category="cancel_unknown")
         return {"status": "cancel_pending"}
     filled = _record_fill(run, o)
     if filled > 0:
@@ -703,7 +707,7 @@ def _manage_entry(run: Run) -> dict:
         run.note(f"entry limit for {sym} did not fill in {run.cfg.entry_fill_timeout}; cancelled, no trade today")
         return {"status": "entry_unfilled"}
     run.save(phase="done", outcome="entry_" + status)
-    run.problem(f"entry order for {sym} was {status} with nothing filled; no trade today")
+    run.problem(f"entry order for {sym} was {status} with nothing filled; no trade today", category="entry_unfilled")
     return {"status": "entry_failed"}
 
 
@@ -720,7 +724,7 @@ def _entry_unknown(run: Run) -> dict:
         run.problem(f"entry order {cid} is not visible at Alpaca; the account holds {held:g} {sym}. "
                     + ("These shares can't be proven to be the strategy's, so they are NOT sold or protected; "
                        "check the Alpaca paper dashboard. " if held > 0 else "")
-                    + "No other entry today; reconciling every run.")
+                    + "No other entry today; reconciling every run.", category="entry_missing")
     return {"status": "entry_unknown", "held": held}
 
 
@@ -734,13 +738,13 @@ def _manage_position(run: Run) -> dict:
         if not s.get("stop_unknown_alerted"):
             run.save(stop_unknown_alerted=True)
             run.problem(f"stop order {s['stop_cid']} is not visible at Alpaca; treating it as possibly working. "
-                        "Not replacing it or selling; retrying every run.")
+                        "Not replacing it or selling; retrying every run.", category="stop_missing")
         return {"status": "stop_unknown"}
     status = _status(stop)
     if status == "filled":
         return _finish_stopped(run, stop)
     if status in DEAD_STATUSES:
-        run.problem(f"stop order for {s['symbol']} is {status} while the position is open; selling at market")
+        run.problem(f"stop order for {s['symbol']} is {status} while the position is open; selling at market", category="stop_failed")
         return _exit_now(run, why=f"stop order {status}")
     return {"status": "holding"}
 
@@ -752,7 +756,7 @@ def _check_exiting(run: Run) -> dict:
         return _finish_exit(run, o)
     if o is None or _status(o) in DEAD_STATUSES:
         run.problem(f"exit order {s['exit_cid']} is {_status(o) if o else 'not visible'}; "
-                    "the flat check will cancel, close and alert")
+                    "the flat check will cancel, close and alert", category="exit_uncertain")
     return {"status": "exiting"}
 
 
@@ -792,7 +796,7 @@ def do_monitor(run: Run) -> dict:
             if b.ts != latest:
                 run.save(phase="done", outcome="missed_entry", last_bar=b.ts.isoformat())
                 run.problem(f"{sym} signalled at {b.ts:%H:%M} but this run is at {run.minute:%H:%M}; "
-                            "the backtest would have filled a minute after the signal, so no entry today")
+                            "the backtest would have filled a minute after the signal, so no entry today", category="late_signal")
                 return {"status": "missed_entry"}
             run.save(last_bar=b.ts.isoformat())
             return _enter(run, b)
@@ -848,13 +852,13 @@ def do_flat_check(run: Run) -> dict:
                     + ("Nothing was sold or cancelled (any recorded stop is left in place) because the shares "
                        "can't be proven to be the strategy's: check the Alpaca paper dashboard and close them "
                        "yourself if they are. " if held > 0 else "Recorded as not placed. ")
-                    + "Check the Alpaca paper order history.")
+                    + "Check the Alpaca paper order history.", category="entry_missing")
         return {"status": "unknown_exposure" if held > 0 else "flat", "entry": "not_visible"}
     snap = run.ownership_snapshot()   # before cancelling anything
     if snap is None:
         run.deps.metric("FlatCheckExposure")
         run.problem(f"the strategy's own {sym} shares can't be confirmed (entry lookup failed); NOT cancelling the "
-                    "stop or sending any sale. A later flat-check delivery retries; check the Alpaca paper dashboard.")
+                    "stop or sending any sale. A later flat-check delivery retries; check the Alpaca paper dashboard.", category="position_unknown")
         return {"status": "unconfirmed_ownership"}
     stop_final = None
     prefix = f"{ORDER_PREFIX}-{run.day.isoformat()}-"
@@ -887,11 +891,11 @@ def do_flat_check(run: Run) -> dict:
             elif before is not None and _status(before) in OPEN_STATUSES:
                 cancelled.append(cid)   # working but missing from the open-orders list
     if cancelled:
-        run.problem(f"flat check cancelled {len(cancelled)} open strategy order(s): {', '.join(cancelled)}")
+        run.problem(f"flat check cancelled {len(cancelled)} open strategy order(s): {', '.join(cancelled)}", category="flat_cancelled")
     if unconfirmed:
         run.deps.metric("FlatCheckExposure")
         run.problem(f"could not confirm that {', '.join(unconfirmed)} is no longer working; NOT sending a sale "
-                    f"that could compete with it. Check {sym} orders and position in the Alpaca paper dashboard now.")
+                    f"that could compete with it. Check {sym} orders and position in the Alpaca paper dashboard now.", category="cancel_unknown")
         return {"status": "cancel_pending", "unconfirmed": unconfirmed}
     # The strategy's recorded exit sale, looked up by its ID (the open-orders list
     # may omit it). If it is working, it IS the sale: never add another.
@@ -912,14 +916,14 @@ def do_flat_check(run: Run) -> dict:
                 run.deps.metric("FlatCheckExposure")
                 run.problem(f"exit {exit_cid} is not visible and only {remaining:g} of its {saved_qty:g} {sym} are "
                             "still held; NOT resending a stale sale or sending another. Close the remaining "
-                            "shares in the Alpaca paper dashboard.")
+                            "shares in the Alpaca paper dashboard.", category="exit_uncertain")
                 return {"status": "stale_exit", "symbol": sym, "qty": remaining}
             exit_order = run.recorded_order("exit")   # identical order; Alpaca rejects a duplicate ID
             if exit_order is None:
                 run.deps.metric("FlatCheckExposure")
                 run.problem(f"exit {exit_cid} is not visible and the resend was not confirmed (resend not "
                             "confirmed); NOT sending any other sale. A later flat-check delivery retries; "
-                            f"check {sym} in the Alpaca paper dashboard.")
+                            f"check {sym} in the Alpaca paper dashboard.", category="exit_uncertain")
                 return {"status": "cancel_pending", "unconfirmed": [f"{exit_cid} (not visible)"]}
             resent = True
             run.log("exit_resent", client_order_id=exit_cid, status=_status(exit_order))
@@ -933,7 +937,7 @@ def do_flat_check(run: Run) -> dict:
                         + f" (status {exit_order.get('status')}). {held:g} {sym} still held; the market is closed, "
                         "so it may fill at the next open. " + _manual_close_hint(exit_cid)
                         + (f". NOTE: it sells {sells:g} but the strategy holds only {held:g}"
-                           if sells > held + 1e-9 else ""))
+                           if sells > held + 1e-9 else ""), category="overnight_exposure")
             return {"status": "exit_resent" if resent else "exit_queued", "symbol": sym, "qty": held}
     if s.get("entry_cid"):
         _record_fill(run, run.order_by_cid(s["entry_cid"]))
@@ -954,13 +958,13 @@ def do_flat_check(run: Run) -> dict:
                 run.deps.metric("FlatCheckExposure")
                 run.problem(f"sale {flat_cid} is not visible and only {remaining:g} of its {saved_qty:g} {sym} are "
                             "still held; NOT resending a stale sale or sending another. Close the remaining "
-                            "shares in the Alpaca paper dashboard.")
+                            "shares in the Alpaca paper dashboard.", category="exit_uncertain")
                 return {"status": "stale_flatten", "symbol": sym, "qty": remaining}
             res = run.recorded_order("flatten")   # identical order; Alpaca rejects a duplicate ID
             if res is None:
                 run.deps.metric("FlatCheckExposure")
                 run.problem(f"sale {flat_cid} for {sym} still can't be confirmed; NOT sending another. "
-                            + _manual_close_hint(flat_cid))
+                            + _manual_close_hint(flat_cid), category="exit_uncertain")
                 return {"status": "flatten_unknown"}
         run.save(phase="done", outcome="left_overnight", flatten_order_id=res.get("id"))
         return {"status": "flatten_submitted", "order_status": res.get("status")}
@@ -973,12 +977,12 @@ def do_flat_check(run: Run) -> dict:
         run.deps.metric("FlatCheckExposure")
         if res is None:
             run.problem(f"{sym}: {exposure:g} sh still held after the close and the sale {cid} could not be "
-                        "confirmed. " + _manual_close_hint(cid))
+                        "confirmed. " + _manual_close_hint(cid), category="overnight_exposure")
             return {"status": "flatten_unknown", "symbol": sym, "qty": exposure}
         run.save(phase="done", outcome="left_overnight", flatten_order_id=res.get("id"))
         run.problem(f"{sym}: {exposure:g} sh still held after the close. Submitted sale {cid} (status "
                     f"{res.get('status')}); the market is closed, so it may fill at the next open. "
-                    + _manual_close_hint(cid))
+                    + _manual_close_hint(cid), category="overnight_exposure")
         return {"status": "exposure", "symbol": sym, "qty": exposure}
     if s and s.get("phase") != "done":
         run.save(phase="done", outcome=s.get("outcome") or "flat")
@@ -995,7 +999,7 @@ def do_missed_scan(run: Run) -> dict:
         return {"status": "ok"}
     run.deps.metric("ScanMissing")
     run.problem(f"no 09:45 scan was recorded for {run.day}; no trade will be placed today. "
-                "Check the worker's logs and the schedule delivery queue (do not replay old events).")
+                "Check the worker's logs and the schedule delivery queue (do not replay old events).", category="missed_scan")
     return {"status": "missing"}
 
 
@@ -1011,7 +1015,10 @@ def handle(event: Any, deps: Deps) -> dict:
         mode, sched = validate_event(event, now)
     except EventRejected as exc:
         deps.metric("EventRejected")
-        deps.notify("PaperPilot intraday: event rejected", [str(exc), "No action was taken."])
+        if deps.failure_report is not None:
+            deps.failure_report("unknown", "rejected_event", False)
+        else:
+            deps.notify("PaperPilot intraday: event rejected", [str(exc), "No action was taken."])
         return {"status": "rejected", "reason": str(exc)}
     run = Run(deps, mode, sched)
     if not is_session(run.day):
@@ -1031,8 +1038,11 @@ def handle(event: Any, deps: Deps) -> dict:
         if waited >= lock_wait:
             if mode != "monitor":
                 deps.metric("WorkerProblem")
-                deps.notify(f"PaperPilot intraday {mode} could not run",
-                            [f"Another run held the session lock for {lock_wait.seconds}s at {run.minute:%H:%M}."])
+                if deps.failure_report is not None:
+                    deps.failure_report(mode, "lock_busy", mode in {"exit", "flat_check"})
+                else:
+                    deps.notify(f"PaperPilot intraday {mode} could not run",
+                                [f"Another run held the session lock for {lock_wait.seconds}s at {run.minute:%H:%M}."])
             return {"status": "lock_busy"}
         deps.sleep(1.0)
         waited += timedelta(seconds=1)
@@ -1042,13 +1052,25 @@ def handle(event: Any, deps: Deps) -> dict:
         run.check_account()
         result = HANDLERS[mode](run)
     except (PaperOnlyError, AlpacaError) as exc:
-        run.problem(f"{type(exc).__name__}: {exc}")
+        run.problem(f"{type(exc).__name__}: {exc}", category="paper_only" if isinstance(exc, PaperOnlyError) else "broker")
         result = {"status": "error", "error": str(exc)}
     finally:
         deps.store.release_lock(run.day, run.run_id)
     if run.problems:
         deps.metric("WorkerProblem")
-    if run.problems or run.notes:
+    if run.problems and deps.failure_report is not None:
+        critical_categories = {"order_submit", "entry_uncertain", "stop_failed", "position_unknown",
+                               "cancel_unknown", "entry_missing", "stop_missing", "exit_uncertain",
+                               "overnight_exposure", "paper_only"}
+        # Critical incidents get first use of the remaining invocation time.
+        for category in sorted(run.problem_categories, key=lambda c: (c not in critical_categories, c)):
+            deps.failure_report(mode, category, mode in {"exit", "flat_check"} or category in critical_categories)
+    elif deps.failure_recover is not None and result.get("status") in {
+        "picked", "no_pick", "flat", "exited", "stopped", "ok",
+    }:
+        # A quiet poll/no_scan/unknown exposure is NOT proof of recovery.
+        deps.failure_recover(mode)
+    if (run.problems and deps.failure_report is None) or (run.notes and not run.problems):
         subject = f"PaperPilot intraday {mode} {run.minute:%H:%M}: " + (
             "NEEDS ATTENTION" if run.problems else result.get("status", "ok"))
         deps.notify(subject, [f"Session {run.day} (Alpaca PAPER), run {run.run_id}", "",

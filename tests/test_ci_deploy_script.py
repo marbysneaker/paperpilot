@@ -248,3 +248,20 @@ def test_agent_stack_with_other_operator_code_stops(tmp_path):
     r, log = run_agent(tmp_path / "run", "deploy", {**AGENT_ENV, "FAKE_OPERATOR_SRC": str(src)})
     assert r.returncode == 1 and "differs from paperpilot/agent_operator" in r.stdout
     assert "execute-change-set" not in log
+
+@pytest.mark.parametrize("order,ok", [
+    ("PaperPilot PaperPilotIntradayWorker", True),
+    ("PaperPilotIntradayWorker PaperPilot", False),
+    ("PaperPilot", False),
+    ("PaperPilotIntradayWorker", False),
+    ("PaperPilotIntradayWorker PaperPilot PaperPilotIntradayWorker", False),
+])
+def test_pp57_migration_requires_daily_before_worker(tmp_path, order, ok):
+    statuses = {"PaperPilot": "UPDATE_COMPLETE", "PaperPilotIntradayWorker": "UPDATE_COMPLETE"}
+    diffs = {"PaperPilot": (FIXTURES / "cdk_diff" / "pp57_daily.txt").read_text(encoding="utf-8"),
+             "PaperPilotIntradayWorker": (FIXTURES / "cdk_diff" / "pp57_worker.txt").read_text(encoding="utf-8")}
+    r, log = run(tmp_path, "diff", {"DEPLOY_STACKS": order}, statuses=statuses, diffs=diffs)
+    assert (r.returncode == 0) == ok, r.stdout + r.stderr
+    assert "execute-change-set" not in log
+    if not ok:
+        assert "PP-57 failure-budget migration requires" in r.stderr

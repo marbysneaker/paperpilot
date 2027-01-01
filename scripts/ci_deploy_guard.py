@@ -38,6 +38,10 @@ Allowed automatically, and nothing else:
   never `destroy`). With that pair, the worker's `EventInvokeConfig` may be replaced
   only because its `Qualifier` moves from the old version to the new one, and the
   `PaperWorkerVersion` output may follow the new version.
+- One-time PP-57 failure notification budget migration: exact reviewed new table,
+  private retained queue and alarm, scoped grants and SNS-to-SQS destination
+  change. The full previous/proposed template comparison and ordinary code/version
+  checks must both pass; no other change, partial migration, or repeat allowed.
 - On `PaperPilotIntradayWorker` only, adding the scanner heartbeat alarm
   (`ScheduleHeartbeatAlarm`): an `Add`, never a change or removal, and in the
   template it must be exactly `HEARTBEAT_ALARM` below (metric math on the
@@ -62,7 +66,7 @@ the twelve bot schedules and two scheduler roles that the deploy variables name,
 freeze: a deny-everything policy that the budget action attaches automatically.
 
 Blocked, among everything else: any kill switch parameter, the Alpaca keys secret,
-any schedule, any IAM change, versions on the daily stack, an unpaired or deleted
+any schedule, IAM changes other than the exact PP-57 migration, versions on the daily stack, an unpaired or deleted
 version, any other added, removed or replaced resource, an empty section, and an
 empty, unreadable, truncated or mismatched diff or change set.
 """
@@ -337,12 +341,82 @@ def _resources(lines: list[str]) -> list[dict]:
     return out
 
 
+
+# PP-57: a one-time, exact infrastructure migration. Diff text is only a
+# preliminary shape check; the complete previous/proposed templates and concrete
+# change set below must match the reviewed delta before anything executes.
+ALERT_TABLE = "FailureAlertBudget6133FE1C"
+ALERT_QUEUE = "WorkerExecutionFailures65CF7499"
+ALERT_QUEUE_POLICY = "WorkerExecutionFailuresPolicy808D4C30"
+ALERT_QUEUE_ALARM = "WorkerExecutionFailureQueueAlarm17B6F402"
+ALERT_LATEST_CONFIG = "WorkerEventInvokeConfig3C332003"
+ALERT_ROLE_POLICY = {
+    "PaperPilot": ("WeeklyPaperTradeServiceRoleDefaultPolicy9491B523",
+                   "PaperPilot/WeeklyPaperTrade/ServiceRole/DefaultPolicy"),
+    "PaperPilotIntradayWorker": ("WorkerServiceRoleDefaultPolicyAE71B5FA",
+                                 "PaperPilotIntradayWorker/Worker/ServiceRole/DefaultPolicy"),
+}
+ALERT_ADDITIONS = {
+    "PaperPilot": {ALERT_TABLE: ("AWS::DynamoDB::Table", "PaperPilot/FailureAlertBudget")},
+    "PaperPilotIntradayWorker": {
+        ALERT_QUEUE: ("AWS::SQS::Queue", "PaperPilotIntradayWorker/WorkerExecutionFailures"),
+        ALERT_QUEUE_POLICY: ("AWS::SQS::QueuePolicy", "PaperPilotIntradayWorker/WorkerExecutionFailures/Policy"),
+        ALERT_QUEUE_ALARM: ("AWS::CloudWatch::Alarm", "PaperPilotIntradayWorker/WorkerExecutionFailureQueueAlarm"),
+    },
+}
+ALERT_TOPIC = {"Ref": "Notifications87298708"}
+ALERT_QUEUE_ARN = {"Fn::GetAtt": [ALERT_QUEUE, "Arn"]}
+ALERT_TABLE_SHAPE = {
+    "Type": "AWS::DynamoDB::Table",
+    "Properties": {"AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}],
+                   "BillingMode": "PAY_PER_REQUEST", "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
+                   "PointInTimeRecoverySpecification": {"PointInTimeRecoveryEnabled": True},
+                   "TableName": "paperpilot-failure-alert-budget",
+                   "TimeToLiveSpecification": {"AttributeName": "expires_at", "Enabled": True}},
+    "UpdateReplacePolicy": "Retain", "DeletionPolicy": "Retain",
+}
+ALERT_QUEUE_SHAPE = {"Type": "AWS::SQS::Queue",
+                     "Properties": {"MessageRetentionPeriod": 1209600, "SqsManagedSseEnabled": True},
+                     "UpdateReplacePolicy": "Retain", "DeletionPolicy": "Retain"}
+ALERT_POLICY_SHAPE = {
+    "Type": "AWS::SQS::QueuePolicy",
+    "Properties": {"PolicyDocument": {"Statement": [
+        {"Action": "sqs:*", "Condition": {"Bool": {"aws:SecureTransport": "false"}},
+         "Effect": "Deny", "Principal": {"AWS": "*"}, "Resource": ALERT_QUEUE_ARN}],
+        "Version": "2012-10-17"}, "Queues": [{"Ref": ALERT_QUEUE}]},
+}
+ALERT_ALARM_SHAPE = {
+    "Type": "AWS::CloudWatch::Alarm",
+    "Properties": {"AlarmActions": [ALERT_TOPIC],
+        "AlarmDescription": "PaperPilot worker execution failures are retained; inspect, never replay",
+        "ComparisonOperator": "GreaterThanOrEqualToThreshold",
+        "Dimensions": [{"Name": "QueueName", "Value": {"Fn::GetAtt": [ALERT_QUEUE, "QueueName"]}}],
+        "EvaluationPeriods": 1, "MetricName": "ApproximateNumberOfMessagesVisible",
+        "Namespace": "AWS/SQS", "Period": 60, "Statistic": "Maximum",
+        "Threshold": 1, "TreatMissingData": "notBreaching"},
+}
+ALERT_SHAPES = {ALERT_TABLE: ALERT_TABLE_SHAPE, ALERT_QUEUE: ALERT_QUEUE_SHAPE,
+                ALERT_QUEUE_POLICY: ALERT_POLICY_SHAPE, ALERT_QUEUE_ALARM: ALERT_ALARM_SHAPE}
+
+
+def _alert_diff_candidate(stack, sections):
+    additions = ALERT_ADDITIONS.get(stack, {})
+    if not additions:
+        return False
+    resources = _resources(sections.get("Resources", []))
+    return all(sum(r.get("logical") == logical and r.get("type") == kind
+                   and r.get("path") == path and r.get("op") == "+"
+                   and not r.get("flag") and not r.get("unparsed") for r in resources) == 1
+               for logical, (kind, path) in additions.items())
+
+
 def _diff_problems(stack: str, rules: dict, sections: dict[str, list[str]]) -> list[str]:
     found: list[str] = []
     versions_added: list[dict] = []
     versions_removed: list[dict] = []
     configs: list[dict] = []
     env_migration = False
+    alert_migration = _alert_diff_candidate(stack, sections)
     version_output_moved = False
     for r in _resources(sections.get("Resources", [])):
         if r["type"] is None:
@@ -352,8 +426,29 @@ def _diff_problems(stack: str, rules: dict, sections: dict[str, list[str]]) -> l
             found.append(f"{stack}: unrecognised diff line under {r['line']}: {r['unparsed'][0]}")
             continue
         rtype, op, line = r["type"], r["op"], r["line"]
+        # A template-only diff can omit the old construct path. Only for
+        # this exact migration, recognize the complete old version logical ID
+        # followed by orphan; the final guard verifies retention and the pair.
+        if (alert_migration and stack == "PaperPilotIntradayWorker"
+                and rtype == "AWS::Lambda::Version" and op == "-"
+                and rules["version_id"].fullmatch(r["path"])
+                and r["logical"] == "orphan" and not r["flag"] and not r["props"] and not r["body"]):
+            r = dict(r, logical=r["path"], path=rules["version_path"], flag="orphan")
         names = {name for _, name, _ in r["props"]}
-        if rtype in PROTECTED_TYPES:
+        if alert_migration and r["logical"] in ALERT_ADDITIONS[stack]:
+            kind, path = ALERT_ADDITIONS[stack][r["logical"]]
+            if rtype != kind or r["path"] != path or op != "+" or r["flag"]:
+                found.append(f"{stack}: unexpected failure-budget addition: {line}")
+        elif alert_migration and r["logical"] == ALERT_ROLE_POLICY[stack][0]:
+            if (rtype != "AWS::IAM::Policy" or op != "~" or names != {"PolicyDocument"}
+                    or r["path"] != ALERT_ROLE_POLICY[stack][1] or REPLACE_FLAG.search(r["flag"])):
+                found.append(f"{stack}: unexpected failure-budget policy change: {line}")
+        elif alert_migration and stack == "PaperPilotIntradayWorker" and r["logical"] == ALERT_LATEST_CONFIG:
+            if (rtype != "AWS::Lambda::EventInvokeConfig" or op != "~"
+                    or r["path"] != f"{stack}/Worker/EventInvokeConfig"
+                    or names != {"DestinationConfig"} or REPLACE_FLAG.search(r["flag"])):
+                found.append(f"{stack}: unexpected failure destination change: {line}")
+        elif rtype in PROTECTED_TYPES:
             found.append(f"{stack}: changes {PROTECTED_TYPES[rtype]}: {line}")
         elif rtype == "AWS::Lambda::Version" and op in "+-":
             (versions_added if op == "+" else versions_removed).append(r)
@@ -390,7 +485,7 @@ def _diff_problems(stack: str, rules: dict, sections: dict[str, list[str]]) -> l
         body = "\n".join(c["body"])
         if c["path"] != rules.get("config_path") or c["logical"] != rules.get("config_id"):
             found.append(f"{stack}: changes a Lambda retry setting that isn't the worker's: {line}")
-        elif names != {"Qualifier"}:
+        elif names != {"Qualifier"} and not (alert_migration and names == {"Qualifier", "DestinationConfig"}):
             found.append(f"{stack}: changes the worker's retry or failure settings: {line}")
         elif pair is None:
             found.append(f"{stack}: moves the worker's retry settings without a new worker version: {line}")
@@ -471,7 +566,12 @@ def problems(stack: str, diff: str, account: str | None = None) -> list[str]:
         return found + _dashboard_diff_problems(stack, sections)
     if rules.get("agent"):
         return found + _agent_diff_problems(stack, sections)
+    alert_migration = _alert_diff_candidate(stack, sections)
     for name in sorted(sections):
+        if alert_migration and name in {"IAM Statement Changes", "IAM Policy Changes"} and sections[name]:
+            # Preliminary diff only; full exact-policy delta checked from the
+            # prepared change set and prior template before execution.
+            continue
         if name in REVIEW_SECTIONS:
             found.append(f"{stack}: the diff has {name}, which need a reviewed deploy")
         elif not sections[name]:
@@ -693,6 +793,178 @@ def _safe_change_details(change_set: object) -> None:
         print("Change-set detail:", json.dumps(summary, sort_keys=True))
 
 
+
+def _alert_migration_projection(stack, change_set, template, previous_template, previous_stack, account):
+    """Return normalized inputs only after validating every actual migration delta.
+
+    The normalized template and change set then pass the original code/version
+    guard again. Never authorize partial, repeated or unrelated migrations.
+    """
+    additions = ALERT_ADDITIONS.get(stack, {})
+    if not additions or not isinstance(template, dict) or not isinstance(template.get("Resources"), dict):
+        return None
+    new = template["Resources"]
+    old = previous_template.get("Resources") if isinstance(previous_template, dict) else None
+    # Detect from actual template and changes, not a user-controlled flag.
+    listed = {i.get("ResourceChange", {}).get("LogicalResourceId") for i in change_set["Changes"]
+              if isinstance(i, dict) and isinstance(i.get("ResourceChange"), dict)
+              and i["ResourceChange"].get("Action") == "Add"}
+    candidate = bool(set(additions) & listed) or (isinstance(old, dict)
+                 and any(logical in new and logical not in old for logical in additions))
+    if not candidate:
+        return None
+    def require(ok, reason):
+        if not ok:
+            raise ValueError(reason)
+
+    require(isinstance(old, dict) and account and re.fullmatch(r"\d{12}", account)
+            and _same_parameters(change_set, previous_stack), "previous template, account and identical parameters required")
+    require(not (set(additions) & set(old)) and set(additions) <= set(new), "must add all new alert resources once")
+    require(not template.get("Transform") and not previous_template.get("Transform"), "transforms prohibited")
+    projected = json.loads(json.dumps(template))
+    resources = projected["Resources"]
+    projected_changes = []
+    removed = set()
+
+    for logical, (kind, path) in additions.items():
+        resource = dict(resources[logical])
+        metadata = resource.pop("Metadata", None)
+        require(metadata is None or metadata == {"aws:cdk:path": f"{path}/Resource"},
+                "unexpected metadata on alert resource")
+        require(resource == ALERT_SHAPES[logical], "alert resource is not exactly the reviewed shape")
+        resources.pop(logical)
+
+    policy_id = ALERT_ROLE_POLICY[stack][0]
+    old_policy, new_policy = old.get(policy_id), resources.get(policy_id)
+    require(isinstance(old_policy, dict) and isinstance(new_policy, dict)
+            and old_policy.get("Type") == new_policy.get("Type") == "AWS::IAM::Policy", "missing worker policy")
+    old_policy_copy, new_policy_copy = json.loads(json.dumps(old_policy)), json.loads(json.dumps(new_policy))
+    before = old_policy_copy["Properties"]["PolicyDocument"].pop("Statement")
+    after = new_policy_copy["Properties"]["PolicyDocument"].pop("Statement")
+    require(isinstance(before, list) and isinstance(after, list) and old_policy_copy == new_policy_copy,
+            "worker policy may only add exact statements")
+    if stack == "PaperPilot":
+        table_arn = {"Fn::GetAtt": [ALERT_TABLE, "Arn"]}
+        expected = [{"Action": ["dynamodb:GetItem", "dynamodb:PutItem"], "Effect": "Allow", "Resource": table_arn}]
+    else:
+        table_arn = {"Fn::Join": ["", ["arn:", {"Ref": "AWS::Partition"},
+                     f":dynamodb:{REGION}:{account}:table/paperpilot-failure-alert-budget"]]}
+        expected = [
+            {"Action": ["dynamodb:GetItem", "dynamodb:PutItem"], "Effect": "Allow", "Resource": table_arn},
+            {"Action": ["sqs:SendMessage", "sqs:GetQueueAttributes", "sqs:GetQueueUrl"],
+             "Effect": "Allow", "Resource": ALERT_QUEUE_ARN},
+        ]
+    canonical = lambda v: json.dumps(v, sort_keys=True, separators=(",", ":"))
+    require(sorted(map(canonical, after)) == sorted(map(canonical, before + expected)),
+            "worker policy delta is not exactly the dedicated table/queue grants")
+    resources[policy_id] = old_policy
+
+    config_id = STACKS[stack].get("config_id")
+    configs = {ALERT_LATEST_CONFIG, config_id} if stack == "PaperPilotIntradayWorker" else set()
+    for logical in configs:
+        before_config, after_config = old.get(logical), resources.get(logical)
+        require(isinstance(before_config, dict) and isinstance(after_config, dict)
+                and before_config.get("Type") == after_config.get("Type") == "AWS::Lambda::EventInvokeConfig",
+                "missing worker failure destination")
+        bp, ap = before_config["Properties"], after_config["Properties"]
+        require(bp.get("DestinationConfig") == {"OnFailure": {"Destination": ALERT_TOPIC}}
+                and ap.get("DestinationConfig") == {"OnFailure": {"Destination": ALERT_QUEUE_ARN}},
+                "only SNS-to-dedicated-SQS failure destination migration allowed")
+        require(bp.get("FunctionName") == ap.get("FunctionName") == {"Ref": WORKER_FN}
+                and bp.get("MaximumRetryAttempts") == ap.get("MaximumRetryAttempts") == 0
+                and bp.get("MaximumEventAgeInSeconds") == ap.get("MaximumEventAgeInSeconds") == 60,
+                "worker retry/age/function settings must remain unchanged")
+        ap["DestinationConfig"] = bp["DestinationConfig"]
+        if logical == ALERT_LATEST_CONFIG:
+            require(before_config == after_config and bp.get("Qualifier") == "$LATEST", "latest retry config changed")
+
+    for item in change_set["Changes"]:
+        rc = item.get("ResourceChange") if isinstance(item, dict) else None
+        require(isinstance(rc, dict) and item.get("Type") == "Resource"
+                and not rc.get("ChangeSetId") and not item.get("ChangeSetId"), "unrecognized or nested change")
+        logical = rc.get("LogicalResourceId")
+        if logical in additions:
+            require(logical not in removed and rc.get("Action") == "Add"
+                    and rc.get("ResourceType") == additions[logical][0]
+                    and rc.get("Replacement") in (None, "", "False")
+                    and not rc.get("Details") and not rc.get("PolicyAction"),
+                    "alert resources must be new additions")
+            removed.add(logical)
+            continue
+        if logical == policy_id or logical in configs:
+            require(logical not in removed and rc.get("Action") == "Modify"
+                    and set(rc.get("Scope") or []) == {"Properties"}, "invalid or repeated alert migration modification")
+            names = {"PolicyDocument"} if logical == policy_id else {"DestinationConfig"}
+            if logical == config_id:
+                names.add("Qualifier")
+            attrs, actual, _ = _targets(rc.get("Details") or [])
+            require(attrs == {"Properties"} and actual == names, "unexpected migration property change")
+            require(rc.get("ResourceType") == ("AWS::IAM::Policy" if logical == policy_id
+                                               else "AWS::Lambda::EventInvokeConfig"), "wrong resource type")
+            if logical != config_id:
+                require(rc.get("Replacement") == "False", "no replacement of policy or latest config")
+            removed.add(logical)
+            if logical == config_id:
+                # Preserve the qualifier change for the existing version-pair guard.
+                item = json.loads(json.dumps(item))
+                item["ResourceChange"]["Details"] = [d for d in item["ResourceChange"]["Details"]
+                                                     if d["Target"].get("Name") == "Qualifier"]
+                projected_changes.append(item)
+            continue
+        projected_changes.append(item)
+    require(removed == set(additions) | {policy_id} | configs, "all reviewed migration changes must be present")
+
+    # No extra template edits, even if the change-set summary failed to list one.
+    # Preserve the actual version pair/qualifier for the ordinary guard.
+    old_compare = json.loads(json.dumps(previous_template))
+    new_compare = json.loads(json.dumps(projected))
+    o, n = old_compare["Resources"], new_compare["Resources"]
+    fn = next(iter(STACKS[stack]["functions"].values()))
+    require(o[fn]["Properties"].get("Code") != n[fn]["Properties"].get("Code"), "migration requires new worker code")
+    fn_changes = [item["ResourceChange"] for item in projected_changes
+                  if item["ResourceChange"].get("LogicalResourceId") == fn]
+    require(len(fn_changes) == 1 and fn_changes[0].get("Action") == "Modify"
+            and fn_changes[0].get("ResourceType") == "AWS::Lambda::Function"
+            and _targets(fn_changes[0].get("Details") or [])[1] == {"Code"},
+            "migration needs one real code-change entry")
+    for rs in (o, n):
+        r = rs[fn]
+        r["Properties"].pop("Code")
+        for key in ASSET_METADATA:
+            if isinstance(r.get("Metadata"), dict):
+                r["Metadata"].pop(key, None)
+        if r.get("Metadata") == {}:
+            r.pop("Metadata")
+    if o.get("CDKMetadata") != n.get("CDKMetadata"):
+        require(_metadata_only(o.get("CDKMetadata"), n.get("CDKMetadata")), "unexpected CDK metadata edit")
+        n["CDKMetadata"] = o["CDKMetadata"]
+    if config_id:
+        old_versions = [k for k, r in o.items() if r.get("Type") == "AWS::Lambda::Version"]
+        new_versions = [k for k, r in n.items() if r.get("Type") == "AWS::Lambda::Version"]
+        require(len(old_versions) == len(new_versions) == 1 and old_versions != new_versions,
+                "migration requires a fresh worker version and retention of the old one")
+        ov, nv = old_versions[0], new_versions[0]
+        require(STACKS[stack]["version_id"].fullmatch(ov) and STACKS[stack]["version_id"].fullmatch(nv),
+                "unexpected worker version ID")
+        require(o[ov] == n[nv] and o[ov].get("DeletionPolicy") == "Retain",
+                "worker version resource settings changed")
+        n.pop(nv)
+        n[ov] = o[ov]
+        oq, nq = {"Fn::GetAtt": [ov, "Version"]}, {"Fn::GetAtt": [nv, "Version"]}
+        require(o[config_id]["Properties"]["Qualifier"] == oq and n[config_id]["Properties"]["Qualifier"] == nq,
+                "retry configuration must move to the new version")
+        n[config_id]["Properties"]["Qualifier"] = oq
+        require(old_compare["Outputs"]["PaperWorkerVersion"]["Value"] == oq
+                and new_compare["Outputs"]["PaperWorkerVersion"]["Value"] == nq,
+                "version output must follow the new worker version")
+        new_compare["Outputs"]["PaperWorkerVersion"]["Value"] = oq
+    require(old_compare == new_compare, "additional template changes are not allowed in the alert migration")
+    # The existing complete change-set guard checks code, version retention,
+    # qualifier movement, outputs and any dependent resources independently.
+    cs = dict(change_set, Changes=projected_changes)
+    return cs, projected
+
+
 def change_set_problems(stack: str, change_set: object, template: object = None,
                         account: str | None = None, previous_template: object = None,
                         previous_stack: object = None,
@@ -740,6 +1012,14 @@ def change_set_problems(stack: str, change_set: object, template: object = None,
         return _dashboard_change_set_problems(stack, changes, template, account, dashboard_tables)
     if rules.get("agent"):
         return _agent_change_set_problems(stack, changes, template, account, agent_expected)
+    try:
+        migration = _alert_migration_projection(stack, change_set, template, previous_template, previous_stack, account)
+    except (ValueError, KeyError, TypeError, AttributeError, IndexError) as exc:
+        return [f"{stack}: failure-alert migration refused ({type(exc).__name__}): " + (str(exc) if isinstance(exc, ValueError) else "malformed migration metadata")]
+    if migration is not None:
+        normalized_cs, normalized_template = migration
+        return change_set_problems(stack, normalized_cs, normalized_template, account,
+                                   previous_template, previous_stack, dashboard_tables, agent_expected)
 
     found: list[str] = []
     added: list[dict] = []

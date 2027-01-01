@@ -49,6 +49,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from paperpilot import paper
+from paperpilot.failure_alerts import FailureAlerts, TABLE_NAME as FAILURE_TABLE_NAME, exception_category
 from paperpilot.alpaca import (
     BASE_URL_VAR, KEY_ID_VAR, SECRET_VAR, AlpacaError, AlpacaPaperClient, PaperOnlyError,
     credentials_from_env,
@@ -274,12 +275,32 @@ class Deps:
     clock: Callable[[], datetime] = field(default=lambda: datetime.now(timezone.utc))
     client_factory: Callable = AlpacaPaperClient
     fetch_data: Callable[[str], int] | None = None  # writes CSV to the path; returns 0 on success
+    failure_alerts: FailureAlerts | None = None  # injected only; production always supplies it
 
 
-def build_deps() -> Deps:  # pragma: no cover - needs boto3 + AWS
+def _build_failure_alerts(env, clock=None, context=None):
+    time_left = (lambda: context.get_remaining_time_in_millis() / 1000.0) if (
+        context is not None and hasattr(context, "get_remaining_time_in_millis")) else None
+    try:
+        import boto3
+        from botocore.config import Config
+        one_shot = Config(retries={"total_max_attempts": 1}, connect_timeout=1, read_timeout=1)
+        sns = boto3.client("sns", config=one_shot)
+        table = boto3.resource("dynamodb", config=one_shot).Table(FAILURE_TABLE_NAME)
+        cw = boto3.client("cloudwatch", config=one_shot)
+        return FailureAlerts(table, lambda subject, message: sns.publish(
+            TopicArn=env["TOPIC_ARN"], Subject=subject, Message=message),
+            lambda name: cw.put_metric_data(Namespace=METRIC_NAMESPACE,
+                MetricData=[{"MetricName": name, "Value": 1.0, "Unit": "Count"}]), clock, time_left=time_left)
+    except Exception:
+        # Added notification-only services must never stop trading or exits.
+        return FailureAlerts(None, lambda *_: None, lambda *_: None, clock, time_left=time_left)
+
+
+def build_deps(context=None) -> Deps:  # pragma: no cover - needs boto3 + AWS
     import boto3
 
-    return Deps(
+    deps = Deps(
         ssm=boto3.client("ssm"),
         secrets=boto3.client("secretsmanager"),
         table=boto3.resource("dynamodb").Table(os.environ["TABLE_NAME"]),
@@ -287,6 +308,8 @@ def build_deps() -> Deps:  # pragma: no cover - needs boto3 + AWS
         cloudwatch=boto3.client("cloudwatch"),
         env=dict(os.environ),
     )
+    deps.failure_alerts = _build_failure_alerts(deps.env, deps.clock, context)
+    return deps
 
 
 def _metric(deps: Deps, name: str) -> None:
@@ -297,6 +320,18 @@ def _metric(deps: Deps, name: str) -> None:
 
 def _notify(deps: Deps, subject: str, lines: list[str]) -> None:
     deps.sns.publish(TopicArn=deps.env["TOPIC_ARN"], Subject=subject[:100], Message="\n".join(lines))
+
+
+def _failure(deps: Deps, mode: str, category: str, subject: str, lines: list[str], *, critical=False):
+    if deps.failure_alerts is not None:
+        deps.failure_alerts.report("daily", mode, category, critical=critical)
+    else:  # explicit injected legacy test deps, never the production builder
+        _notify(deps, subject, lines)
+
+
+def _recover(deps: Deps, mode: str):
+    if deps.failure_alerts is not None:
+        deps.failure_alerts.recover("daily", mode)
 
 
 def run_signal(deps: Deps) -> dict:
@@ -321,10 +356,12 @@ def run_signal(deps: Deps) -> dict:
 
     log.write("start", mode="scheduled", cadence=cadence, base_url=env.get(BASE_URL_VAR))
     expected_account = None
+    config_category = None
     try:
         budget = paper.positive_budget(env.get("BUDGET", str(paper.DEFAULT_BUDGET)))
         creds, expected_account = read_paper_secret(deps.secrets, env["SECRET_ID"], env.get(BASE_URL_VAR))
     except (ConfigError, PaperOnlyError, AlpacaError, argparse.ArgumentTypeError) as exc:
+        config_category = exception_category(exc) if isinstance(exc, (ConfigError, PaperOnlyError, AlpacaError)) else "config"
         log.write("refused_config", reason=str(exc))
         say(f"error: {exc}")
         outcome = paper.Outcome(paper.EXIT_CONFIG, "config", str(exc))
@@ -369,14 +406,21 @@ def run_signal(deps: Deps) -> dict:
     sig = outcome.signal
     subject = (f"PaperPilot {outcome.status.replace('_', ' ')}"
                + (f" for {cadence} signal {sig.signal_date}" if sig else ""))
-    _notify(deps, subject, [
+    notification_lines = [
         f"Run {run_id} at {now.astimezone(paper.NEW_YORK):%Y-%m-%d %H:%M} New York "
         f"(Alpaca PAPER, automatic mode, {cadence} signal)",
         "",
         *lines,
         "",
         f"Result: {outcome.status}" + ("" if ok else "  <-- needs attention"),
-    ])
+    ]
+    if ok:
+        _recover(deps, "trade")
+        _notify(deps, subject, notification_lines)
+    else:
+        category = config_category or outcome.status
+        _failure(deps, "trade", category, subject, notification_lines,
+                 critical=outcome.status in {"refused", "kill_switch_unreadable"})
     return {
         "status": outcome.status,
         "run_id": run_id,
@@ -401,21 +445,22 @@ def check_signal(deps: Deps) -> dict:
         # day's check decides whether to alert. Alerting now would be early.
         return {"status": "not_due", "signal_date": str(last), "next_session": str(nxt)}
     if signal_done(deps.table, last, cadence) is not None:
+        _recover(deps, "check")
         return {"status": "ok", "signal_date": str(last)}
     _metric(deps, "SignalRunMissing")
-    _notify(deps, f"PaperPilot MISSED {cadence} run for signal {last}", [
+    _failure(deps, "check", "missed_signal", f"PaperPilot MISSED {cadence} run for signal {last}", [
         f"No completed signal run is recorded for the session of {last}.",
         f"The order it would place targets the {nxt} 09:30 New York open.",
         "Check the earlier emails and the function's logs. To run it now, invoke the",
         "function with no payload before that open (reruns cannot duplicate an order).",
-    ])
+    ], critical=True)
     return {"status": "missing", "signal_date": str(last), "next_session": str(nxt)}
 
 
 def handler(event, context, deps: Deps | None = None):  # Lambda entry point
-    deps = deps or build_deps()
     mode = (event or {}).get("mode", "trade") if isinstance(event, dict) else "trade"
     try:
+        deps = deps or build_deps(context)
         if mode == "check":
             return check_signal(deps)
         if mode != "trade":
@@ -423,10 +468,17 @@ def handler(event, context, deps: Deps | None = None):  # Lambda entry point
         return run_signal(deps)
     except Exception as exc:
         # Unexpected failure: email it, count it, and re-raise so the Lambda
-        # Errors alarm fires too. Only the exception type/message is sent.
+        # Errors alarm fires too. New failure emails use controlled categories.
         try:
             _metric(deps, "RunProblem")
-            _notify(deps, "PaperPilot run FAILED", [f"{type(exc).__name__}: {exc}"])
+        except Exception:  # noqa: BLE001 - never mask the original failure
+            pass
+        try:
+            if deps is None:
+                _build_failure_alerts(dict(os.environ), context=context).report(
+                    "daily", mode, exception_category(exc), critical=mode == "check")
+            else:
+                _failure(deps, mode, exception_category(exc), "PaperPilot run FAILED", [f"{type(exc).__name__}: {exc}"], critical=mode == "check")
         except Exception:  # noqa: BLE001 - never mask the original failure
             pass
         raise
