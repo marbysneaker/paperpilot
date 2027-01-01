@@ -4,11 +4,16 @@ __pycache__/
 *.egg-info/
 build/
 dist/
-# Real market data downloaded by scripts/download_spy.py is not committed.
-data/spy_daily.csv
-data/minute/
+# Real market data stays local (#43). Everything under data/ is ignored except
+# its README and the seeded synthetic files that tests and the demo use, so a
+# download with a new name or folder can't be committed by accident.
+data/*
+!data/README.md
+!data/synthetic_*.csv
 # Alpaca paper keys: never commit. Copy .env.example to .env locally.
 .env
+.env.*
+!.env.example
 # Local append-only trading log and kill-switch file.
 logs/
 KILL_SWITCH
@@ -18,3 +23,16 @@ reports/
 # IEX vs SIP feed-check data (issue #28) stays local.
 data/feedcheck-*/
 feedcheck.zip
+# feedcheck.zip stores its folders at its own root, so an unzip at the repo root
+# would land here (#43).
+/feedcheck-*/
+# Local research outputs, caches, model files and broker exports (#43).
+research/out/
+research/results/
+research/cache/
+artifacts/
+exports/
+*.parquet
+*.feather
+*.pkl
+*.zip
