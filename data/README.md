@@ -6,3 +6,7 @@
   say nothing about SPY.
 - `spy_daily.csv` — real SPY history written by `scripts/download_spy.py`.
   Not committed (git-ignored).
+- Everything else in this folder is git-ignored too (#43): real minute bars,
+  feed checks, universes and any other download stay on the machine that made
+  them. Only this README and `synthetic_*.csv` files are committable.
+  `tests/test_gitignore.py` checks these rules.
